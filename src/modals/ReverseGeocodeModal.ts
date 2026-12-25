@@ -2,7 +2,7 @@ import { logger } from "places-shared/utils";
 import { App, SuggestModal, setIcon, debounce, Debouncer } from "obsidian";
 import { Place } from "places-shared/place";
 import { UnitsSystem, km, formatKmInSystem } from "places-shared/units";
-import { Coordinate, DistanceCalculator, parseCoordinate } from "places-shared/geo";
+import { Coordinate, DistanceCalculator, parseCoordinate, parseCoordinatePair } from "places-shared/geo";
 import { renderSearchResult, SearchResultClasses } from "places-shared/map";
 import { IPlacesService } from "places-shared/services";
 import { AggregatorApiService } from "../places-services/AggregatorApiService";
@@ -38,7 +38,7 @@ export class ReverseGeocodeModal extends SuggestModal<Place> {
     }
   }
 
-  onOpen() {
+  override onOpen() {
     useTextInputHomeEndKeys(this);
 
     if (this.initialCoordinate) {
@@ -89,7 +89,7 @@ export class ReverseGeocodeModal extends SuggestModal<Place> {
     this.callback(place);
   }
 
-  onClose() {
+  override onClose() {
     this.isClosed = true;
     this.isSearching = false;
 
@@ -104,15 +104,6 @@ export class ReverseGeocodeModal extends SuggestModal<Place> {
     const coordinate = this.parseCoordinates(input.trim());
     
     if (!coordinate) {
-      this.results = [];
-      this.coordinate = null;
-      refreshSuggestModal(this);
-
-      return;
-    }
-
-    if (coordinate.latitude < -90 || coordinate.latitude > 90 || 
-        coordinate.longitude < -180 || coordinate.longitude > 180) {
       this.results = [];
       this.coordinate = null;
       refreshSuggestModal(this);
@@ -155,18 +146,6 @@ export class ReverseGeocodeModal extends SuggestModal<Place> {
 
     if (coord) return coord;
 
-    const cleaned = input.replace(/\s+/g, ' ').trim();
-    const spaceMatch = cleaned.match(/^(-?\d+\.?\d*)\s+(-?\d+\.?\d*)$/);
-
-    if (spaceMatch) {
-      const lat = parseFloat(spaceMatch[1]);
-      const lng = parseFloat(spaceMatch[2]);
-
-      if (!isNaN(lat) && !isNaN(lng)) {
-        return { latitude: lat, longitude: lng };
-      }
-    }
-
-    return null;
+    return parseCoordinatePair(input.split(/\s+/));
   }
 }

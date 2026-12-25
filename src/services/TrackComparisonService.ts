@@ -1,8 +1,7 @@
 import { TFile } from "obsidian";
 import { Kilometers, km, Meters, meters } from "places-shared/units";
 import { Coordinate, DistanceCalculator } from "places-shared/geo";
-import { TrackMetricsCalculator } from 'places/core';
-import { TrackPoint } from "./TrackDataService";
+import type { TrackData } from 'places-shared/geo';
 
 import { TrackComparisonUtilities } from "places/core/strategies";
 import { DEFAULT_FRECHET_TOLERANCE } from "places/core/strategies";
@@ -66,9 +65,11 @@ export interface TrackComparisonResult {
 }
 
 export class TrackComparisonService {
-  compare(track1Coords: Coordinate[], track1File: TFile, track2Coords: Coordinate[], track2File: TFile, toleranceMeters: Meters, track1Points: TrackPoint[], track2Points: TrackPoint[]): TrackComparisonResult {
-    const track1LengthKm = DistanceCalculator.calculatePolylineDistanceKm(track1Coords);
-    const track2LengthKm = DistanceCalculator.calculatePolylineDistanceKm(track2Coords);
+  compare(track1: TrackData, track1File: TFile, track2: TrackData, track2File: TFile, toleranceMeters: Meters): TrackComparisonResult {
+    const track1Coords = track1.points;
+    const track2Coords = track2.points;
+    const track1LengthKm = track1.metrics.distance;
+    const track2LengthKm = track2.metrics.distance;
 
     const track1Index = TrackComparisonUtilities.buildPointIndex(track1Coords, toleranceMeters);
     const track2Index = TrackComparisonUtilities.buildPointIndex(track2Coords, toleranceMeters);
@@ -77,8 +78,8 @@ export class TrackComparisonService {
     const track2Overlap = TrackComparisonUtilities.calculateOverlapWithIndex(track2Coords, track1Index, toleranceMeters);
 
     const sharedDistanceKm = km(
-      ((track1LengthKm as number) * track1Overlap.overlapPercent / 100 +
-       (track2LengthKm as number) * track2Overlap.overlapPercent / 100) / 2
+      ((track1LengthKm) * track1Overlap.overlapPercent / 100 +
+       (track2LengthKm) * track2Overlap.overlapPercent / 100) / 2
     );
 
     const forwardFrechet = DistanceCalculator.discreteFrechetSimilarity(track1Coords, track2Coords, DEFAULT_FRECHET_TOLERANCE);
@@ -106,7 +107,7 @@ export class TrackComparisonService {
       divergencePoints.push(continuationGap);
     }
 
-    const elevation = this.calculateElevationComparison(track1Points, track2Points);
+    const elevation = this.calculateElevationComparison(track1, track2);
 
     let closestApproachMeters: Meters | undefined;
     let closestApproachLocation: Coordinate | undefined;
@@ -226,9 +227,9 @@ export class TrackComparisonService {
     return points;
   }
 
-  private calculateElevationComparison(track1Points: TrackPoint[], track2Points: TrackPoint[]): ElevationComparison {
-    const hasTrack1Elevation = track1Points.some(p => p.elevationMeters !== undefined);
-    const hasTrack2Elevation = track2Points.some(p => p.elevationMeters !== undefined);
+  private calculateElevationComparison(track1: TrackData, track2: TrackData): ElevationComparison {
+    const hasTrack1Elevation = track1.points.some(p => p.elevationMeters !== undefined);
+    const hasTrack2Elevation = track2.points.some(p => p.elevationMeters !== undefined);
 
     if (!hasTrack1Elevation || !hasTrack2Elevation) {
       return {
@@ -238,8 +239,8 @@ export class TrackComparisonService {
       };
     }
 
-    const track1Metrics = TrackMetricsCalculator.calculate(track1Points);
-    const track2Metrics = TrackMetricsCalculator.calculate(track2Points);
+    const track1Metrics = track1.metrics;
+    const track2Metrics = track2.metrics;
 
     return {
       track1: {

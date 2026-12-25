@@ -1,7 +1,7 @@
 import type * as GeoJSON from "geojson";
 import { CACHE_DEFAULT, describeCachePolicy, isCacheEntryStale } from "places-shared/settings";
 import { type DirectionsOverlayRequest, type IsochroneOverlayRequest, type RouteOverlayCapabilities, type RouteOverlayService } from "places-shared/services";
-import { getErrorMessage, hashString36, logger as rootLogger } from "places-shared/utils";
+import { getErrorMessage, hashString36, isRecord, logger as rootLogger } from "places-shared/utils";
 
 const logger = rootLogger.scope("RouteOverlays");
 
@@ -9,19 +9,13 @@ export const ROUTE_OVERLAY_CACHE_PREFIX = "places.routeOverlayCache.v3";
 const ROUTE_OVERLAY_DEFAULT_MAX_AGE_MS = Infinity;
 
 export const ROUTE_OVERLAY_MAX_CACHE_ENTRIES = 100;
-export const DEFAULT_ROUTE_OVERLAY_CAPABILITIES: RouteOverlayCapabilities = {
-  routeOptimization: false,
-  distanceIsochrones: false,
-  polygonIsochrones: false,
-};
-
 export interface CachedRouteOverlay {
   t: number;
   d: GeoJSON.FeatureCollection;
 }
 
 export interface RouteOverlayCacheStorage {
-  get(key: string, options?: { ignoreErrors?: boolean }): CachedRouteOverlay | null;
+  get(key: string): Promise<CachedRouteOverlay | null>;
   set(key: string, entry: CachedRouteOverlay): void | Promise<void>;
 }
 
@@ -33,7 +27,7 @@ export class RouteOverlayCachingDecorator implements RouteOverlayService {
   }
 
   getCapabilities(): RouteOverlayCapabilities {
-    return this.wrappedService.getCapabilities?.() ?? DEFAULT_ROUTE_OVERLAY_CAPABILITIES;
+    return this.wrappedService.getCapabilities();
   }
 
   async getDirectionsOverlay(request: DirectionsOverlayRequest): Promise<GeoJSON.FeatureCollection> {
@@ -55,7 +49,7 @@ export class RouteOverlayCachingDecorator implements RouteOverlayService {
     }
 
     const cacheKey = this.getCacheKey(kind, request);
-    const cached = this.cacheStorage.get(cacheKey);
+    const cached = await this.cacheStorage.get(cacheKey);
 
     if (cached && !isCacheEntryStale(policy, cached.t, ROUTE_OVERLAY_DEFAULT_MAX_AGE_MS)) {
       logger.debug("route overlay cache hit", {
@@ -112,7 +106,7 @@ export class RouteOverlayCachingDecorator implements RouteOverlayService {
   }
 
   private getCacheKey(kind: "directions" | "isochrones", request: DirectionsOverlayRequest | IsochroneOverlayRequest): string {
-    return `${ROUTE_OVERLAY_CACHE_PREFIX}:${this.providerName}:${kind}:${hashString36(stableStringify(normalizeRequestForCache(request)))}`;
+    return `${ROUTE_OVERLAY_CACHE_PREFIX}:${this.providerName}:${kind}:${hashString36(stableStringify(request))}`;
   }
 
   private decorateCachedResult(kind: "directions" | "isochrones", request: DirectionsOverlayRequest | IsochroneOverlayRequest, geojson: GeoJSON.FeatureCollection): GeoJSON.FeatureCollection {
@@ -143,11 +137,11 @@ export class RouteOverlayCachingDecorator implements RouteOverlayService {
 }
 
 export function isCachedRouteOverlay(value: unknown): value is CachedRouteOverlay {
-  const entry = value as CachedRouteOverlay | null | undefined;
-
-  return typeof entry?.t === "number"
-    && entry.d?.type === "FeatureCollection"
-    && Array.isArray(entry.d.features);
+  return isRecord(value)
+    && typeof value.t === "number"
+    && isRecord(value.d)
+    && value.d.type === "FeatureCollection"
+    && Array.isArray(value.d.features);
 }
 
 function summarizeRequest(request: DirectionsOverlayRequest | IsochroneOverlayRequest): Record<string, unknown> {
@@ -170,7 +164,7 @@ function summarizeRequest(request: DirectionsOverlayRequest | IsochroneOverlayRe
     routeCount: request.routes.length,
     waypointCounts: request.routes.map((route) => route.length),
     optimize: request.optimize === true,
-    metricLabels: request.metricLabels ?? "total",
+    routeLabels: request.routeLabels ?? "total",
     };
 }
 
@@ -179,12 +173,12 @@ function normalizeRequestForCache(value: unknown): unknown {
     return value.map(normalizeRequestForCache);
   }
 
-  if (value && typeof value === "object") {
+  if (isRecord(value)) {
     const normalized: Record<string, unknown> = {};
 
     for (const key of Object.keys(value).sort()) {
       if (key === "zoom" || key === "cache") continue;
-      const raw = (value as Record<string, unknown>)[key];
+      const raw = value[key];
 
       if (typeof raw === "number") {
         normalized[key] = Number.isFinite(raw) ? Number(raw.toFixed(6)) : raw;

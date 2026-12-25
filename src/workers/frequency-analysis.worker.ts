@@ -1,35 +1,26 @@
-import { DensityCloudStrategy, OpacityStackingStrategy, TrackCorridorStrategy, type FrequencyTrackData, type StrategyOptions } from 'places/core/strategies';
+import { DensityCloudStrategy, OpacityStackingStrategy, TrackCorridorStrategy, type FrequencyStrategyName, type IFrequencyStrategy } from 'places/core/strategies';
 import { getErrorMessage } from "places-shared/worker-safe";
+import { indexFrequencyLines, unpackFrequencyTracks, type FrequencyRequest, type FrequencyResponse } from './FrequencyProtocol';
 
-interface WorkerRequest {
-  type: string;
-  id: string;
-  strategy: string;
-  tracks: FrequencyTrackData[];
-  options: Omit<StrategyOptions, 'onProgress'> & { gridSize?: number };
+function send(response: FrequencyResponse): void {
+  self.postMessage(response);
 }
 
-const strategies = {
+const strategies: Record<FrequencyStrategyName, IFrequencyStrategy> = {
   'density-cloud': new DensityCloudStrategy(),
   'opacity-stacking': new OpacityStackingStrategy(),
   'track-corridor': new TrackCorridorStrategy()
 };
 
-self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { type, id, strategy, tracks, options } = event.data;
+self.onmessage = async (event: MessageEvent<FrequencyRequest>) => {
+  const { id, strategy, tracks, options } = event.data;
 
-  if (type !== 'analyze') {
-    self.postMessage({
-      type: 'error',
-      id,
-      error: 'Unknown message type'
-    });
-
-    return;
-  }
-
+  let lastProgress: string | undefined;
   const onProgress = (message: string) => {
-    self.postMessage({
+    if (message === lastProgress) return;
+    lastProgress = message;
+
+    send({
       type: 'progress',
       id,
       message
@@ -37,30 +28,19 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   };
 
   try {
-    const strategyImpl = strategies[strategy as keyof typeof strategies];
-
-    if (!strategyImpl) {
-      self.postMessage({
-        type: 'error',
-        id,
-        error: `Unknown strategy: ${strategy}`
-      });
-
-      return;
-    }
-
-    const result = await strategyImpl.analyze(tracks, {
+    const analyzer = strategies[strategy];
+    const result = await analyzer.analyze(unpackFrequencyTracks(tracks), {
       ...options,
       onProgress
     });
 
-    self.postMessage({
+    send({
       type: 'result',
       id,
-      result
+      result: analyzer.outputType === 'segments' ? indexFrequencyLines(result) : result
     });
   } catch (error) {
-    self.postMessage({
+    send({
       type: 'error',
       id,
       error: getErrorMessage(error)

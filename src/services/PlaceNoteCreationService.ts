@@ -1,102 +1,133 @@
+import { getErrorMessage } from 'places-shared/utils';
 import { App, Notice, TFile, normalizePath } from 'obsidian';
-import { DEFAULT_MARKER_ICON, type GeocodedPlaceNoteRequest, type LocationPlaceNoteRequest, type PlaceNoteHost, type PlaceNoteRequest, type PoiPlaceNoteRequest, type RouteOverlayPlaceNoteRequest, type TrackPlaceNoteRequest } from "places-shared/map";
-import { buildPlaceNoteContent, resolvePlaceNoteIcon } from "../core/map/PlaceNoteContent";
+import { resolveMarkerIcon, type GeocodedPlaceNoteRequest, type LocationPlaceNoteRequest, type PlaceNoteHost, type PlaceNoteRequest, type PoiPlaceNoteRequest, type RouteOverlayPlaceNoteRequest, type TrackPlaceNoteRequest } from "places-shared/map";
+import { trackNoteFields, parseTrackContent, OverlayImportService, buildPlaceNoteContent, formatPlaceNoteRequestName, preparePlaceTags, resolvePlaceNoteIcon } from "places/core";
 import { coordinateFromPosition } from "places-shared/geo";
 import { IPlacesPluginSettings } from "places-shared/settings";
 import { buildTrackNoteFrontmatter } from "places-shared/services";
-import { createOverlayNote } from "./OverlayNoteCreator";
-import { formatPlaceNoteRequestName } from 'places/core';
-import { renderPlaceNoteTemplate } from './PlaceNoteTemplate';
-import { preparePlaceTags } from "../core/map/PlaceTagFilter";
-import { StringCompressor, formatDisplayCoordinate, logger as rootLogger } from "places-shared/utils";
+import { applyNoteProperties, renderNoteTemplate, renderPlaceNoteTemplate, trackTemplateData } from './PlaceNoteTemplate';
+import { StringCompressor, Utilities, formatDisplayCoordinate, logger as rootLogger } from "places-shared/utils";
 import { ensureVaultFolder, getAvailableVaultPath, resolveNewNoteFolder } from "places-shared/obsidian/utils";
 
 const logger = rootLogger.scope('PlaceNote');
 
+interface NoteDestination {
+  name: string;
+  path: string;
+}
+
 export class PlaceNoteCreationService implements PlaceNoteHost {
-  constructor(private readonly app: App, private readonly getSettings: () => IPlacesPluginSettings) {}
+  private readonly overlays: OverlayImportService;
+
+  constructor(private readonly app: App, private readonly getSettings: () => IPlacesPluginSettings) {
+    this.overlays = new OverlayImportService(getSettings);
+  }
 
   async createNote(request: PlaceNoteRequest): Promise<void> {
     try {
+      const note = this.resolveDestination(request);
       const file = request.kind === 'route-overlay'
-        ? await this.writeRouteOverlayNote(request)
-        : request.kind === 'track' ? await this.writeTrackNote(request)
-        : await this.writePlaceNote(request);
+        ? await this.writeRouteOverlayNote(request, note)
+        : request.kind === 'track' ? await this.writeTrackNote(request, note)
+        : await this.writePlaceNote(request, note);
 
       await this.app.workspace.getLeaf('tab').openFile(file);
       new Notice(`Created note: ${file.basename}`);
     } catch (error) {
       logger.error('Failed to create place note', { request, error });
-      new Notice(`Failed to create note: ${error instanceof Error ? error.message : String(error)}`);
+      new Notice(`Failed to create note: ${getErrorMessage(error)}`);
     }
   }
 
   resolveIcon(request: PlaceNoteRequest): string {
     const tags = request.kind === 'place' ? preparePlaceTags([...(request.tags ?? [])], this.getSettings().newPlaceTagFilterPatterns) : [];
-    const note = request.kind === 'track' || request.kind === 'route-overlay' ? undefined : this.resolveDestination(request);
 
-    return resolvePlaceNoteIcon(request, tags, note) ?? DEFAULT_MARKER_ICON;
+    return resolvePlaceNoteIcon(request, tags, this.resolveDestination(request)) ?? resolveMarkerIcon();
   }
 
   // A rendered route or isochrone stored as its own note: the overlay payload
-  // in a note whose body is a `places` block, which renders on open. Uses the
-  // shared overlay-note primitive, and compresses here - in the host's bundle,
-  // where the codec and the configured compression level live.
-  private async writeRouteOverlayNote(request: RouteOverlayPlaceNoteRequest): Promise<TFile> {
-    return createOverlayNote(this.app, {
-      name: request.name,
-      sourcePath: request.sourcePath,
-      frontmatter: {
-        ...(request.location ? { Location: formatDisplayCoordinate(coordinateFromPosition(request.location)) } : {}),
-        'Overlay Source': StringCompressor.compressAndEncode(JSON.stringify(request.geojson)),
-      },
-      // createNote opens and announces every kind uniformly.
-      openAfterCreate: false,
-    });
+  private async writeRouteOverlayNote(request: RouteOverlayPlaceNoteRequest, note: NoteDestination): Promise<TFile> {
+    const location = request.location ? coordinateFromPosition(request.location) : undefined;
+    const frontmatter: Record<string, unknown> = {
+      ...(location ? { Location: formatDisplayCoordinate(location) } : {}),
+      'Overlay Source': StringCompressor.compressAndEncode(JSON.stringify(request.geojson)),
+    };
+
+    return this.writeOverlayNote(request, note, frontmatter, { overlayKind: request.overlayKind, ...location });
   }
 
-  private async writePlaceNote(request: PoiPlaceNoteRequest | LocationPlaceNoteRequest | GeocodedPlaceNoteRequest): Promise<TFile> {
+  private async writeTrackNote(request: TrackPlaceNoteRequest, note: NoteDestination): Promise<TFile> {
     const settings = this.getSettings();
-    const note = this.resolveDestination(request);
+    const metrics = request.metrics ?? trackNoteFields(parseTrackContent(request.source));
+    const frontmatter: Record<string, unknown> = {
+      ...buildTrackNoteFrontmatter(metrics, settings.units),
+      ...OverlayImportService.buildOverlayFields(request.source.content, request.source.format, settings.precomputeOverlayCache),
+    };
+    const start = metrics.startCoordinate;
+
+    return this.writeOverlayNote(request, note, frontmatter, { latitude: start?.latitude, longitude: start?.longitude, ...trackTemplateData(metrics, request.waypointCount) });
+  }
+
+  private async writeOverlayNote(request: RouteOverlayPlaceNoteRequest | TrackPlaceNoteRequest, note: NoteDestination, frontmatter: Record<string, unknown>, variables: Record<string, unknown>): Promise<TFile> {
+    const icon = resolvePlaceNoteIcon(request, [], note);
+
+    if (icon) frontmatter.icon = icon;
+    const template = await renderNoteTemplate(this.app, this.getSettings().newPlaceTemplate, request.sourcePath, {
+      name: request.name,
+      title: note.name,
+      path: note.path,
+      date: new Date().toISOString(),
+      tags: [],
+      properties: frontmatter,
+      sourcePath: request.sourcePath,
+      kind: request.kind,
+      ...variables,
+    });
+
+    return this.writeNote(note, template, frontmatter);
+  }
+
+  private async writePlaceNote(request: PoiPlaceNoteRequest | LocationPlaceNoteRequest | GeocodedPlaceNoteRequest, note: NoteDestination): Promise<TFile> {
+    const settings = this.getSettings();
     const content = buildPlaceNoteContent(request, {
       units: settings.units,
       newPlaceTagFilterPatterns: settings.newPlaceTagFilterPatterns,
     }, note);
-    const template = settings.newPlaceTemplate?.trim()
-      ? await renderPlaceNoteTemplate(this.app, settings.newPlaceTemplate, request, note, content.frontmatter)
-      : { body: '', properties: {} };
+    const template = await renderPlaceNoteTemplate(this.app, settings.newPlaceTemplate, request, note, content.frontmatter);
 
+    return this.writeNote(note, template, content.frontmatter);
+  }
+
+  private async writeNote(note: NoteDestination, template: { body: string; properties: Record<string, unknown> }, frontmatter: Record<string, unknown>): Promise<TFile> {
     await ensureVaultFolder(this.app, note.path);
 
-    const body = request.kind === 'place' && request.body?.trim()
-      ? [template.body.trimEnd(), request.body.trim()].filter(Boolean).join('\n\n')
-      : template.body;
-    const file = await this.app.vault.create(note.path, body);
+    const file = await this.app.vault.create(note.path, template.body);
 
-    await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-      Object.assign(frontmatter, template.properties, content.frontmatter);
+    await this.app.fileManager.processFrontMatter(file, (matter: Record<string, unknown>) => {
+      applyNoteProperties(matter, template.properties, frontmatter);
     });
 
     return file;
   }
 
-  private resolveDestination(request: PoiPlaceNoteRequest | LocationPlaceNoteRequest | GeocodedPlaceNoteRequest): { name: string; path: string } {
-    const name = formatPlaceNoteRequestName(request, this.getSettings().noteNameFormat);
+  private resolveDestination(request: PlaceNoteRequest): NoteDestination {
+    const name = this.noteName(request);
     const folder = resolveNewNoteFolder(this.app, request.sourcePath);
     const path = getAvailableVaultPath(this.app, normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`));
 
     return { name: path.slice(path.lastIndexOf('/') + 1, -3), path };
   }
 
-  private async writeTrackNote(request: TrackPlaceNoteRequest): Promise<TFile> {
-    return createOverlayNote(this.app, {
-      name: request.name,
-      sourcePath: request.sourcePath,
-      frontmatter: {
-        ...buildTrackNoteFrontmatter(request.metrics, this.getSettings().units),
-        'Overlay Source': StringCompressor.compressAndEncode(request.gpx),
-      },
-      openAfterCreate: false,
-    });
+  private noteName(request: PlaceNoteRequest): string {
+    switch (request.kind) {
+      case 'track':
+        return this.overlays.formatOverlayNoteName({ name: request.name, startTime: request.metrics?.startTime, sourceFormat: request.source.format }, request.name) || 'Track';
+      case 'route-overlay':
+        return Utilities.sanitizeFilename(request.name) || 'Overlay';
+      case 'location':
+      case 'poi':
+      case 'place':
+        return formatPlaceNoteRequestName(request, this.getSettings().noteNameFormat);
+    }
   }
 }

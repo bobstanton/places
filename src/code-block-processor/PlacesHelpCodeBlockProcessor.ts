@@ -1,12 +1,30 @@
 import { App, Component, loadPrism, setIcon } from "obsidian";
-import { IMapBlockProcessor } from "places-shared/services";
+import type { IMapBlockProcessor, MapRendererCapabilities, RouteOverlayCapabilities, SnapOption } from "places-shared/services";
 import { type PlaceProviderExport, CodeBlockDefinition } from "places-shared/obsidian/services";
 import { ServiceRegistry } from "../services/ServiceRegistry";
-import { renderError } from "places-shared/utils";
+import { renderInstalledMapProviders } from "../services/MissingPluginError";
+import { renderError, isOneOf } from "places-shared/utils";
 import { CodeBlockRegistry } from "../services/CodeBlockRegistry";
 import type { PopupRenderer } from "places-shared/map";
-import type { VectorTileOverlayPreset } from "places-shared/overlay";
+import type { OverlayPreset } from "places-shared/overlay";
 import type { RenderContext } from "../generated-help/index.generated";
+
+const MAP_CAPABILITIES = ['worldCopies', 'rasterStyleUrl', 'imageCorners', 'htmlMarkers', 'htmlLabels', 'rotation', 'terrain', 'vectorTileOverlays', 'externalSprites'] as const satisfies readonly (keyof MapRendererCapabilities)[];
+
+const SNAP_OPTIONS = ['costing', 'costingOptions', 'timestamps', 'tidy', 'exclude', 'shapeMatch', 'traceOptions', 'wayDetails'] as const satisfies readonly SnapOption[];
+
+const ROUTE_CAPABILITIES: Readonly<Record<string, (capabilities: RouteOverlayCapabilities) => boolean | readonly string[]>> = {
+  routeOptimization: capabilities => capabilities.routeOptimization,
+  roundTrips: capabilities => capabilities.roundTrips === true,
+  routeElevation: capabilities => capabilities.routeElevation === true,
+  routeConditions: capabilities => capabilities.routeConditions ?? [],
+  trafficDirections: capabilities => capabilities.trafficDirections === true,
+  trafficIsochrones: capabilities => capabilities.supportsIsochrones !== false && capabilities.trafficIsochrones === true,
+  distanceIsochrones: capabilities => capabilities.supportsIsochrones !== false && capabilities.distanceIsochrones,
+  isochroneArea: capabilities => capabilities.supportsIsochrones !== false && capabilities.isochroneArea === true,
+  isochronePopulation: capabilities => capabilities.supportsIsochrones !== false && capabilities.isochronePopulation === true,
+};
+
 import * as mainHelp from "../generated-help/main-help.generated";
 import * as chartHelp from "../generated-help/chart-help.generated";
 import * as heatmapHelp from "../generated-help/heatmap-help.generated";
@@ -67,7 +85,7 @@ export class PlacesHelpCodeBlockProcessor {
     ['places-bases-help', 'Places maps in Bases views'],
   ]);
 
-  constructor(private app: App, private component: Component, private mapBlockProcessors: ServiceRegistry<IMapBlockProcessor>, private getProviders: () => readonly PlaceProviderExport[], private getExtensionHelpBlockTypes: () => readonly string[] = () => [], private getCommands: () => ReadonlyArray<{ name: string; description: string }> = () => [], private getPopupRenderers: () => readonly PopupRenderer[] = () => [], private getOverlayPresets: () => readonly VectorTileOverlayPreset[] = () => []) {}
+  constructor(private app: App, private component: Component, private mapBlockProcessors: ServiceRegistry<IMapBlockProcessor>, private getProviders: () => readonly PlaceProviderExport[], private getExtensionHelpBlockTypes: () => readonly string[] = () => [], private getCommands: () => ReadonlyArray<{ name: string; description: string }> = () => [], private getPopupRenderers: () => readonly PopupRenderer[] = () => [], private getOverlayPresets: () => readonly OverlayPreset[] = () => []) {}
 
   private createRenderContext(): RenderContext {
     return {
@@ -83,6 +101,8 @@ export class PlacesHelpCodeBlockProcessor {
   }
 
   private renderDynamicContent(container: HTMLElement, key: string): void {
+    const capability = key.slice(key.indexOf(':') + 1);
+
     if (key === 'mapProviders') {
       this.showMapProviderSection(container);
     } else if (key === 'commands') {
@@ -93,7 +113,7 @@ export class PlacesHelpCodeBlockProcessor {
       this.renderProviderCapabilities(container);
     } else if (key === 'routeProviders') {
       this.renderInstalledServiceList(container, 'route', (provider) => provider.routeOverlay !== undefined,
-        (provider) => provider.routeOverlay?.getCapabilities?.()?.supportsIsochrones === false ? `${provider.name} (directions only)` : provider.name);
+        (provider) => provider.routeOverlay?.getCapabilities().supportsIsochrones === false ? `${provider.name} (directions only)` : provider.name);
     } else if (key === 'snapProviders') {
       this.renderInstalledServiceList(container, 'snap', (provider) => provider.snap !== undefined, (provider) => provider.name);
     } else if (key === 'elevationProviders') {
@@ -105,13 +125,13 @@ export class PlacesHelpCodeBlockProcessor {
     } else if (key === 'routeProviderNames') {
       const routeNames = this.getProviders()
         .filter((provider) => provider.routeOverlay !== undefined)
-        .map((provider) => provider.routeOverlay?.getCapabilities?.()?.supportsIsochrones === false ? `${provider.name} (directions only)` : provider.name);
+        .map((provider) => provider.routeOverlay?.getCapabilities().supportsIsochrones === false ? `${provider.name} (directions only)` : provider.name);
 
       this.renderInlineNames(container, routeNames.sort((a, b) => a.localeCompare(b)), 'no route providers installed');
     } else if (key === 'terrainProviderNames') {
       const terrainNames = this.getProviders().filter((provider) => provider.terrain !== undefined).map((provider) => provider.name);
 
-      this.renderInlineNames(container, [...terrainNames, 'aws'].sort((a, b) => a.localeCompare(b)), 'aws');
+      this.renderInlineNames(container, [...terrainNames].sort((a, b) => a.localeCompare(b)), 'no installed terrain provider');
     } else if (key === 'trackMatchProviderNames') {
       const trackMatchNames = this.getProviders().filter((provider) => provider.trackMatch !== undefined).map((provider) => provider.name);
 
@@ -120,8 +140,18 @@ export class PlacesHelpCodeBlockProcessor {
       const alignmentNames = this.getProviders().filter((provider) => provider.imageAlignment !== undefined).map((provider) => provider.name);
 
       this.renderInlineNames(container, alignmentNames.sort((a, b) => a.localeCompare(b)), 'no alignment-capable providers installed');
+    } else if (key.startsWith('mapCapability:') && isOneOf(MAP_CAPABILITIES, capability)) {
+      this.renderMapCapabilityProviders(container, capability);
+    } else if (key.startsWith('snapCapability:') && isOneOf(SNAP_OPTIONS, capability)) {
+      const names = this.getProviders().filter((provider) => provider.snap?.getOptionSupport?.()?.[capability] === true).map((provider) => provider.name);
+
+      this.renderInlineNames(container, names.sort((a, b) => a.localeCompare(b)), 'no installed snap provider');
+    } else if (key.startsWith('routeCapability:') && ROUTE_CAPABILITIES[key.slice('routeCapability:'.length)]) {
+      this.renderRouteCapabilityProviders(container, ROUTE_CAPABILITIES[key.slice('routeCapability:'.length)]);
     } else if (key === 'popupRenderers') {
       this.renderPopupRenderers(container);
+    } else if (key === 'overlayPresetNames') {
+      this.renderInlineNames(container, this.getOverlayPresets().map((preset) => preset.id).sort((a, b) => a.localeCompare(b)), 'no installed overlay presets');
     } else if (key === 'overlayPresets') {
       this.renderOverlayPresets(container);
     } else {
@@ -146,7 +176,7 @@ export class PlacesHelpCodeBlockProcessor {
     const table = scroll.createEl("table", { cls: "places-help-table" });
     const head = table.createEl("thead").createEl("tr");
 
-    for (const label of ["Provider", "Maps", "Geocoding", "Elevation", "Directions", "Isochrones", "Snap", "Track matching"]) {
+    for (const label of ["Provider", "Maps", "Geocoding", "Elevation", "Terrain", "Directions", "Isochrones", "Snap", "Track matching"]) {
       head.createEl("th", { text: label });
     }
 
@@ -160,8 +190,9 @@ export class PlacesHelpCodeBlockProcessor {
         provider.map !== undefined,
         provider.geocoding !== undefined,
         provider.elevation !== undefined,
+        provider.terrain !== undefined,
         provider.routeOverlay !== undefined,
-        provider.routeOverlay !== undefined && provider.routeOverlay.getCapabilities?.()?.supportsIsochrones !== false,
+        provider.routeOverlay !== undefined && provider.routeOverlay.getCapabilities().supportsIsochrones !== false,
         provider.snap !== undefined,
         provider.trackMatch !== undefined,
       ];
@@ -170,6 +201,25 @@ export class PlacesHelpCodeBlockProcessor {
         row.createEl("td", { text: supported ? "✓" : "" });
       }
     }
+  }
+
+  private renderMapCapabilityProviders(container: HTMLElement, capability: keyof MapRendererCapabilities): void {
+    const names = this.mapBlockProcessors.getNames().filter((name) => this.mapBlockProcessors.get(name)?.getRendererCapabilities?.()?.[capability] === true);
+
+    this.renderInlineNames(container, [...names].sort((a, b) => a.localeCompare(b)), 'no installed map provider');
+  }
+
+  private renderRouteCapabilityProviders(container: HTMLElement, read: (capabilities: RouteOverlayCapabilities) => boolean | readonly string[]): void {
+    const names = this.getProviders().flatMap((provider) => {
+      const capabilities = provider.routeOverlay?.getCapabilities();
+      const supported = capabilities ? read(capabilities) : false;
+
+      if (Array.isArray(supported)) return supported.length ? [`${provider.name} (${supported.join(', ')})`] : [];
+
+      return supported ? [provider.name] : [];
+    });
+
+    this.renderInlineNames(container, names.sort((a, b) => a.localeCompare(b)), 'no installed route provider');
   }
 
   private renderInlineNames(container: HTMLElement, names: readonly string[], emptyText: string): void {
@@ -204,21 +254,34 @@ export class PlacesHelpCodeBlockProcessor {
       return;
     }
 
+    const helpBlocks = [...new Set(presets.flatMap(preset => preset.helpBlock ? [preset.helpBlock] : []))].sort();
+
+    if (helpBlocks.length) {
+      const paragraph = container.createEl('p');
+
+      paragraph.appendText('For preset settings, see ');
+      helpBlocks.forEach((block, index) => {
+        if (index) paragraph.appendText(', ');
+        paragraph.createEl('code', { text: block });
+      });
+      paragraph.appendText('.');
+    }
+
     const list = container.createEl('ul');
 
     for (const preset of presets) {
       const item = list.createEl('li');
 
       item.createEl('code', { text: preset.id });
-      item.appendText(`: ${preset.description}. Layers: ${preset.layers.map(layer => layer.sourceLayer).join(', ')}.`);
+      item.appendText(`: ${preset.description}.${'layers' in preset ? ` Layers: ${preset.layers.map(layer => layer.sourceLayer).join(', ')}.` : ''}`);
     }
   }
 
   private renderTerrainProviders(container: HTMLElement): void {
     const installed = this.getProviders().filter((provider) => provider.terrain !== undefined).map((provider) => provider.name);
-    const names = [...installed, 'aws'].sort((a, b) => a.localeCompare(b));
+    const names = [...installed].sort((a, b) => a.localeCompare(b));
 
-    container.createEl("p", { text: `Available terrain (DEM) providers: ${names.join(", ")}. A tile URL is also accepted.` });
+    container.createEl("p", { text: `${names.length ? `Available terrain (DEM) providers: ${names.join(", ")}.` : "No installed provider supplies terrain."} A tile URL is also accepted.` });
   }
 
   private renderInstalledServiceList(container: HTMLElement, kind: string, supports: (provider: PlaceProviderExport) => boolean, label: (provider: PlaceProviderExport) => string): void {
@@ -296,10 +359,6 @@ export class PlacesHelpCodeBlockProcessor {
     headerRow.createEl("th", { text: "Description" });
     headerRow.createEl("th", { text: "Help page" });
 
-    // `places-parameters` shares the queryParameters page, which documents the
-    // same parameter grammar for the block and the setting.
-    const helpPageAliases: Record<string, string> = { 'places-parameters': 'places-queryparameters-help' };
-
     const tbody = table.createEl("tbody");
 
     for (const def of definitions) {
@@ -308,7 +367,7 @@ export class PlacesHelpCodeBlockProcessor {
       row.createEl("td").createEl("code", { text: def.type });
       row.createEl("td", { text: def.description });
       const helpCell = row.createEl("td");
-      const helpPage = helpPageAliases[def.type] ?? `${def.type}-help`;
+      const helpPage = `${def.type}-help`;
 
       if (helpTypes.has(helpPage)) {
         helpCell.createEl("code", { text: helpPage });
@@ -334,26 +393,7 @@ export class PlacesHelpCodeBlockProcessor {
   }
 
   showMapProviderSection(helpContainer: HTMLElement): void {
-    const providersSection = helpContainer.createDiv({ cls: "places-help-section" });
-
-    const installedProviders = this.mapBlockProcessors.getNames();
-
-    if (installedProviders.length > 0) {
-      providersSection.createEl("h3", { text: "Available map providers" });
-      const providerList = providersSection.createEl("ul");
-
-      installedProviders.forEach(provider => {
-        providerList.createEl("li", { text: provider });
-      });
-    } else {
-      const heading = providersSection.createEl("h3");
-
-      heading.appendText("No map providers installed. ");
-      heading.createEl("a", {
-        text: "Browse Places plugins",
-        href: "https://obsidian.md/plugins?search=places"
-      });
-    }
+    renderInstalledMapProviders(helpContainer.createDiv({ cls: "places-help-section" }), this.mapBlockProcessors.getNames());
   }
 
   renderPlaceMethods(container: HTMLElement): void {

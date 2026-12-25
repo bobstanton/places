@@ -1,4 +1,4 @@
-import { createTileJsonResolver, type TileJsonVectorLayer } from "places-shared/overlay";
+import { isPmtilesPath, createTileJsonResolver, type TileJsonVectorLayer } from "places-shared/overlay";
 import { logger, loggedRequestUrl as requestUrl } from "places-shared/utils";
 
 // TileJSON metadata for the editor.
@@ -10,9 +10,6 @@ import { logger, loggedRequestUrl as requestUrl } from "places-shared/utils";
 // Completion sources are synchronous: `peek` returns what is already known
 // and schedules a fetch when it is not,
 // notifying subscribers once the document lands for the open popup to refill.
-// The map render path keeps its own resolver inside the provider plugin - the
-// two caches are separate because they live in separate bundles, but they share
-// this parser.
 
 // Absolute http(s) URLs only, and only once the host looks finished - a bare
 // `https://exa` mid-keystroke must not schedule a request. Requires a dotted
@@ -28,7 +25,7 @@ export class TileJsonLayerIndex {
     return TileJsonLayerIndex._instance;
   }
 
-  private readonly resolve = createTileJsonResolver(async url => (await requestUrl({ url })).text);
+  readonly resolve = createTileJsonResolver(async url => (await requestUrl({ url })).text);
   private readonly loaded = new Map<string, TileJsonVectorLayer[]>();
   private readonly inFlight = new Set<string>();
   // URLs that failed or carry no vector_layers; peek never re-fetches them.
@@ -45,7 +42,7 @@ export class TileJsonLayerIndex {
     const cached = this.loaded.get(key);
 
     if (cached) return cached;
-    if (this.unavailable.has(key) || this.inFlight.has(key) || !FETCHABLE_URL.test(key)) return undefined;
+    if (isPmtilesPath(key.split('?')[0]) || this.unavailable.has(key) || this.inFlight.has(key) || !FETCHABLE_URL.test(key)) return undefined;
 
     this.inFlight.add(key);
     void this.resolve(key)

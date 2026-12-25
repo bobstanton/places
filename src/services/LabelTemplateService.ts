@@ -1,7 +1,7 @@
 import { MapPlace } from "places-shared/overlay";
 import { getErrorMessage } from "places-shared/utils";
 import { createPlaceLabelResolver } from "./PlaceLabelTemplate";
-import { labelInputSignature, type LabelResultCache } from './LabelResultCache';
+import { markerLabelKey, type LabelResultCache } from './LabelResultCache';
 import { LoopYieldController } from 'places/core/strategies';
 
 export interface LabelTemplateResult {
@@ -60,19 +60,18 @@ class LabelTemplateService {
       return place.name;
     }
 
-    const key = cache ? labelInputSignature(place, [template]) : undefined;
+    const key = cache ? markerLabelKey(place, template) : undefined;
     const cached = cache?.get(key);
 
-    if (cached !== undefined) return cached;
-    const result = (await createPlaceLabelResolver(place).resolve(template)).trim();
+    const result = cached ?? (await createPlaceLabelResolver(place).resolve(template)).trim();
 
-    if (!result) {
-      throw new Error('Template produced empty result');
-    }
+    if (key && cached === undefined) cache?.set(key, result);
+    if (result) return result;
 
-    if (key) cache?.set(key, result);
+    const name = place.originalName || place.name;
 
-    return result;
+    if (name.trim()) return name;
+    throw new Error(`${template} produced no text for the name ${JSON.stringify(name)}`);
   }
 
   async processPlaces(places: MapPlace[], template: string, cache?: LabelResultCache<string>, onResult?: (place: MapPlace, outcome: PlaceLabelOutcome) => void): Promise<LabelTemplateResult> {
@@ -104,8 +103,10 @@ class LabelTemplateService {
       return result;
     }
 
+    const plainName = cleanTemplate === '{this.name}';
+    const beforeParen = cleanTemplate === "{h.before(this.name, '(')}";
     const usable = cache?.admits(places.length) === false ? undefined : cache;
-    const loop = new LoopYieldController({ batchSize: Infinity, maxIntervalMs: 8 });
+    const loop = new LoopYieldController(8);
 
     for (let index = 0; index < places.length; index++) {
       const place = places[index];
@@ -115,13 +116,15 @@ class LabelTemplateService {
       }
 
       try {
-        place.name = await this.processTemplate(cleanTemplate, place, usable);
+        const direct = plainName || (beforeParen && !place.name.includes('('));
+
+        place.name = (direct && place.name.trim()) || await this.processTemplate(cleanTemplate, place, usable);
         result.successCount++;
         onResult?.(place, {});
       } catch (error) {
         const errorMessage = getErrorMessage(error);
         const templateError: LabelTemplateError = {
-          placeName: place.originalName || place.name,
+          placeName: (place.originalName || place.name).trim() || `Unnamed place at ${place.latitude.toFixed(5)}, ${place.longitude.toFixed(5)}`,
           filePath: place.filePath,
           message: errorMessage,
         };
@@ -131,7 +134,7 @@ class LabelTemplateService {
         onResult?.(place, { error: templateError });
       }
 
-      await loop.yieldIfNeeded(index + 1);
+      await loop.yieldIfNeeded();
     }
 
     return result;

@@ -1,7 +1,40 @@
 import { App, TFile } from "obsidian";
-import { isPlacesCodeBlock } from "../editor/PlacesEditorContext";
+import { isPlacesCodeBlock, scanMarkdownFences, fenceBody } from 'places/core';
 import { extractTemplateBlock } from "./TemplateNoteService";
 import { logger as rootLogger } from "places-shared/utils";
+import { isMap, isSeq, isScalar, parseDocument, stringify as stringifyYamlValue } from 'yaml';
+
+export function rewriteBasesTemplateReferences(source: string, target: TemplateRenameTarget): string | undefined {
+  const document = parseDocument(source);
+
+  if (document.errors.length) return undefined;
+  const views = document.get('views', true);
+
+  if (!isSeq(views)) return undefined;
+  const replacements: Array<{ start: number; end: number; text: string }> = [];
+  const visit = (node: unknown): void => {
+    if (isSeq(node)) {
+      for (const item of node.items) visit(item);
+    } else if (isScalar(node) && typeof node.value === 'string' && node.range) {
+      const next = rewriteValue(node.value, target);
+
+      if (next === undefined) return;
+      let text = node.type === 'QUOTE_SINGLE' ? `'${next.replace(/'/g, "''")}'`
+        : node.type === 'QUOTE_DOUBLE' || next.includes('\n') ? JSON.stringify(next) : stringifyYamlValue(next, { lineWidth: 0 }).trimEnd();
+
+      if (source.slice(node.range[0], node.range[1]).endsWith('\n')) text += source.slice(node.range[0], node.range[1]).endsWith('\r\n') ? '\r\n' : '\n';
+
+      replacements.push({ start: node.range[0], end: node.range[1], text });
+    }
+  };
+
+  for (const view of views.items) if (isMap(view) && view.get('type') === 'places-map') visit(view.get('fromTemplate', true));
+  if (!replacements.length) return undefined;
+
+  for (const { start, end, text } of replacements.sort((a, b) => b.start - a.start)) source = source.slice(0, start) + text + source.slice(end);
+
+  return source;
+}
 
 const logger = rootLogger.scope("Places");
 
@@ -48,74 +81,69 @@ export interface TemplateRenameTarget {
 export function rewriteTemplateReferences(markdown: string, target: TemplateRenameTarget): string | undefined {
   const lines = markdown.split("\n");
   let changed = false;
-  let fenceLanguage: string | undefined;
-  let fenceMarker: string | undefined;
-  let inTemplateList = false;
-  let listIndent = 0;
+  for (const fence of scanMarkdownFences(lines).reverse()) {
+    const start = fence.start + 1;
 
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
-    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([A-Za-z][\w-]*)?/u);
+    if (fence.language === 'base') {
+      const rewritten = rewriteBasesTemplateReferences(fenceBody(lines, fence), target);
 
-    if (fence) {
-      const marker = fence[1];
-
-      if (fenceMarker === undefined) {
-        fenceMarker = marker;
-        fenceLanguage = fence[2];
-      } else if (marker[0] === fenceMarker[0] && marker.length >= fenceMarker.length) {
-        fenceMarker = undefined;
-        fenceLanguage = undefined;
+      if (rewritten !== undefined) {
+        lines.splice(start, fence.end - start, ...rewritten.split('\n').map(line => fence.prefix + line));
+        changed = true;
       }
-
-      inTemplateList = false;
       continue;
     }
+    if (!isPlacesCodeBlock(fence.language)) continue;
+    let inTemplateList = false;
+    let listIndent = 0;
 
-    if (fenceMarker === undefined || !fenceLanguage || !isPlacesCodeBlock(fenceLanguage)) continue;
+    for (let index = start; index < fence.end; index++) {
+      const prefix = lines[index].startsWith(fence.prefix) ? fence.prefix : '';
+      const line = lines[index].slice(prefix.length);
+      const keyMatch = line.match(/^(\s*)([A-Za-z]\w*)(\s*:\s*)(.*)$/u);
 
-    const keyMatch = line.match(/^(\s*)([A-Za-z]\w*)(\s*:\s*)(.*)$/u);
+      if (keyMatch) {
+        const [, indent, key, separator, value] = keyMatch;
 
-    if (keyMatch) {
-      const [, indent, key, separator, value] = keyMatch;
+        if (key.toLowerCase() !== TEMPLATE_KEY) {
+          inTemplateList = false;
+          continue;
+        }
 
-      if (key.toLowerCase() !== TEMPLATE_KEY) {
+        // `fromTemplate:` with nothing after it opens a YAML list; its items are
+        // the following `- ` lines at the key's own indent or deeper.
+        inTemplateList = value.trim().length === 0;
+        listIndent = indent.length;
+
+        if (!inTemplateList) {
+          const rewritten = rewriteValue(value, target);
+
+          if (rewritten !== undefined) {
+            lines[index] = `${prefix}${indent}${key}${separator}${rewritten}`;
+            changed = true;
+          }
+        }
+
+        continue;
+      }
+
+      if (!inTemplateList) continue;
+
+      const item = line.match(/^(\s*)(-\s+)(.*)$/u);
+
+      if (!item || item[1].length < listIndent) {
         inTemplateList = false;
         continue;
       }
 
-      // `fromTemplate:` with nothing after it opens a YAML list; its items are
-      // the following `- ` lines at the key's own indent or deeper.
-      inTemplateList = value.trim().length === 0;
-      listIndent = indent.length;
+      const rewritten = rewriteValue(item[3], target);
 
-      if (!inTemplateList) {
-        const rewritten = rewriteValue(value, target);
-
-        if (rewritten !== undefined) {
-          lines[index] = `${indent}${key}${separator}${rewritten}`;
-          changed = true;
-        }
+      if (rewritten !== undefined) {
+        lines[index] = `${prefix}${item[1]}${item[2]}${rewritten}`;
+        changed = true;
       }
-
-      continue;
     }
 
-    if (!inTemplateList) continue;
-
-    const item = line.match(/^(\s*)(-\s+)(.*)$/u);
-
-    if (!item || item[1].length < listIndent) {
-      inTemplateList = false;
-      continue;
-    }
-
-    const rewritten = rewriteValue(item[3], target);
-
-    if (rewritten !== undefined) {
-      lines[index] = `${item[1]}${item[2]}${rewritten}`;
-      changed = true;
-    }
   }
 
   return changed ? lines.join("\n") : undefined;
@@ -241,7 +269,7 @@ export async function renameTemplateReferences(app: App, targets: readonly Templ
   if (targets.length === 0) return 0;
   let updated = 0;
 
-  for (const file of app.vault.getMarkdownFiles()) {
+  for (const file of app.vault.getFiles().filter(file => ['md', 'base'].includes(file.extension.toLowerCase()))) {
     try {
       const current = await app.vault.cachedRead(file);
 
@@ -249,9 +277,9 @@ export async function renameTemplateReferences(app: App, targets: readonly Templ
       // Decide from the cached copy: a note that merely mentions the key is
       // never written back. `process` writes whatever it is handed, and a write
       // means a new mtime, a modify event, and a sync of an unchanged note.
-      if (applyTargets(current, targets) === undefined) continue;
+      if (applyTargets(current, targets, file.extension.toLowerCase() === 'base') === undefined) continue;
 
-      await app.vault.process(file, data => applyTargets(data, targets) ?? data);
+      await app.vault.process(file, data => applyTargets(data, targets, file.extension.toLowerCase() === 'base') ?? data);
       updated++;
     } catch (error) {
       logger.warn("Could not update template references", { path: file.path, error });
@@ -266,11 +294,11 @@ export async function renameTemplateReferences(app: App, targets: readonly Templ
 }
 
 // Apply every rename to one note's text, or undefined when none of them matched.
-function applyTargets(markdown: string, targets: readonly TemplateRenameTarget[]): string | undefined {
+function applyTargets(markdown: string, targets: readonly TemplateRenameTarget[], bases = false): string | undefined {
   let result: string | undefined;
 
   for (const target of targets) {
-    const next = rewriteTemplateReferences(result ?? markdown, target);
+    const next = bases ? rewriteBasesTemplateReferences(result ?? markdown, target) : rewriteTemplateReferences(result ?? markdown, target);
 
     if (next !== undefined) result = next;
   }
@@ -288,7 +316,7 @@ export class TemplateRenameQueue {
   private readonly pending: TemplateRenameTarget[] = [];
   private timer: number | null = null;
 
-  constructor(private readonly app: App, private readonly onUpdated: () => void) {}
+  constructor(private readonly app: App, private readonly onDefaultChanged: () => void, private readonly defaultTemplate?: { get(): string; set(value: string): Promise<void> }) {}
 
   // Note a rename; scans only if the renamed note actually defined a template.
   async queue(oldPath: string, newPath: string): Promise<void> {
@@ -301,14 +329,26 @@ export class TemplateRenameQueue {
 
     this.pending.push(target);
     if (this.timer !== null) window.clearTimeout(this.timer);
-    this.timer = window.setTimeout(() => { void this.flush(); }, BATCH_WINDOW_MS);
+    this.timer = window.setTimeout(() => { void this.flush().catch(error => logger.warn('Could not update template references', error)); }, BATCH_WINDOW_MS);
   }
 
   private async flush(): Promise<void> {
     this.timer = null;
     const targets = this.pending.splice(0);
 
-    if (await renameTemplateReferences(this.app, targets) > 0) this.onUpdated();
+    await renameTemplateReferences(this.app, targets);
+
+    if (this.defaultTemplate) {
+      const original = this.defaultTemplate.get();
+      let reference = original;
+
+      for (const target of targets) reference = rewriteValue(reference, target) ?? reference;
+
+      if (reference !== original) {
+        await this.defaultTemplate.set(reference);
+        this.onDefaultChanged();
+      }
+    }
   }
 
   dispose(): void {

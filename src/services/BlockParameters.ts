@@ -1,61 +1,41 @@
-import { App, MarkdownPostProcessorContext } from "obsidian";
-import { ParsedCodeBlock } from 'places/core';
+import type { App, MarkdownPostProcessorContext } from "obsidian";
+import type { ParsedCodeBlock } from 'places/core';
 import { MapRefreshService } from "./MapRefreshService";
-import { QueryParameterState, createBlockParameterTransform } from "./QueryParameterState";
-import { parseQueryParameterDefinitions, resolveOptionsQueries, settingsUseParameters } from "places/core";
-import { renderParameterStrip } from "../ui/ParameterStrip";
-import { normalizeQueryParameterLayout, normalizeQueryParameterPosition } from "../ui/QueryParameterControls";
+import { BlockParameterScopes, createBlockParameterTransform, parameterStripSettings } from "./ParameterScopes";
 import { readNoteProperties } from "./NoteProperties";
-import { parseBooleanOptional } from "places-shared/settings";
-import { VaultQueryService } from "./VaultQueryService";
+import type { ParameterScope } from "vaultquery/api";
 
 export interface AppliedBlockParameters {
-  // Also renders transform errors. Call after the block content rendered.
-  renderStrip: () => Promise<void>;
+  parameterScope?: ParameterScope;
+  renderStrip: () => void;
 }
 
-export class BlockParameterSupport {
-  constructor(private app: App, private vaultQueryService: VaultQueryService) {}
+const REFRESH_DELAY_MS = 250;
 
-  // Drives note-scoped refresh registration.
-  blockUsesParameters(parsedBlock: ParsedCodeBlock): boolean {
-    return parsedBlock.settings.queryParameters !== undefined || settingsUseParameters(parsedBlock.settings);
-  }
+export class BlockParameterSupport {
+  constructor(private app: App, private scopes: BlockParameterScopes) {}
 
   async apply(parsedBlock: ParsedCodeBlock, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<AppliedBlockParameters | null> {
-    const stateKey = QueryParameterState.getStateKey(ctx.sourcePath, ctx.getSectionInfo(el)?.lineStart, JSON.stringify(parsedBlock));
-    const runQuery = (sql: string): Promise<unknown[]> => this.vaultQueryService.executeQuery(sql, ctx.sourcePath);
-
+    const settings = parsedBlock.settings;
     let transformErrors: string[] = [];
     const transform = createBlockParameterTransform(
-      stateKey,
+      resolved => this.scopes.scopeFor(el, ctx, resolved, { delayMs: REFRESH_DELAY_MS, onChange: () => { void MapRefreshService.getInstance().refreshBlockForElement(el); } }),
       errors => { transformErrors = errors; },
-      definitions => resolveOptionsQueries(definitions, runQuery, QueryParameterState.peek(stateKey)),
-      ctx.sourcePath,
       () => readNoteProperties(this.app, ctx.sourcePath),
     );
-    const { parameterSignature } = await transform(parsedBlock);
+    const transformed = await transform(settings);
+    const { parameterSignature, parameterScope } = transformed;
 
-    if (parameterSignature === '' && transformErrors.length === 0) {
-      return null;
-    }
+    parsedBlock.settings = transformed.settings;
 
-    const { definitions } = parseQueryParameterDefinitions(parsedBlock.settings.queryParameters);
+    if (parameterSignature === '' && !parameterScope && transformErrors.length === 0) return null;
 
     return {
-      renderStrip: () => renderParameterStrip({
-        app: this.app,
-        container: el,
-        definitions,
-        stateKey,
-        position: normalizeQueryParameterPosition(parsedBlock.settings.queryParametersPosition ?? 'above'),
-        layout: normalizeQueryParameterLayout(parsedBlock.settings.queryParametersLayout),
-        collapsed: parseBooleanOptional(parsedBlock.settings.queryParametersCollapsed),
-        runQuery,
-        rebuildOnDependentOptions: false,
-        onValuesApplied: () => { void MapRefreshService.getInstance().refreshBlockForElement(el); },
-        addChild: child => ctx.addChild(child),
-        transformErrors,
+      parameterScope,
+      renderStrip: () => this.scopes.renderStrip(el, el, {
+        ...parameterStripSettings(settings, 'above'),
+        declared: settings.queryParameters !== undefined,
+        errors: transformErrors,
       }),
     };
   }

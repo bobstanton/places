@@ -1,8 +1,8 @@
 import { logger } from "places-shared/utils";
 import { Place } from "places-shared/place";
-import { Coordinate, PlacesBoundingBox } from "places-shared/geo";
-import { IPlacesService, parseNearQuery } from "places-shared/services";
-import type { PartialPlacesResultsCallback } from "places-shared/services";
+import { Coordinate, isValidCoordinate, PlacesBoundingBox } from "places-shared/geo";
+import { IPlacesService, parseNearQuery, parsePlaceSearchExclusions } from "places-shared/services";
+import type { BoundedSearchOptions, PartialPlacesResultsCallback } from "places-shared/services";
 import { distance } from "fastest-levenshtein";
 import { Notice } from "obsidian";
 
@@ -27,7 +27,7 @@ export interface PlacesServiceLookup {
 }
 
 export class AggregatorApiService implements IPlacesService {
-  constructor(private servicesRegistry: PlacesServiceLookup) {}
+  constructor(private servicesRegistry: PlacesServiceLookup, private getExclusions: () => readonly string[] = () => []) {}
 
   private get services(): IPlacesService[] {
     return this.servicesRegistry.getAll();
@@ -37,7 +37,7 @@ export class AggregatorApiService implements IPlacesService {
     return this.search(query, onPartialResults);
   }
 
-  private async search(query: string, onPartialResults?: PartialResultsCallback, bounds?: PlacesBoundingBox): Promise<Place[]> {
+  private async search(query: string, onPartialResults?: PartialResultsCallback, bounds?: readonly PlacesBoundingBox[], options?: BoundedSearchOptions): Promise<Place[]> {
     const services = this.services;
 
     if (services.length === 0) {
@@ -48,37 +48,44 @@ export class AggregatorApiService implements IPlacesService {
 
     if (query.length < 3) return [];
 
+    const exclusions = parsePlaceSearchExclusions(this.getExclusions());
+    const searchOptions = { ...options, ...exclusions.options };
     const lookups = services.flatMap(service => {
-      if (!bounds) return [() => service.lookupPlace(query)];
+      if (!bounds) return service.supportsUnboundedSearch === false ? [] : [() => service.lookupPlace(query, undefined, searchOptions)];
       const boundedLookup = service.lookupPlaceInBounds?.bind(service);
 
-      return boundedLookup ? [() => boundedLookup(query, bounds)] : [];
+      return boundedLookup ? bounds.map(box => async () => {
+        const results = await boundedLookup(query, box, undefined, searchOptions);
+
+        return this.filterResultsToBounds(results, box);
+      }) : [];
     });
 
     if (lookups.length === 0) {
-      new Notice("No enabled place provider supports bounded search.");
+      if (bounds) new Notice("No enabled place provider supports bounded search.");
 
       return [];
     }
 
+    let snapshot: Place[] | undefined;
     const accumulated = new Map<string, Place>();
     const scoreCache = new WeakMap<Place, number>();
     const outcomes = await Promise.all(lookups.map(async lookup => {
       let results: Place[];
 
       try {
-        results = await lookup();
+        results = (await lookup()).filter(exclusions.includes);
       } catch (error) {
         logger.warn('Geocoding provider failed during aggregation', error);
 
         return false;
       }
 
-      if (bounds) results = this.filterResultsToBounds(results, bounds);
       this.accumulateResults(accumulated, results);
 
-      if (results.length > 0) {
-        onPartialResults?.(this.sortResults([...accumulated.values()], query, scoreCache, true));
+      if (results.length && onPartialResults) {
+        snapshot = this.sortResults([...accumulated.values()], query, scoreCache, options?.literalName);
+        onPartialResults(snapshot);
       }
 
       return true;
@@ -88,7 +95,7 @@ export class AggregatorApiService implements IPlacesService {
       new Notice("Every enabled place provider failed. Check the developer console for details.");
     }
 
-    return this.sortResults([...accumulated.values()], query, scoreCache, true);
+    return snapshot ?? this.sortResults([...accumulated.values()], query, scoreCache, options?.literalName);
   }
 
   private normalizeText(text: string): string {
@@ -171,14 +178,6 @@ export class AggregatorApiService implements IPlacesService {
     return `${nameNorm}|${latRounded}|${lonRounded}`;
   }
 
-  private deduplicateResults(results: Place[]): Place[] {
-    const deduplicated = new Map<string, Place>();
-
-    this.accumulateResults(deduplicated, results);
-
-    return [...deduplicated.values()];
-  }
-
   private accumulateResults(accumulated: Map<string, Place>, results: Place[]): void {
     for (const result of results) {
       const key = this.getDeduplicationKey(result);
@@ -191,31 +190,17 @@ export class AggregatorApiService implements IPlacesService {
   }
 
   private filterResultsToBounds(results: Place[], bounds: PlacesBoundingBox): Place[] {
-    return results.filter(place => {
-      if (!Number.isFinite(place.latitude) || !Number.isFinite(place.longitude)) {
-        return true;
-      }
-
-      // Placeholder coordinates awaiting resolvePlace (Mapbox suggest) cannot
-      // be bounds-checked; the result stays and resolves on selection.
-      if (place.coordinatesPending) {
-        return true;
-      }
-
-      return bounds.contains(place.latitude, place.longitude);
-    });
+    return results.filter(place => place.coordinatesPending || (isValidCoordinate(place) && bounds.containsCoordinate(place)));
   }
 
-  private sortResults(allResults: Place[], query: string, scoreCache?: WeakMap<Place, number>, alreadyUnique = false): Place[] {
-    const uniqueResults = alreadyUnique ? allResults : this.deduplicateResults(allResults);
-
-    const parsedQuery = parseNearQuery(query);
+  private sortResults(uniqueResults: Place[], query: string, scoreCache: WeakMap<Place, number>, literalName = false): Place[] {
+    const parsedQuery = literalName ? null : parseNearQuery(query);
     const searchTerm = parsedQuery ? parsedQuery.poi : query;
     const queryNorm = this.normalizeText(searchTerm);
 
     const scored = uniqueResults.map(place => ({
       place,
-      score: scoreCache?.get(place) ?? this.calculateAndCacheScore(place, queryNorm, scoreCache)
+      score: scoreCache.get(place) ?? this.calculateAndCacheScore(place, queryNorm, scoreCache)
     }));
 
     scored.sort((a, b) => {
@@ -227,14 +212,10 @@ export class AggregatorApiService implements IPlacesService {
     return scored.map(s => s.place);
   }
 
-  public rankResults(results: Place[], query: string): Place[] {
-    return this.sortResults(results, query);
-  }
-
-  private calculateAndCacheScore(place: Place, queryNorm: string, cache?: WeakMap<Place, number>): number {
+  private calculateAndCacheScore(place: Place, queryNorm: string, cache: WeakMap<Place, number>): number {
     const score = this.calculateRelevanceScore(place, queryNorm);
 
-    cache?.set(place, score);
+    cache.set(place, score);
 
     return score;
   }
@@ -308,7 +289,7 @@ export class AggregatorApiService implements IPlacesService {
     ];
     const textFieldCount = textFields.filter(value => Boolean(value?.trim())).length;
     const hasLocation = place.coordinatesPending
-      || (Number.isFinite(place.latitude) && Number.isFinite(place.longitude));
+      || isValidCoordinate(place);
 
     return textFieldCount + Number(hasLocation) + Number(this.getUniqueTagCount(place) > 0);
   }
@@ -336,7 +317,15 @@ export class AggregatorApiService implements IPlacesService {
     return this.services.length > 0;
   }
 
+  hasUnboundedSearchProvider(): boolean {
+    return this.services.some(service => service.supportsUnboundedSearch !== false);
+  }
+
+  lookupPlaceNameInArea(name: string, boxes: readonly PlacesBoundingBox[], onPartialResults: PartialResultsCallback): Promise<Place[]> {
+    return this.search(name, onPartialResults, boxes, { literalName: true });
+  }
+
   async lookupPlaceInBounds(query: string, bounds: PlacesBoundingBox, onPartialResults?: PartialResultsCallback): Promise<Place[]> {
-    return this.search(query, onPartialResults, bounds);
+    return this.search(query, onPartialResults, [bounds]);
   }
 }

@@ -1,6 +1,7 @@
-import { Coordinate, DistanceCalculator } from "places-shared/worker-safe";
+import { DistanceCalculator } from "places-shared/worker-safe";
 import { METERS_PER_DEGREE_LAT } from "./spatial";
-import { SpatialUtils } from "./SpatialUtils";
+import { SpatialBuckets } from "./SpatialBuckets";
+import * as SpatialUtils from "./SpatialUtils";
 
 export interface SpatialRadiusGridResult<T> {
   data: T;
@@ -8,7 +9,7 @@ export interface SpatialRadiusGridResult<T> {
 }
 
 export class SpatialRadiusGrid<T> {
-  private grid: Map<string, Array<{ lat: number; lon: number; data: T }>> = new Map();
+  private readonly grid = new SpatialBuckets<{ lat: number; lon: number; data: T }>();
 
   constructor(private cellSizeDegrees: number) {}
 
@@ -17,63 +18,34 @@ export class SpatialRadiusGrid<T> {
   }
 
   add(lat: number, lon: number, data: T): void {
-    const key = this.getCellKey(lat, lon);
-    let bucket = this.grid.get(key);
-
-    if (!bucket) {
-      bucket = [];
-      this.grid.set(key, bucket);
-    }
-
-    bucket.push({ lat, lon, data });
+    this.grid.add(Math.floor(lat / this.cellSizeDegrees), Math.floor(lon / this.cellSizeDegrees), { lat, lon, data });
   }
 
-  addCoordinate(coordinate: Coordinate, data: T): void {
-    this.add(coordinate.latitude, coordinate.longitude, data);
-  }
-
-  findNearby(lat: number, lon: number, maxDistanceM: number): Array<SpatialRadiusGridResult<T>> {
-    const results: Array<SpatialRadiusGridResult<T>> = [];
-    const cellLat = Math.floor(lat / this.cellSizeDegrees);
-    const cellLon = Math.floor(lon / this.cellSizeDegrees);
+  visitNearby(lat: number, lon: number, maxDistanceM: number, visit: (data: T, distance: number) => boolean | void): boolean {
+    const row = Math.floor(lat / this.cellSizeDegrees);
+    const column = Math.floor(lon / this.cellSizeDegrees);
     const { latSpan, lonSpan } = SpatialUtils.neighborCellSpan(lat, maxDistanceM, this.cellSizeDegrees);
 
-    for (let dLat = -latSpan; dLat <= latSpan; dLat++) {
-      for (let dLon = -lonSpan; dLon <= lonSpan; dLon++) {
-        const bucket = this.grid.get(`${cellLat + dLat},${cellLon + dLon}`);
+    return this.grid.visit(row, column, latSpan, lonSpan, item => {
+      const distance = DistanceCalculator.haversineDistanceMeters(lat, lon, item.lat, item.lon);
 
-        if (!bucket) continue;
-
-        for (const item of bucket) {
-          const distance = DistanceCalculator.haversineDistanceMeters(lat, lon, item.lat, item.lon);
-
-          if (distance <= maxDistanceM) {
-            results.push({ data: item.data, distance });
-          }
-        }
-      }
-    }
-
-    return results;
+      if (distance <= maxDistanceM) return visit(item.data, distance);
+    });
   }
 
   findNearest(lat: number, lon: number, maxDistanceM: number): SpatialRadiusGridResult<T> | null {
     let nearest: SpatialRadiusGridResult<T> | null = null;
 
-    for (const result of this.findNearby(lat, lon, maxDistanceM)) {
-      if (!nearest || result.distance < nearest.distance) {
-        nearest = result;
-      }
-    }
+    this.visitNearby(lat, lon, maxDistanceM, (data, distance) => {
+      if (!nearest || distance < nearest.distance) nearest = { data, distance };
+
+      return distance === 0;
+    });
 
     return nearest;
   }
 
   clear(): void {
     this.grid.clear();
-  }
-
-  private getCellKey(lat: number, lon: number): string {
-    return SpatialUtils.degreeGridKey(lat, lon, this.cellSizeDegrees);
   }
 }

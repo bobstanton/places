@@ -3,11 +3,11 @@ id: compare-help
 title: Places Compare Tracks Help
 ---
 
-# Places Compare Tracks Help
+# Places compare tracks help
 
-Find overlap between two tracks.
+Compare route overlap, distance and elevation for two tracks.
 
-## Basic Usage
+## Basic usage
 
 ~~~places-compare
 track1: [[Lake Scranton Weekend Run]]
@@ -16,96 +16,70 @@ track2: [[Fun Run Training Route]]
 
 ## Settings
 
-| Setting         | Description                                                                                                                                                                            | Examples                                                      |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| track1          | Wiki-link to first track file (required)                                                                                                                                               | `[[Lake Scranton Weekend Run]]`                               |
-| track2          | Wiki-link to second track file (required)                                                                                                                                              | `[[Lake Scranton Weekend Run]]`                               |
-| tolerance       | Maximum distance to consider points as matching. Uses configured units (meters/feet)                                                                                                   | **50**, 25, 100, 200                                          |
-| height          | Height of the mini-map                                                                                                                                                                 | **300px**, 400px, 500px                                       |
-| width           | Width of everything the block renders, its legend and info included. A percentage measures the note's width, vw the window's                                                           | **100%**, 50%, 800px                                          |
-| mapProvider     | Which map provider to use                                                                                                                                                              | **default**, {{dynamic:mapProviderNames}}                     |
-| showMiniMap     | Show the comparison map                                                                                                                                                                | **true**, false                                               |
-| showMetrics     | Show the metrics tables                                                                                                                                                                | **true**, false                                               |
-| poiDiscovery    | Enable clicking base-map POIs on the mini-map. Defaults off for this utility map                                                                                                       | true, **false**                                               |
-| autorefresh     | Re-render when the vault index changes                                                                                                                                                 | **true**, false                                               |
-| queryParameters | UI controls that adjust the block without editing it; `queryParametersPosition`, `queryParametersLayout`, and `queryParametersCollapsed` place them. See `places-queryparameters-help` | `- name: limit`<br>`  type: int`<br>`  min: 1`<br>`  max: 40` |
-| style           | Map style (provider-specific)                                                                                                                                                          | varies by provider                                            |
+Block settings override `fromTemplate` entries, which override the vault template. Template queries, overlays and routes are ignored.
 
-## Output Sections
+| Setting            | Description                                                                              | Examples                                                                                                                                 |
+| ------------------ | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| track1             | Wiki-link to first track file (required)                                                 | `[[Lake Scranton Weekend Run]]`                                                                                                          |
+| track2             | Wiki-link to second track file (required)                                                | `[[Steamtown Evening Run]]`                                                                                                              |
+| tolerance          | Maximum point separation. Bare numbers use the configured units (meters or feet)         | **50**                                                                                                                                   |
+| height             | Height of the mini-map                                                                   | **300px**                                                                                                                                |
+| width              | Total block width including the legend and information panel                             | **100%** - full note width<br>`100vw` - full window width                                                                                |
+| fromTemplate       | Inherit map appearance from one or more template notes. Later templates take precedence. | `[[Base Map Template]]`                                                                                                                  |
+| useDefaultTemplate | Apply the vault template before explicit templates and block settings                    | **true** - apply<br>`false` - skip                                                                                                       |
+| terrain            | Configure elevation, hillshade and color relief as in a Places map.                      |                                                                                                                                          |
+| pitch              | Allow tilting the map.                                                                   | `false`                                                                                                                                  |
+| initialCenter      | Initial map center as latitude, longitude.                                               | `41.408, -75.662`                                                                                                                        |
+| projection         | Map shape at low zoom                                                                    | **auto** - follow the map style<br>`mercator` - keep the map flat at every zoom level<br>`globe` - show the Earth as a globe at low zoom |
+| initialZoom        | Initial map zoom level.                                                                  | `auto` - fit the available data                                                                                                          |
+| minZoom            | Minimum map zoom level.                                                                  | `0`                                                                                                                                      |
+| mapProvider        | Source of the base map                                                                   | {{dynamic:mapProviderNames}}                                                                                                             |
+| showMiniMap        | Show the comparison map                                                                  | **true**                                                                                                                                 |
+| showMetrics        | Show the metrics tables                                                                  | **true**                                                                                                                                 |
+| poiDiscovery       | Enable clicking base-map POIs on the mini-map                                            | **false**                                                                                                                                |
+| autorefresh        | Re-render when the vault index changes                                                   | **true**                                                                                                                                 |
+| queryParameters    | Interactive block settings. See `places-queryparameters-help` for controls and layout    | `queryParameters:`<br>`  - name: limit`<br>`    type: int`<br>`    min: 1`<br>`    max: 40`                                              |
+| style              | Map style (provider-specific)                                                            | `streets`                                                                                                                                |
 
-### Relationship Badge
+## Output sections
 
-The header shows a badge indicating the overall relationship:
+### Relationship badge
 
-- **No Overlap** - Tracks don't share any common route
-- **Partial Overlap** - Tracks share some sections but diverge elsewhere
-- **Continuation** - Tracks appear to continue one another (end-to-start connection)
-- **Subset** - One track is mostly contained within the other
-- **Nearly Identical** - Tracks follow almost the same route (>90% overlap)
+- **No Overlap** - No shared route
+- **Partial Overlap** - Some shared sections
+- **Continuation** - One track ends near the start of the other
+- **Subset** - Most of one track lies within the other
+- **Nearly Identical** - Over 90% overlap
 
-### Mini-Map
+### Mini-map
 
-Both tracks displayed together:
-- 🔵 **Blue** - Track 1
-- 🟠 **Orange** - Track 2
+Track 1 appears in blue and track 2 in orange.
 
-### Overlap Analysis
+### Overlap analysis
 
-- **Track A within tolerance** - What percentage of Track A's route is within the tolerance distance of Track B
-- **Track B within tolerance** - What percentage of Track B's route is within the tolerance distance of Track A
-- **Shared distance** - The approximate distance where both tracks run together
-- **Direction** - Whether tracks run the same direction, opposite directions, or mixed
+Each percentage measures the share of one track within `tolerance` of the other. A short track can overlap most of its own length but cover little of a longer route. Shared distance estimates the common length.
 
-### Track Comparison
+### Track comparison
 
-Shows distance and elevation (if available) for both tracks in a comparison table:
-- Distance for each track and the difference
-- Elevation gain for each track and the difference
-- Elevation loss for each track and the difference
+The table compares distance and available elevation gain and loss, including differences.
 
-### Key Points
+### Key points
 
-Shows locations where tracks diverge or converge:
-- ↗️ **Divergence** - Where tracks split apart
-- ↘️ **Convergence** - Where tracks come back together
-- 🔗 **Continuation gap** - The gap distance if tracks are continuations
+Key points mark where routes split or rejoin and show the gap between continuing tracks.
 
-## Comparison Method
+## Comparison method
 
-### Tolerance Setting
+### Tolerance
 
-The `tolerance` parameter controls how close points need to be to count as "matching":
-- Lower values (25m) - Tracks must be very close to match
-- Higher values (100m+) - Allows for parallel routes or slight variations
+Reduce `tolerance` for close matches. Increase it for parallel routes.
 
-### Overlap Calculation
+### Direction detection
 
-1. Walk Track A point by point.
-2. For each point, find the closest point on Track B.
-3. If that point is within `tolerance`, count the local segment as overlapping.
-4. Turn the matched length into a percentage of Track A.
-5. Run the same pass in reverse. The two percentages can differ, especially when one track is a short section of the other.
-
-### Direction Detection
-
-Compares the bearing (compass direction) of matched segments:
-- Most matched segments point the same way: "Same direction"
-- Most matched segments point opposite ways: "Opposite directions"
-- Significant variation: "Mixed directions"
+Bearings of matched segments determine the direction. The majority determines **Same direction** or **Opposite directions**. Significant variation gives **Mixed directions**.
 
 ## Examples
 
-### Compare Two Hikes
-
-~~~places-compare
-track1: [[Morning Run - Monday]]
-track2: [[Morning Run - Tuesday]]
-tolerance: 30
-~~~
-
-### Compare with Larger Tolerance
-
-Parallel trails need slack:
+### Compare with larger tolerance
 
 ~~~places-compare
 track1: [[Poor Richards Run]]
@@ -114,9 +88,7 @@ tolerance: 100
 height: 500px
 ~~~
 
-### Compare Without Map
-
-Metrics only:
+### Compare without map
 
 ~~~places-compare
 track1: [[Morning Run - Wednesday]]

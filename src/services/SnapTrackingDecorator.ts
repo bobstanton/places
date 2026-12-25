@@ -1,4 +1,4 @@
-import { ISnapService, SnapRequest, SnapResult } from "places-shared/services";
+import { ISnapService, SnapRequest, SnapResult, type SnapOptionSupport } from "places-shared/services";
 import { ServiceTrackingDecoratorBase } from "../ServiceDecorators";
 import { API_USAGE_SERVICES, type ApiUsageOrigin, type ApiUsageRecorder } from "places-shared/services";
 
@@ -19,7 +19,7 @@ export class SnapTrackingDecorator
   }
 
   // Pass-through: the decorator counts calls, it does not change what the provider supports.
-  describeUnsupportedRequest(request: SnapRequest): string[] {
-    return this.wrappedService.describeUnsupportedRequest?.(request) ?? [];
+  getOptionSupport(): SnapOptionSupport | undefined {
+    return this.wrappedService.getOptionSupport?.();
   }
 }

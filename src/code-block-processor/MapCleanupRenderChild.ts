@@ -5,7 +5,7 @@ import { cleanupMapContainer } from "../services/MapSurfaceCleanup";
 const MAP_CONTAINER_SELECTOR = '.places-map-container';
 
 export class MapCleanupRenderChild extends MarkdownRenderChild {
-  onunload(): void {
+  override onunload(): void {
     const mapContainer = this.containerEl.matches(MAP_CONTAINER_SELECTOR)
       ? this.containerEl
       : this.containerEl.querySelector<HTMLElement>(MAP_CONTAINER_SELECTOR);

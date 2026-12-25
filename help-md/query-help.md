@@ -5,53 +5,67 @@ title: Query Help
 
 # Querying places with VaultQuery
 
-The `query` setting runs a [VaultQuery](https://community.obsidian.md/plugins/vaultquery) SQL query to find place notes and track files. Queries for note properties require VaultQuery's "Index frontmatter" setting.
+Use `query` to find notes and track files with [VaultQuery](https://community.obsidian.md/plugins/vaultquery). Enable **Index frontmatter** to query note properties.
 
 ~~~places
-mapProvider: mapbox
 height: 500px
 query: SELECT * FROM places
 ~~~
 
+While editing a `query`, VaultQuery suggests tables, columns, functions and `{this.*}` placeholders. This needs a VaultQuery release that provides suggestions to other plugins.
+
 Dataview queries are also supported with `dataview:`.
+
+## Experimental vector tiles
+
+Use `markerRenderer: tiled` with a provider that supports local vector tiles. In Bases, select **Marker renderer > tiled**. The default is `native`.
+
+~~~places
+markerRenderer: tiled
+query: SELECT path, title, location, icon FROM places_simple
+~~~
+
+Select numeric `latitude` and `longitude` for visible-tile queries while panning. With `location`, `path`, overlay or marker style columns, Places reads the full result once. Tracks keep their standard renderer. Tiling creates no PMTiles file.
+
+Marker search and export read the full result. Named route stops and isochrone centers use matching rows.
+
+Tiled markers inherit global styles. Override `iconStyles`, `labelStyles` or `labelTemplate` per map. Popups retain the original place name.
+
+Tiled markers support `iconImage` and `iconRotation`. Radius, marker filters and per-row styles apply before tiling. Changing a filter parameter rebuilds the marker tiles.
+
+Tiled maps ignore the global cluster threshold. Set `clusterThreshold` to a positive number on the map to enable clustering. Leave it blank or set it to `0` to keep markers separate. Requesting clustering without a positive threshold or choosing a provider without local vector tile support displays an error.
 
 ## The current note
 
-`{this.*}` placeholders resolve against the containing note before the query runs, quoted and escaped for SQL. `{this.outgoingLinks}` formats every link the note makes (body and frontmatter) for `IN (...)`. One query maps everything the note links to:
+`{this.*}` resolves against the containing note before execution, with SQL quoting and escaping. Use `{this.outgoingLinks}` in `IN (...)` for links in the body and frontmatter.
 
 ~~~places
-mapProvider: openfreemap
 query: SELECT * FROM places WHERE path IN ({this.outgoingLinks}) ORDER BY title
 ~~~
 
-Declaring a `query` (or any explicit source) suppresses the note's own frontmatter Location fallback. A query that excludes the current note with `WHERE path != '{this.path}'` is honored rather than having the note silently re-added.
+An explicit source disables the frontmatter Location fallback. Use `WHERE path != '{this.path}'` to exclude the current note.
 
-Frontmatter values resolve the same way (`{this.Rating}`), alongside built-ins such as `{this.folder}`, `{this.tags}`, and `{this.today}`. The full placeholder list is in VaultQuery's own help.
+Use `{this.Rating}` for a frontmatter property. `{this.title}` returns the file name without its extension. `{this.frontmatter.title}` reads the title property.
 
 ## Views
 
-Places creates four convenience views over VaultQuery's data:
-
-| View          | Columns                                                                                                                                | Use Case                                           |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| places        | path, `title`, `note_tags`, `note_modified`, `note_size`, overlay_source, overlay_cache, and all indexed scalar frontmatter properties | Markers, tracks, and data for templates and styles |
-| places_simple | path, title, location, icon                                                                                                            | Fast queries for basic markers                     |
-| places_tracks | Same columns as `places`                                                                                                               | Track queries with the full property set           |
+| View          | Columns                                                                                                                     | Use Case                                           |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| places        | path, `title`, `note_tags`, `note_modified`, `note_size`, overlay_source, overlay_cache, and indexed frontmatter properties | Markers, tracks, and data for templates and styles |
+| places_simple | path, title, location, icon                                                                                                 | Fast queries for basic markers                     |
+| places_tracks | Same columns as `places`                                                                                                    | Track queries with the full property set           |
 
 | places_files | path, title, file details, content_status, content_error, overlay_source | Indexed GPX, FIT and GeoJSON files |
 
 `places_tracks` does not filter out notes without tracks. Both full views expose `overlay_source` and `overlay_cache`, even when no note currently has those properties.
 
-A track-only map keeps the notes that store overlay data:
+Filter for notes with overlay data.
 
 ~~~places
-mapProvider: leaflet
 query: SELECT * FROM places_tracks WHERE overlay_source IS NOT NULL
 track:
   colorBy: elevation
 ~~~
-
-The views join freely with VaultQuery's own tables; `places-queryparameters-help` filters on `notes.size` this way.
 
 ## Track files
 
@@ -65,7 +79,7 @@ track:
   defaultVisibility: visible
 ~~~
 
-The filename supplies the title. A file's tracks, segments and waypoints belong to one place. A query can override the title and settings as it does for place notes.
+Each file groups its tracks, segments and waypoints into one place. The filename supplies the default title.
 
 When selecting individual columns, include `overlay_source`:
 
@@ -75,9 +89,9 @@ track:
   defaultVisibility: visible
 ~~~
 
-Returning only `path` does not load a path overlay. Queries use the contents indexed by VaultQuery, including when inspecting a track. In manual indexing mode, changes appear after reindexing. Unavailable or invalid contents produce a message for that file; other valid places still load. Add `WHERE content_status = 'ready'` to exclude unavailable contents.
+Overlay loading and track inspection require indexed content. In manual mode, reindex after changes. Errors affect only the invalid file. Use `WHERE content_status = 'ready'` to skip unavailable files.
 
-Direct queries can return `content AS overlay_source` from `other_files`. Text and binary contents are supported without encoding them in SQL. The note views keep their existing results. To combine them explicitly:
+For direct queries on `other_files`, return `content AS overlay_source` for text or binary data. Use `UNION ALL` to combine files and notes.
 
 ~~~places
 query: |
@@ -91,7 +105,7 @@ track:
 
 ## Photos
 
-`image_files` holds the Exif of every image VaultQuery indexes, including its coordinates. Turn on **Index image metadata** under VaultQuery's **Other files** settings. Its `location` column is the same `latitude, longitude` text the note views return. A geotagged photo needs no note and no `Location` property.
+Enable **Other files > Index image metadata** in VaultQuery. Geotagged images in `image_files` provide `location` as `latitude, longitude` without a place note.
 
 ~~~places
 query: |
@@ -106,22 +120,22 @@ popup:
     - renderer: image.preview
 ~~~
 
-`path` links the marker to the image. The built-in `image.preview` renderer draws the picture, then its capture time, camera and lens, and exposure, reading the `image_files` column names returned above. It reserves the photo's shape from `oriented_width` and `oriented_height` before the file decodes, and reports the formats a browser cannot decode - HEIC, TIFF, JPEG XL, and camera raw - in place of the picture. A note joined to its photo names the file in an `image_path` column. Clicking the picture opens it full screen; a right-click opens the file's own menu, carrying whatever the platform contributes - **Open in default app** and **Show in system explorer** on desktop. A photograph in one of VaultQuery's external folders is drawn from its absolute path, and its right-click menu offers the same two items plus **Copy path**, which is also how a HEIC or raw file no browser decodes still reaches a viewer.
+Use `path` for the image file or `image_path` when joining a photo to a note. `image.preview` uses the selected capture, camera, lens and exposure fields. Include `oriented_width` and `oriented_height` to reserve space before loading.
 
-Add `iconImage: "{this.path}"` to draw each photograph as its own marker rather than an icon glyph.
+Set `iconImage: "{this.path}"` to use each photo as its marker. Click a photo to open it full screen. The desktop context menu offers **Open in default app** and **Show in system explorer**. External images use absolute paths and also offer **Copy path**. Open unsupported formats such as camera raw in an external viewer.
 
-`captured` is milliseconds since the epoch; `captured_local` is the same moment as the camera wrote it. `gps_direction` is the bearing the camera faced, which `iconRotation` turns into a pointed marker.
+`captured` is epoch milliseconds. `captured_local` preserves camera time. Use `gps_direction` with `iconRotation` for camera bearing.
 
 ## Column rules
 
-- Indexed property columns are named in lowercase with underscores (`Rating` becomes `rating`, `Overlay Source` becomes `overlay_source`, and `track.colorBy` becomes `track_colorby`). Lookups are case-insensitive: `WHERE Rating > 80` resolves to `rating`. Refer to the indexed name, such as `interest_level`, rather than the original name with spaces. Explicit result aliases can contain dots and spaces; setting aliases use the dotted names described below.
-- The note name is `title` in every view, matching VaultQuery's `notes` table. In `places`, a frontmatter property also named `title` does not shadow it; the property's column is `"title:1"`.
-- Only single-value properties become columns. Properties stored as lists (tags, aliases, or anything set to the List type in Obsidian's property editor) are not included.
-- The exception is `note_tags` in both full views: the note's frontmatter tags joined with line breaks. Match a tag with `WHERE note_tags LIKE '%restaurant%'`.
+- Indexed property names use lowercase and underscores (`Overlay Source` becomes `overlay_source`, `track.colorBy` becomes `track_colorby`). SQL lookup ignores case. Quote aliases containing dots or spaces.
+- `title` is the note name. In `places`, a frontmatter property named `title` becomes `"title:1"`.
+- List properties return JSON array text. Missing properties return SQL `NULL`.
+- Both full views join frontmatter tags with line breaks in `note_tags`.
 
 ## Note properties and query overrides
 
-Return settings as individual columns, using exactly the same names as note properties. Quote dotted aliases in SQL:
+Return one column per setting. Quote dotted aliases.
 
 ~~~places
 query: |
@@ -136,20 +150,20 @@ track:
   defaultVisibility: hidden
 ~~~
 
-Precedence is **query rows > note properties > code block > global defaults**. Note properties supply values omitted by the query:
+**Query rows > note properties > code block > templates > global defaults**. Missing or null settings inherit.
 
 ~~~yaml
 track.colorBy: grade
 track.defaultVisibility: hidden
 ~~~
 
-There is no `places:` or `settings:` container or JSON column. Ordinary SQL expressions, including `CASE WHEN`, can compute each setting. Missing or null settings inherit. Use `track.defaultVisibility`, rather than `trackDefaultVisibility` or `defaulttrackvisibility`.
+Use dotted aliases such as `"track.defaultVisibility"` without a `places:` or `settings:` wrapper.
 
-A returned `path` loads the note's presentation properties and metadata directly, including list properties, even when the query selects only `path` and `location`. This also works with `places_simple`. The query must return `location` or drawable overlay contents, and any `icon`, `overlay_source`, or `overlay_cache` it needs; those omitted data columns are not filled from the note. Rows without a note path can use the same setting columns.
+`path` loads note metadata and presentation properties, including lists, even in `places_simple`. Return `location` or drawable overlay data explicitly, along with any required `icon`, `overlay_source` or `overlay_cache`. Rows without paths can also set presentation columns.
 
-For ordinary data, query values override note metadata. Presentation follows the specificity order above. Other returned columns remain data for templates and style conditions. Avoid duplicate aliases when adding setting columns to an existing projection.
+Query values override note metadata. Other columns remain available to templates and style conditions. Keep aliases unique.
 
-Popup content also uses individual columns, such as `'knap' AS "popup.content.renderer"` and `'Templates/Popup.knap.md' AS "popup.content.options.templateFile"`. Return `'none' AS "popup.content"` to clear the body. See `places-style-help` for the complete property inventory, style rules, zoom limits, and multiple popup sections.
+Popup content also uses individual columns, such as `'knap' AS "popup.content.renderer"` and `'99 - Templates/Place Details.knap.md' AS "popup.content.options.templateFile"`. Return `'none' AS "popup.content"` to clear the body. See `places-style-help` for the complete property inventory, style rules, zoom limits, and multiple popup sections.
 
 Renderer options use the corresponding block paths: `'captured, camera_model' AS "popup.content.options.fields"` overrides an inherited image renderer's metadata. For multiple sections, use `popup.content.0.options.fields`. `NULL` inherits; an empty string hides metadata. Renderer selection remains `popup.content.renderer`.
 
@@ -157,4 +171,71 @@ The pre-query `{this.*}` substitution described above also applies inside SQL st
 
 ## Interactive controls
 
-`queryParameters` adds UI controls that substitute values into the query and other block settings at render time. See `places-queryparameters-help`.
+See `places-queryparameters-help` for controls that change queries and block settings.
+
+## Overture Maps
+
+Enable Places - Overture Maps and **Settings > VaultQuery > Integrations > Plugin integrations > Third-party provider tables**. Each `places-overture-vaultquery` block defines a local table.
+
+~~~places-overture-vaultquery
+id: nearby-food
+location: 41.408, -75.662
+radius: 3mi
+categories: [restaurant, cafe]
+excludeCategories: fast_food_restaurant
+excludeClosed: true
+~~~
+
+~~~places
+query: |
+  SELECT name, location, tags, address, phone, website, category,
+         basic_category, taxonomy, attribution, gers_id AS source_id,
+         'place.details' AS "popup.content.renderer"
+  FROM overture_nearby_food
+  WHERE geo_within_radius(latitude, longitude, 41.408, -75.662, '1mi')
+  ORDER BY name
+~~~
+
+### Area and filters
+
+| Setting              | Description                                                                                                                                                      | Examples                               |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `id`                 | Unique table suffix. The name gains an `overture_` prefix, becomes lowercase and uses underscores for hyphens. Query parameters cannot set the ID.               | `"{this.title}"` - follow note renames |
+| `bbox`               | West, south, east, north. Split areas that cross the date line.                                                                                                  | `-75.68, 41.39, -75.64, 41.42`         |
+| `location`, `radius` | Use instead of `bbox` for a circular area. Enter latitude, longitude or a quoted link to a note with a `Location` property. Enter a positive radius in mi or km. |                                        |
+| `categories`         | Primary or basic categories and their descendants                                                                                                                | Omitted - include all categories       |
+| `excludeCategories`  | Exclude matching categories, descendants and alternate matches. Exclusions take priority.                                                                        |                                        |
+| `minConfidence`      | Minimum score from 0 to 1. Setting a minimum excludes places without a score.                                                                                    |                                        |
+| `excludeClosed`      | Whether to filter permanently closed places. Unknown status remains included.                                                                                    | `true` - skip closed places            |
+| `removeDuplicates`   | Whether to merge duplicate listings                                                                                                                              | `false` - keep duplicates              |
+| `duplicateRadius`    | Maximum distance for approximate matches in mi or km. Exact matches ignore the radius.                                                                           | **0.5mi**                              |
+
+Both category settings accept comma-separated [Overture category IDs](https://docs.overturemaps.org/guides/places/taxonomy-explorer/) or YAML lists. Hyphens and underscores are interchangeable. Name and tag rules in **Place search exclusions** also apply before saving rows. Refresh the table after changing those rules.
+
+Exact duplicates share a name, phone number and full numbered address. Nearby matches require the same name, top-level category, region and country within the configured radius. Places favors listings with a phone number, then higher confidence.
+
+### Downloads and refreshes
+
+| Setting          | Description                                                                        | Examples                                                          |
+| ---------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `loadMode`       | When to load the table                                                             | `lazy` - on first query<br>`eager` - during indexing              |
+| `cache`          | How long to reuse downloaded data                                                  | **24h** - one day<br>`forever` - never expire                     |
+| `storage`        | Where to store the table                                                           | `disk` - keep across restarts<br>Omitted - use the vault database |
+| `maxDownloadMiB` | Limit data downloaded per refresh before filtering. Catalog requests are excluded. |                                                                   |
+| `maxSnapshotMiB` | Limit filtered results before SQL runs.                                            |                                                                   |
+| `includeSources` | Whether to include raw source data. Attribution is always included.                | `true` - add the `sources` JSON column                            |
+
+Each device downloads its own area before category filtering. Either optional size limit stops an oversized refresh without saving partial results. Neither limits peak memory.
+
+### Columns and popups
+
+| Group          | Columns                                                                                   |
+| -------------- | ----------------------------------------------------------------------------------------- |
+| Place          | `gers_id`, `name`, `location`, `latitude`, `longitude`, `brand`                           |
+| Classification | `category`, `basic_category`, `top_level_category`, `taxonomy`, `tags`                    |
+| Contact        | `address`, `city`, `region`, `country`, `postal_code`, `website`, `phone`                 |
+| Listing        | `confidence`, `operating_status`, `version`, `release`, `attribution`, optional `sources` |
+
+`taxonomy` contains the category hierarchy as JSON. `tags` contains primary, basic and alternate categories as a JSON array of hyphenated tags, or SQL `NULL` for unclassified places. Match a tag with `WHERE EXISTS (SELECT 1 FROM json_each(tags) WHERE value = 'restaurant')`.
+
+Select `'place.details' AS "popup.content.renderer"` to show contact details, categories, tags and attribution. Select a comma-separated list as `"popup.content.options.fields"` to choose the fields. Return `NULL` for the renderer to inherit the map or note popup.

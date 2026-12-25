@@ -1,12 +1,11 @@
-import { App, Notice, TFile, normalizePath } from "obsidian";
+import { App, TFile } from "obsidian";
+import { renameNote } from "places-shared/obsidian/utils";
 import { Place } from "places-shared/place";
 import { matchMarkerIconRule } from "places-shared/map";
 import { IPlacesPluginSettings } from "places-shared/settings";
 import { formatDisplayCoordinate } from "places-shared/utils";
-import { formatPlaceNoteName } from "../services/PlaceNoteNaming";
-import { preparePlaceTags } from "../core/map/PlaceTagFilter";
+import { formatPlaceNoteName, preparePlaceTags } from "places/core";
 import { normalizeFrontmatterTags } from "places-shared/map";
-import { TemplateService } from "../services/TemplateService";
 
 export class PlaceNoteController {
   constructor(private readonly app: App, private readonly getSettings: () => IPlacesPluginSettings) {}
@@ -23,22 +22,8 @@ export class PlaceNoteController {
     const format = this.getSettings().noteNameFormat;
 
     if (!format) return;
-    const originalValues = TemplateService.extractValues(format, file.basename);
 
-    if (originalValues.size === 0) originalValues.set("placeLabel", file.basename);
-    const name = formatPlaceNoteName(file.basename, place, format, originalValues);
-
-    if (file.basename === name) return;
-    const folder = file.parent?.path;
-    const path = normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
-
-    if (this.app.vault.getFileByPath(path)) {
-      new Notice(`File already exists: ${name}.md`);
-
-      return;
-    }
-
-    await this.app.fileManager.renameFile(file, path);
+    await renameNote(this.app, file, formatPlaceNoteName(file.basename, { ...place }, format));
   }
 
   private buildFrontmatter(file: TFile, place: Place, frontmatter: Record<string, unknown>): Record<string, unknown> {

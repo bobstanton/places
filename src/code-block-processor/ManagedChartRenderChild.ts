@@ -21,7 +21,7 @@ class ManagedChartRenderChild extends MarkdownRenderChild {
     }
   }
 
-  onunload(): void {
+  override onunload(): void {
     this.dispose();
   }
 }

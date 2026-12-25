@@ -1,12 +1,10 @@
-import { renderUserHtmlTemplate, UserTemplateRenderError } from 'user-template-renderer';
+import { sanitizeHTMLToDom } from 'obsidian';
+import { compileUserFunction } from 'placeholder-resolver/core';
 import { getErrorMessage, logger, scalarToString } from "places-shared/utils";
 import { resourceUrl } from "places-shared/obsidian/utils";
-import { QueryParameterDefinition, QueryParameterValue } from 'places/core';
+import type { ParameterControlContext, ParameterValue } from 'vaultquery/api';
 
 // `control: custom` - a query parameter drawn by user JavaScript.
-//
-// Two scripts, both compiled and cached by user-template-renderer (the same
-// compiler, cache and error type the weather template block uses):
 //
 // - `render` returns the control's HTML. Required.
 // - `mount` runs after each render and wires behavior imperatively. Optional.
@@ -49,9 +47,9 @@ export interface CustomParameterApi {
   readonly min?: number;
   readonly max?: number;
   readonly step?: number;
-  readonly defaultValue: QueryParameterValue;
+  readonly defaultValue: ParameterValue;
   // Reads live: `mount` handlers see updates.
-  readonly value: QueryParameterValue;
+  readonly value: ParameterValue;
   // Resolved options, from `options:` or `optionsQuery:`. Empty when neither applies.
   readonly options: readonly string[];
   // Report a new value. Coerced and clamped; an unusable value is ignored.
@@ -96,38 +94,19 @@ function createHelpers(): CustomParameterHelpers {
   };
 }
 
-// `mount` bodies do DOM work rather than producing markup, but the shared
-// renderer requires an HTML string. An early `return` inside the user's body
-// leaves the wrapper intact, and a returned function is registered as a
-// teardown.
-function wrapMountSource(source: string): string {
-  return `const __cleanup = (() => {\n${source}\n})();\n`
-    + 'if (typeof __cleanup === "function") param.onDispose(__cleanup);\n'
-    + 'return "";';
-}
+export function renderCustomParameter(item: HTMLElement, context: ParameterControlContext): (value: ParameterValue) => void {
+  const definition = context.definition;
+  const render = typeof definition.extra.render === 'string' ? definition.extra.render : '';
+  const mount = typeof definition.extra.mount === 'string' ? definition.extra.mount : undefined;
+  const report = (raw: unknown): ParameterValue => {
+    context.report(raw);
 
-export interface CustomParameterControlOptions {
-  item: HTMLElement;
-  definition: QueryParameterDefinition;
-  initial: QueryParameterValue;
-  // Report a candidate value; the caller coerces it and returns what it accepted, or undefined.
-  report: (raw: unknown) => QueryParameterValue | undefined;
-  // Teardown registrations owned by the strip.
-  cleanups: Array<() => void>;
-}
-
-// Returns the display setter the strip uses for external writes (map clicks,
-// selection actions, the play button), which re-runs the user's scripts with
-// the new value - compilation is cached, and this is an innerHTML swap.
-export function renderCustomParameter(options: CustomParameterControlOptions): (value: QueryParameterValue) => void {
-  const { item, definition, report } = options;
-  // The item already carries places-query-param-custom (from the control
-  // name); a distinct class here keeps user CSS able to target the script's
-  // own output rather than the wrapper the strip built.
-  const host = item.createDiv({ cls: 'places-query-param-custom-host' });
+    return context.getValue();
+  };
+  const host = item.createDiv({ cls: 'places-param-custom-host' });
   const helpers = createHelpers();
 
-  let currentValue = options.initial;
+  let currentValue = context.getValue();
   let mountCleanups: Array<() => void> = [];
 
   const runMountCleanups = (): void => {
@@ -142,7 +121,7 @@ export function renderCustomParameter(options: CustomParameterControlOptions): (
     mountCleanups = [];
   };
 
-  options.cleanups.push(runMountCleanups);
+  context.register(runMountCleanups);
 
   const api: CustomParameterApi = {
     name: definition.name,
@@ -161,8 +140,6 @@ export function renderCustomParameter(options: CustomParameterControlOptions): (
     setValue: (raw, setOptions) => {
       const applied = report(raw);
 
-      if (applied === undefined) return;
-
       if (setOptions?.redraw === false) {
         currentValue = applied;
 
@@ -175,72 +152,51 @@ export function renderCustomParameter(options: CustomParameterControlOptions): (
   };
 
   const showError = (error: unknown): void => {
-    const message = error instanceof UserTemplateRenderError || getErrorMessage(error);
+    const message = getErrorMessage(error);
 
     host.replaceChildren();
-    host.createDiv({ cls: 'places-query-param-error', text: `Parameter "${definition.name}": ${message}` });
+    host.createDiv({ cls: 'places-param-error', text: `Parameter "${definition.name}": ${message}` });
     logger.warn('Custom parameter script failed', { parameter: definition.name, error });
   };
 
-  const draw = (value: QueryParameterValue): void => {
+  const draw = (value: ParameterValue): void => {
     currentValue = value;
     runMountCleanups();
 
     try {
-      renderUserHtmlTemplate({
-        template: definition.render ?? '',
-        mode: 'function-body',
-        args: [
-          { name: 'value', value },
-          { name: 'options', value: definition.options ?? [] },
-          { name: 'rows', value: definition.optionRows ?? [] },
-          { name: 'param', value: api },
-          { name: 'h', value: helpers },
-        ],
-        container: host,
-      });
+      const html = compileUserFunction(render, ['value', 'options', 'rows', 'param', 'h'])(value, definition.options ?? [], definition.rows ?? [], api, helpers);
+
+      if (typeof html !== 'string') throw new Error('Template must return an HTML string');
+      host.replaceChildren(sanitizeHTMLToDom(html));
     } catch (error) {
       showError(error);
 
       return;
     }
 
-    if (!definition.mount) return;
+    if (!mount) return;
 
     try {
-      renderUserHtmlTemplate({
-        template: wrapMountSource(definition.mount),
-        mode: 'function-body',
-        args: [
-          { name: 'el', value: host },
-          { name: 'value', value },
-          { name: 'options', value: definition.options ?? [] },
-          { name: 'rows', value: definition.optionRows ?? [] },
-          { name: 'param', value: api },
-          { name: 'h', value: helpers },
-        ],
-        container: host,
-        clearContainer: false,
-      });
+      const cleanup = compileUserFunction(mount, ['el', 'value', 'options', 'rows', 'param', 'h'])(host, value, definition.options ?? [], definition.rows ?? [], api, helpers);
+
+      if (typeof cleanup === 'function') mountCleanups.push(() => { Reflect.apply(cleanup, undefined, []); });
     } catch (error) {
       showError(error);
     }
   };
 
   const onClick = (event: MouseEvent): void => {
-    const target = (event.target as HTMLElement | null)?.closest?.(`[${VALUE_ATTRIBUTE}]`);
+    const path = event.composedPath();
+    const target = Array.from(host.querySelectorAll<HTMLElement>(`[${VALUE_ATTRIBUTE}]`)).reverse().find(element => path.includes(element));
 
-    if (!target || !host.contains(target)) return;
+    if (!target) return;
     event.preventDefault();
-    const applied = report(target.getAttribute(VALUE_ATTRIBUTE));
-
-    if (applied !== undefined) draw(applied);
+    draw(report(target.getAttribute(VALUE_ATTRIBUTE)));
   };
   const onInput = (event: Event): void => {
-    const target = event.target as HTMLElement | null;
+    const field = Array.from(host.querySelectorAll<HTMLInputElement>(`[${INPUT_ATTRIBUTE}]`)).find(input => input === event.target);
 
-    if (!target?.hasAttribute?.(INPUT_ATTRIBUTE)) return;
-    const field = target as HTMLInputElement;
+    if (!field) return;
 
     report(field.type === 'checkbox' ? field.checked : field.value);
   };
@@ -248,14 +204,14 @@ export function renderCustomParameter(options: CustomParameterControlOptions): (
   host.addEventListener('click', onClick);
   host.addEventListener('input', onInput);
   host.addEventListener('change', onInput);
-  options.cleanups.push(() => {
+  context.register(() => {
     host.removeEventListener('click', onClick);
     host.removeEventListener('input', onInput);
     host.removeEventListener('change', onInput);
     host.replaceChildren();
   });
 
-  draw(options.initial);
+  draw(currentValue);
 
   return draw;
 }

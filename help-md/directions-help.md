@@ -13,10 +13,9 @@ By default the map provider's own route service is used when it has one, otherwi
 
 ## Basic usage
 
-`directions` is a list of group mappings. Each entry under `routes` holds either a `waypoints` list or a `query`, not both. A waypoint can be a wiki link, note path, raw `lat, lng` coordinate, named coordinate in the form `Name: lat, lng`, or `{this}` for the current note. Named coordinates use the name in endpoint and leg labels. A list item that is exactly one `{parameter.*}` placeholder expands to one waypoint per entry of the referenced `list` parameter. A `stops` control edits the route interactively. See `places-queryparameters-help`.
+Each `directions` group contains `routes`. Give each route either `waypoints` or `query`. Waypoints accept wikilinks, note paths, `lat, lng`, `Name: lat, lng` or `{this}` for the current note. Names appear in endpoint and leg labels. A standalone `{parameter.*}` list item expands to one waypoint per entry. See `places-queryparameters-help` for editable `stops`.
 
 ~~~places
-mapProvider: stadia
 height: 500px
 directions:
   - mode: drive
@@ -25,7 +24,7 @@ directions:
       color: "#2563eb"
       strokeOpacity: 0.85
       strokeWidth: 5
-    labelTemplate: "{this.distance_text} · {this.duration_text}"
+    labelTemplate: "{this.distance_text} - {this.duration_text}"
     routes:
       - waypoints:
           - "[[Dunder Mifflin Scranton]]"
@@ -33,14 +32,13 @@ directions:
           - "[[Alfredos Pizza Cafe]]"
       - waypoints:
           - "{this}"
-          - "Downtown Scranton: 41.4084, -75.6624"
+          - "Downtown Scranton: 41.408, -75.662"
           - "[[Coopers Seafood House]]"
 ~~~
 
 Multiple groups can be listed when each needs its own mode, style, routes, or optional `name`:
 
 ~~~places
-mapProvider: mapbox
 height: 500px
 directions:
   - name: bike route
@@ -66,7 +64,6 @@ directions:
 Route entries can also be VaultQuery SQL queries. The query must return the same required columns as a map query (`path` and `Location`) and the returned row order is used as the waypoint order. Add `ORDER BY` when order matters.
 
 ~~~places
-mapProvider: stadia
 directions:
   - mode: drive
     routes:
@@ -75,26 +72,70 @@ directions:
 
 ## Modes and options
 
-Modes are `drive`, `walk`, and `bike`. `optimize: true` asks supported providers to keep the first and last waypoint fixed while reordering intermediate stops for a shorter or faster route; it defaults to `false`.
+Modes are `drive`, `walk` and `bike`. Set `optimize: true` (default `false`) to reorder intermediate stops for a shorter or faster route. Installed providers that reorder stops: {{dynamic:routeCapability:routeOptimization}}.
 
 Style the generated line with `color`, `strokeOpacity`, and `strokeWidth`. Quote hexadecimal colors. When the provider returns distance or duration, those values are stored on the generated GeoJSON features along with simplestyle line properties.
 
-Add `traffic: true` to a driving group to route around typical traffic. Mapbox honors it through `driving-traffic` and Geoapify approximates it; every other route provider ignores it and returns free-flow routes. Traffic only applies to `mode: drive`, and traffic requests always fetch fresh data instead of using the overlay cache.
+## Round trips
+
+`roundTrip` requires one waypoint. Specify a target `length` with units, `points` for the number of turns and `seed` for a different loop. Actual length varies. Installed providers that plan round trips: {{dynamic:routeCapability:roundTrips}}. Others report an error.
+
+~~~places
+directions:
+  - mode: bike
+    roundTrip:
+      length: 10 mi
+      points: 4
+      seed: 1
+    routes:
+      - waypoints:
+          - "[[Dunder Mifflin Scranton]]"
+~~~
+
+## Route conditions
+
+`colorBy` colors a route one stretch at a time. Click a stretch to see its value.
+
+| Value        | Source                                                                          |
+| ------------ | ------------------------------------------------------------------------------- |
+| `grade`      | Places, from the route's elevation, with the same colors as track grades        |
+| `surface`    | Provider surface, including paved, gravel, and dirt                             |
+| `waytype`    | Provider way type, including road, street, path, cycleway, footway, and steps   |
+| `difficulty` | The provider: the hiking scale for walking, the mountain bike scale for cycling |
+
+`gradeWindow` defaults to `200m`. Shorter distances such as `100m` can exaggerate terrain steps. Unknown grades appear gray.
+
+`grade` needs a provider that returns route elevation: {{dynamic:routeCapability:routeElevation}}. The other values depend on what the provider reads: {{dynamic:routeCapability:routeConditions}}. Other providers report an error.
+
+~~~places
+directions:
+  - mode: walk
+    colorBy: grade
+    routes:
+      - waypoints:
+          - "[[Dunder Mifflin Scranton]]"
+          - "[[Schrute Farms]]"
+~~~
+
+A provider that returns route elevation also adds `{this.ascent_text}` and `{this.descent_text}` to the route label placeholders.
+
+For `mode: drive`, `traffic: true` requests fresh routes using typical traffic and bypasses the overlay cache. Installed providers that honor it: {{dynamic:routeCapability:trafficDirections}}. Others return free-flow routes.
 
 ## Labels
 
-Route labels are on by default; the default text is distance plus time. Override the total-route text globally in settings, per block with `routeLabelTemplate`, or inside a group with `labelTemplate`. The template resolves against the whole route, for example `labelTemplate: {this.end_name} · {this.distance_text}`:
+Labels show total distance and time by default. Override the text in settings, with `routeLabelTemplate` per block or `labelTemplate` per group. Templates use whole-route values.
 
 | Placeholder                                         | Description                                      |
 | --------------------------------------------------- | ------------------------------------------------ |
 | `{this.start_name}`, `{this.end_name}`              | First and last waypoint names                    |
 | `{this.distance_text}`, `{this.duration_text}`      | Formatted totals, such as `12.4 mi` and `25 min` |
 | `{this.distance_meters}`, `{this.duration_seconds}` | Numeric totals                                   |
+| `{this.ascent_text}`, `{this.descent_text}`         | Total climb and descent, such as `420 ft`        |
 | `{this.mode}`                                       | `drive`, `walk`, or `bike`                       |
 | `{this.name}`                                       | The group `name` with the route number appended  |
 | `{this.waypoints}`                                  | Every waypoint name, in visit order              |
 
-`metricLabels: legs` shows distance and time between each stop. `metricLabels: both` shows the total plus each leg. `metricLabels: none` hides generated metric labels. Customize per-leg labels with `legLabelTemplate`, resolved against each leg:
+`routeLabels` accepts `total` (default), `legs` for distance and time between stops, `both` or `none`. Groups inherit the block setting. `legLabelTemplate` uses individual leg values.
 
 | Placeholder                                         | Description                            |
 | --------------------------------------------------- | -------------------------------------- |

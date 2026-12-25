@@ -1,3 +1,4 @@
+import { readOverlayFields } from 'places-shared/services';
 import { App, Modal, Notice, TFile } from "obsidian";
 import { StringCompressor, getErrorMessage } from "places-shared/utils";
 
@@ -12,7 +13,7 @@ export class DecodeOverlayFieldModal extends Modal {
     super(app);
   }
 
-  onOpen() {
+  override onOpen() {
     const { contentEl } = this;
 
     this.modalEl.addClass("places-decode-overlay-modal");
@@ -46,9 +47,10 @@ export class DecodeOverlayFieldModal extends Modal {
 
   private loadFromFile(file: TFile) {
     const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter ?? {};
-    const encodedValue = frontmatter[this.fieldName] as string | undefined;
+    const fields = readOverlayFields(frontmatter);
+    const encodedValue = this.fieldName === 'Overlay Source' ? fields.source.value : fields.cache.value;
 
-    if (!encodedValue) return;
+    if (typeof encodedValue !== 'string' || !encodedValue) return;
 
     try {
       const decoded = StringCompressor.decodeAndDecompress(encodedValue);
@@ -82,7 +84,7 @@ export class DecodeOverlayFieldModal extends Modal {
     }
   }
 
-  onClose() {
+  override onClose() {
     if (this.encodeTimer !== null) window.clearTimeout(this.encodeTimer);
     this.contentEl.empty();
   }

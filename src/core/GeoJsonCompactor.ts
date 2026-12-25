@@ -1,5 +1,4 @@
 import type * as GeoJSON from 'geojson';
-import type { Meters } from 'places-shared/units';
 import { roundTo } from 'places-shared/utils';
 
 const COORDINATE_PRECISION = 6;
@@ -106,33 +105,4 @@ export function compactGeoJson(geojson: GeoJSON.FeatureCollection): GeoJSON.Feat
     type: 'FeatureCollection',
     features: geojson.features.map(compactFeature)
   };
-}
-
-export function compactGeoJsonString(geoJsonString: string): string {
-  const parsed = JSON.parse(geoJsonString) as GeoJSON.GeoJSON;
-
-  if (parsed.type === 'FeatureCollection') {
-    const compacted = compactGeoJson(parsed);
-
-    return JSON.stringify(compacted);
-  } else if (parsed.type === 'Feature') {
-    const compacted = compactFeature(parsed);
-
-    return JSON.stringify(compacted);
-  } else {
-    const compacted = compactCoordinates(parsed);
-
-    return JSON.stringify(compacted);
-  }
-}
-
-export function roundCoordinate(lat: number, lon: number): { lat: number; lon: number } {
-  return {
-    lat: roundTo(lat, COORDINATE_PRECISION),
-    lon: roundTo(lon, COORDINATE_PRECISION)
-  };
-}
-
-export function roundElevation(elevation: Meters): Meters {
-  return roundTo(elevation, ELEVATION_PRECISION) as Meters;
 }

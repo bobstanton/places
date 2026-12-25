@@ -1,3 +1,5 @@
+import { isRecord } from 'places-shared/utils';
+
 export interface IDailyStats {
   totalCalls: number;
 
@@ -26,17 +28,7 @@ export interface IServiceOrigins {
   blocks: Record<string, IOriginStats>;
 }
 
-export interface IPlacesUsageStats {
-  totalCalls: number;
-
-  successfulCalls: number;
-
-  failedCalls: number;
-
-  cacheHits: number;
-
-  totalTime: number;
-
+export interface IPlacesUsageStats extends IDailyStats {
   firstCall?: number;
 
   lastCall?: number;
@@ -62,9 +54,8 @@ function readNumber(source: Record<string, unknown>, key: string): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
-function normalizeDailyStats(raw: unknown): IDailyStats {
-  if (typeof raw !== 'object' || raw === null) return emptyDailyStats();
-  const source = raw as Record<string, unknown>;
+function normalizeDailyStats(source: unknown): IDailyStats {
+  if (!isRecord(source)) return emptyDailyStats();
 
   return {
     totalCalls: readNumber(source, 'totalCalls'),
@@ -75,19 +66,14 @@ function normalizeDailyStats(raw: unknown): IDailyStats {
   };
 }
 
-export function normalizeUsageStats(raw: unknown): IPlacesUsageStats {
-  if (typeof raw !== 'object' || raw === null) return emptyUsageStats();
-  const source = raw as Record<string, unknown>;
-
-  const totalCalls = readNumber(source, 'totalCalls');
-  const storedTotalTime = readNumber(source, 'totalTime');
-  const totalTime = storedTotalTime > 0 ? storedTotalTime : readNumber(source, 'averageTime') * totalCalls;
+export function normalizeUsageStats(source: unknown): IPlacesUsageStats {
+  if (!isRecord(source)) return emptyUsageStats();
 
   const dailyHistory: Record<string, IDailyStats> = {};
   const storedHistory = source.dailyHistory;
 
-  if (typeof storedHistory === 'object' && storedHistory !== null) {
-    for (const [date, dayStats] of Object.entries(storedHistory as Record<string, unknown>)) {
+  if (isRecord(storedHistory)) {
+    for (const [date, dayStats] of Object.entries(storedHistory)) {
       dailyHistory[date] = normalizeDailyStats(dayStats);
     }
   }
@@ -96,31 +82,25 @@ export function normalizeUsageStats(raw: unknown): IPlacesUsageStats {
   const lastCall = readNumber(source, 'lastCall');
 
   return {
-    totalCalls,
-    successfulCalls: readNumber(source, 'successfulCalls'),
-    failedCalls: readNumber(source, 'failedCalls'),
-    cacheHits: readNumber(source, 'cacheHits'),
-    totalTime,
+    ...normalizeDailyStats(source),
     ...(firstCall > 0 ? { firstCall } : {}),
     ...(lastCall > 0 ? { lastCall } : {}),
     dailyHistory,
   };
 }
 
-export function normalizeServiceOrigins(raw: unknown): IServiceOrigins {
+export function normalizeServiceOrigins(source: unknown): IServiceOrigins {
   const result: IServiceOrigins = { notes: {}, blocks: {} };
 
-  if (typeof raw !== 'object' || raw === null) return result;
-  const source = raw as Record<string, unknown>;
+  if (!isRecord(source)) return result;
 
   for (const dimension of ['notes', 'blocks'] as const) {
     const stored = source[dimension];
 
-    if (typeof stored !== 'object' || stored === null) continue;
+    if (!isRecord(stored)) continue;
 
-    for (const [key, value] of Object.entries(stored as Record<string, unknown>)) {
-      if (typeof value !== 'object' || value === null) continue;
-      const entry = value as Record<string, unknown>;
+    for (const [key, entry] of Object.entries(stored)) {
+      if (!isRecord(entry)) continue;
 
       result[dimension][key] = {
         calls: readNumber(entry, 'calls'),

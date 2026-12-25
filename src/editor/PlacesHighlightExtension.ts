@@ -1,16 +1,17 @@
+import { fenceMarker, isPlacesCodeBlock } from 'places/core';
 import { syntaxTree } from '@codemirror/language';
 import { RangeSetBuilder } from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate } from '@codemirror/view';
 import PlacesPlugin from '../main';
-import { isCacheSettingValue, STYLE_RULE_KEYS } from "places-shared/settings";
-import { CodeBlockRegistry, COMMON_KEYS, MAP_KEYS, QUERY_KEYS_HIGHLIGHT } from '../services/CodeBlockRegistry';
+import { isCacheSettingValue, markerRuleArrow, STYLE_RULE_KEYS } from "places-shared/settings";
+import { CodeBlockRegistry, QUERY_KEYS_HIGHLIGHT } from '../services/CodeBlockRegistry';
+import type { SqlHighlightKind } from 'vaultquery/api';
 import { getYamlColumn, getYamlBlockScalarContentIndent, isQueryBlockContentLine, isYamlBlockScalarIndicator } from "places-shared/settings";
 
 const KEY_CSS = 'css';
 const KEY_RADIUS = 'radius';
 const KEY_MAP_PROVIDER = 'mapProvider';
 
-const FALLBACK_KEYS_SET = new Set([...COMMON_KEYS, ...MAP_KEYS]);
 // optionsQuery is nested under queryParameters, not a root key (which is why it
 // is not in QUERY_KEYS_HIGHLIGHT), but its value is SQL exactly like query:
 // and shares the same tokenization, inline or as an indented continuation.
@@ -64,33 +65,18 @@ const cssPropertyMark = Decoration.mark({ class: 'cm-propertyName' });
 const sqlKeywordMark = Decoration.mark({ class: 'cm-keyword' });
 const sqlFunctionMark = Decoration.mark({ class: 'cm-variableName cm-function' });
 const sqlTypeMark = Decoration.mark({ class: 'cm-typeName' });
+const sqlNameMark = Decoration.mark({ class: 'cm-property cm-propertyName' });
 
-function isPlacesCodeBlock(languageId: string): boolean {
-  return languageId === 'places' || languageId.startsWith('places-');
-}
-
-function isKeyValidForBlock(key: string, blockType: string): boolean {
-  const validKeys = CodeBlockRegistry.instance.getValidKeys(blockType);
-
-  if (validKeys) {
-    return validKeys.has(key);
-  }
-
-  // For unknown block types (future sub-plugins), accept common keys
-  return FALLBACK_KEYS_SET.has(key);
-}
-
-// A nested-only key (or an unknown key) used at the root is flagged, the same as any
-// other unrecognized key - the parser simply ignores it.
-function isRootKeyValidForBlock(key: string, blockType: string): boolean {
-  const rootKeys = CodeBlockRegistry.instance.getRootKeys(blockType);
-
-  if (rootKeys) {
-    return rootKeys.has(key);
-  }
-
-  return FALLBACK_KEYS_SET.has(key);
-}
+const SQL_HIGHLIGHT_MARKS: Record<SqlHighlightKind, Decoration> = {
+  comment: commentMark,
+  string: stringMark,
+  number: numberMark,
+  keyword: sqlKeywordMark,
+  function: sqlFunctionMark,
+  type: sqlTypeMark,
+  name: sqlNameMark,
+  operator: operatorMark,
+};
 
 function getKnownValuesForKey(key: string): Set<string> | undefined {
   return CodeBlockRegistry.instance.getKnownValues(key);
@@ -144,7 +130,7 @@ function getNewKeyIfStarting(text: string, blockType: string): string | null {
 
   const possibleKey = text.split(':')[0].trim();
 
-  return isKeyValidForBlock(possibleKey, blockType) ? possibleKey : null;
+  return CodeBlockRegistry.instance.getValidKeys(blockType)?.has(possibleKey) ? possibleKey : null;
 }
 
 function tokenizeListItem(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>): boolean {
@@ -171,126 +157,12 @@ function consumeBlockComment(text: string, pos: number): number {
   return Math.min(pos + 2, len);
 }
 
-function consumeQuotedString(text: string, pos: number, quote: '"' | "'", doubledQuoteEscape = false): number {
-  const len = text.length;
-
-  pos++;
-
-  while (pos < len) {
-    if (doubledQuoteEscape && text[pos] === quote && text[pos + 1] === quote) {
-      pos += 2;
-      continue;
-    }
-
-    if (text[pos] === quote) {
-      return pos + 1;
-    }
-
-    pos++;
-  }
-
-  return pos;
-}
-
 function tokenizeSql(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>): void {
-  const syntax = PlacesPlugin.getSqlSyntax();
+  const highlighter = PlacesPlugin.getSqlHighlighter();
 
-  if (!syntax) return;
+  if (!highlighter) return;
 
-  let pos = 0;
-  const len = text.length;
-
-  while (pos < len) {
-    const char = text[pos];
-
-    if (/\s/.test(char)) {
-      pos++;
-      continue;
-    }
-
-    if (char === '-' && text[pos + 1] === '-') {
-      const start = pos;
-
-      while (pos < len && text[pos] !== '\n') pos++;
-      builder.add(baseOffset + start, baseOffset + pos, commentMark);
-      continue;
-    }
-
-    if (char === '/' && text[pos + 1] === '*') {
-      const start = pos;
-
-      pos = consumeBlockComment(text, pos);
-      builder.add(baseOffset + start, baseOffset + pos, commentMark);
-      continue;
-    }
-
-    if (char === "'") {
-      const start = pos;
-
-      pos = consumeQuotedString(text, pos, "'", true);
-      builder.add(baseOffset + start, baseOffset + pos, stringMark);
-      continue;
-    }
-
-    if (char === '"') {
-      const start = pos;
-
-      pos = consumeQuotedString(text, pos, '"');
-      builder.add(baseOffset + start, baseOffset + pos, stringMark);
-      continue;
-    }
-
-    if (/\d/.test(char) || (char === '.' && /\d/.test(text[pos + 1] || ''))) {
-      const start = pos;
-
-      while (pos < len && /[\d.eE+-]/.test(text[pos])) pos++;
-      builder.add(baseOffset + start, baseOffset + pos, numberMark);
-      continue;
-    }
-
-    if (/[a-zA-Z_]/.test(char)) {
-      const start = pos;
-
-      while (pos < len && /[a-zA-Z0-9_]/.test(text[pos])) pos++;
-      const word = text.slice(start, pos);
-      const lowerWord = word.toLowerCase();
-
-      if (syntax.keywords.has(lowerWord)) {
-        builder.add(baseOffset + start, baseOffset + pos, sqlKeywordMark);
-      } else if (syntax.functions.has(lowerWord)) {
-        builder.add(baseOffset + start, baseOffset + pos, sqlFunctionMark);
-      } else if (syntax.types.has(lowerWord)) {
-        builder.add(baseOffset + start, baseOffset + pos, sqlTypeMark);
-      } else {
-        builder.add(baseOffset + start, baseOffset + pos, cssPropertyMark); // Column/table names
-      }
-
-      continue;
-    }
-
-    const twoChar = text.slice(pos, pos + 2);
-
-    if (twoChar === '<>' || twoChar === '!=' || twoChar === '<=' || twoChar === '>=' || twoChar === '||') {
-      builder.add(baseOffset + pos, baseOffset + pos + 2, operatorMark);
-      pos += 2;
-      continue;
-    }
-
-    if ('=<>+-*/%'.includes(char)) {
-      builder.add(baseOffset + pos, baseOffset + pos + 1, operatorMark);
-      pos++;
-      continue;
-    }
-
-    if ('()[]'.includes(char)) {
-      builder.add(baseOffset + pos, baseOffset + pos + 1, operatorMark);
-      pos++;
-      continue;
-    }
-
-    // Skip commas, semicolons
-    pos++;
-  }
+  for (const token of highlighter.highlightSql(text)) builder.add(baseOffset + token.from, baseOffset + token.to, SQL_HIGHLIGHT_MARKS[token.kind]);
 }
 
 function tokenizeCssContent(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>): void {
@@ -407,7 +279,7 @@ function tokenizeCssContent(text: string, baseOffset: number, builder: RangeSetB
 // A style rule (iconStyles/labelStyles) reads "condition => css-properties",
 // or just CSS properties.
 function tokenizeStyleRule(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>): void {
-  const arrowPos = text.indexOf('=>');
+  const arrowPos = markerRuleArrow(text);
 
   if (arrowPos === -1) {
     // No arrow, might be inline CSS or simple value
@@ -441,29 +313,26 @@ function tokenizeCondition(text: string, baseOffset: number, builder: RangeSetBu
       continue;
     }
 
-    const remaining = text.substring(pos).toUpperCase();
+    const remaining = text.slice(pos);
+    const helper = /^(?:today\(\)\.month\b|coalesce(?=\s*\())/i.exec(remaining);
 
-    if (remaining.startsWith('AND') && (pos + 3 >= len || /\s/.test(text[pos + 3]))) {
-      builder.add(baseOffset + pos, baseOffset + pos + 3, operatorMark);
-      pos += 3;
+    if (helper) {
+      builder.add(baseOffset + pos, baseOffset + pos + helper[0].length, knownValueMark);
+      pos += helper[0].length;
       continue;
     }
 
-    if (remaining.startsWith('OR') && (pos + 2 >= len || /\s/.test(text[pos + 2]))) {
-      builder.add(baseOffset + pos, baseOffset + pos + 2, operatorMark);
-      pos += 2;
+    const operator = /^(?:IS\s+(?:NOT\s+)?NULL|CONTAINS|ANY|ALL|AND|OR|NOT|IN)\b/i.exec(remaining);
+
+    if (operator) {
+      builder.add(baseOffset + pos, baseOffset + pos + operator[0].length, operatorMark);
+      pos += operator[0].length;
       continue;
     }
 
-    if (remaining.startsWith('NOT') && (pos + 3 >= len || /\s/.test(text[pos + 3]))) {
-      builder.add(baseOffset + pos, baseOffset + pos + 3, operatorMark);
-      pos += 3;
-      continue;
-    }
-
-    if (remaining.startsWith('IN') && (pos + 2 >= len || /\s/.test(text[pos + 2]))) {
-      builder.add(baseOffset + pos, baseOffset + pos + 2, operatorMark);
-      pos += 2;
+    if ('()[],'.includes(char)) {
+      builder.add(baseOffset + pos, baseOffset + pos + 1, punctuationMark);
+      pos++;
       continue;
     }
 
@@ -475,7 +344,7 @@ function tokenizeCondition(text: string, baseOffset: number, builder: RangeSetBu
       continue;
     }
 
-    if ('<>='.includes(char)) {
+    if ('!<>='.includes(char)) {
       builder.add(baseOffset + pos, baseOffset + pos + 1, operatorMark);
       pos++;
       continue;
@@ -557,13 +426,11 @@ function tokenizeRadiusValue(text: string, baseOffset: number, builder: RangeSet
     return;
   }
 
-  let pos = 0;
-
   const distanceNum = headerMatch[1];
   const distanceStart = text.indexOf(distanceNum);
 
   builder.add(baseOffset + distanceStart, baseOffset + distanceStart + distanceNum.length, numberMark);
-  pos = distanceStart + distanceNum.length;
+  let pos = distanceStart + distanceNum.length;
 
   const unit = headerMatch[2];
 
@@ -578,7 +445,6 @@ function tokenizeRadiusValue(text: string, baseOffset: number, builder: RangeSet
   const fromStart = text.toLowerCase().indexOf(fromKeyword.toLowerCase(), pos);
 
   builder.add(baseOffset + fromStart, baseOffset + fromStart + fromKeyword.length, keywordMark);
-  pos = fromStart + fromKeyword.length;
 
   const coordsText = text.substring(headerMatch[0].length);
 
@@ -858,7 +724,8 @@ function tokenizeLine(text: string, baseOffset: number, builder: RangeSetBuilder
     }
 
     const atRoot = keyStart === 0 && !listKeyMatch;
-    const keyValid = state.inPlacesBlock || (atRoot ? isRootKeyValidForBlock(key, state.blockType) : isKeyValidForBlock(key, state.blockType));
+    const registry = CodeBlockRegistry.instance;
+    const keyValid = state.inPlacesBlock || (atRoot ? registry.getRootKeys(state.blockType) : registry.getValidKeys(state.blockType))?.has(key);
 
     if (keyValid) {
       builder.add(baseOffset + keyStart, baseOffset + keyEnd, keywordMark);
@@ -943,14 +810,31 @@ function tokenizeLine(text: string, baseOffset: number, builder: RangeSetBuilder
         tokenizeStyleRule(text, baseOffset, builder);
       }
     } else {
-      tokenizeValue(text, baseOffset, builder, state.currentKey, state.blockType);
+      const item = text.match(/^(\s*)-(?=\s|$)/);
+
+      if (item) {
+        const dashPos = item[1].length;
+
+        builder.add(baseOffset + dashPos, baseOffset + dashPos + 1, operatorMark);
+        tokenizeValue(text.substring(dashPos + 1), baseOffset + dashPos + 1, builder, state.currentKey, state.blockType);
+      } else {
+        tokenizeValue(text, baseOffset, builder, state.currentKey, state.blockType);
+      }
     }
   }
 
   return state;
 }
 
+function hasPlacesFence(view: EditorView): boolean {
+  for (const line of view.state.doc.iterRange(0, view.viewport.to)) {
+    if (/(?:`{3,}|~{3,})\s*places/.test(line)) return true;
+  }
+  return false;
+}
+
 function buildDecorations(view: EditorView): DecorationSet {
+  if (!hasPlacesFence(view)) return Decoration.none;
   const builder = new RangeSetBuilder<Decoration>();
   const doc = view.state.doc;
   const visibleRanges = view.visibleRanges;
@@ -999,11 +883,11 @@ function buildDecorations(view: EditorView): DecorationSet {
     enter: (node: { name: string; from: number; to: number }) => {
       if (node.name.includes('HyperMD-codeblock-begin')) {
         const lineText = doc.sliceString(node.from, node.to);
-        const match = lineText.match(/^```(\S+)/);
+        const language = fenceMarker(lineText)?.info.split(/\s+/, 1)[0];
 
-        if (match && isPlacesCodeBlock(match[1])) {
+        if (language && isPlacesCodeBlock(language) && CodeBlockRegistry.instance.getValidKeys(language)) {
           currentBlock = {
-            language: match[1],
+            language,
             lines: []
           };
         } else {
@@ -1033,17 +917,17 @@ function buildDecorations(view: EditorView): DecorationSet {
 export const placesHighlightPlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
-    sqlSyntax = PlacesPlugin.getSqlSyntax();
+    sqlHighlighter = PlacesPlugin.getSqlHighlighter();
 
     constructor(view: EditorView) {
       this.decorations = buildDecorations(view);
     }
 
     update(update: ViewUpdate) {
-      const syntax = PlacesPlugin.getSqlSyntax();
+      const highlighter = PlacesPlugin.getSqlHighlighter();
 
-      if (syntax !== this.sqlSyntax || update.docChanged || update.viewportChanged || syntaxTree(update.state) !== syntaxTree(update.startState)) {
-        this.sqlSyntax = syntax;
+      if (highlighter !== this.sqlHighlighter || update.docChanged || update.viewportChanged || syntaxTree(update.state) !== syntaxTree(update.startState)) {
+        this.sqlHighlighter = highlighter;
         this.decorations = buildDecorations(update.view);
       }
     }

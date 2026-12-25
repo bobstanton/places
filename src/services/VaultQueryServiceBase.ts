@@ -1,14 +1,25 @@
 import { App } from "obsidian";
-import { getVaultQueryAPI, waitForVaultQueryAPI } from "vaultquery/api";
-import type { IVaultQueryAPI, EventRef } from "vaultquery/api";
+import { getVaultQueryAPI, isVaultQueryEnabled, waitForVaultQueryAPI } from "vaultquery/api";
+import type { IVaultQueryAPI, EventRef, ParameterScope, ParameterScopeRequest } from "vaultquery/api";
 import { logger as rootLogger } from "places-shared/utils";
-import { getErrorMessage, sleep } from "places-shared/utils";
+import { getErrorMessage } from "places-shared/utils";
 
 const logger = rootLogger.scope('VaultQuery');
 
 const MAX_LOGGED_SQL_CHARS = 2000;
 
+export function isProviderSnapshotError(error: unknown): error is Error & {
+  tableName?: string;
+  providerWait?: VaultQueryPreparingError['providerWait'];
+} {
+  return error instanceof Error && error.name === 'ProviderSnapshotUnavailableError';
+}
+
 export function vaultQuerySqlError(sql: string, sourcePath: string | undefined, error: unknown): Error {
+  if (isProviderSnapshotError(error)) {
+    return error.providerWait ? new VaultQueryPreparingError(error.message, error.providerWait) : error;
+  }
+
   const message = getErrorMessage(error);
 
   logger.warn('SQL failed', {
@@ -20,41 +31,24 @@ export function vaultQuerySqlError(sql: string, sourcePath: string | undefined, 
   return new Error("VaultQuery SQL error: " + message);
 }
 
-interface VaultQueryPluginManager {
-  enabledPlugins?: Set<string>;
-  plugins?: Record<string, unknown>;
-}
-
-// The API can legitimately be absent while an enabled plugin is still loading,
-// especially when mobile startup has been suspended. Keep that state distinct
-// from a genuinely missing or disabled plugin.
-export function isVaultQueryPluginEnabled(app: App): boolean {
-  const manager = (app as unknown as { plugins?: VaultQueryPluginManager }).plugins;
-
-  return manager?.enabledPlugins?.has('vaultquery') === true || manager?.plugins?.vaultquery !== undefined;
-}
-
-// Thrown when VaultQuery is reachable but its database is not yet in its
-// final shape (indexing has not pivoted note_properties). Callers should
-// render a waiting state and retry on the next vault-indexed event rather
-// than show an error.
 export class VaultQueryPreparingError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly providerWait?: { tableName: string; timeoutMs: number }) {
     super(message);
     this.name = 'VaultQueryPreparingError';
   }
 }
 
 export class VaultQueryService {
-  private static readonly INITIAL_INDEXING_WAIT_MS = 10_000;
-  private static readonly DATABASE_HEALTH_MAX_ATTEMPTS = 3;
-  private static readonly DATABASE_HEALTH_RETRY_DELAY_MS = 500;
+  private static readonly INDEX_READINESS_CHECK_MS = 10_000;
 
   private readyPromise: Promise<void> | null = null;
   private ready = false;
   private databaseLostRef: EventRef | null = null;
-  private disposed = false;
-  private cancelIndexingWait: (() => void) | null = null;
+  private readonly lifetime = new AbortController();
+
+  private get disposed(): boolean {
+    return this.lifetime.signal.aborted;
+  }
 
   constructor(protected app: App) {}
 
@@ -89,8 +83,8 @@ export class VaultQueryService {
     if (this.disposed) return;
 
     if (!api) {
-      if (isVaultQueryPluginEnabled(this.app)) {
-        throw new VaultQueryPreparingError('Waiting for VaultQuery to finish starting...');
+      if (isVaultQueryEnabled(this.app)) {
+        throw new VaultQueryPreparingError('Waiting for the VaultQuery API...');
       }
 
       throw new Error('VaultQuery API not available');
@@ -106,96 +100,62 @@ export class VaultQueryService {
 
     const waitStart = Date.now();
 
-    await api.waitForIndexing(VaultQueryService.INITIAL_INDEXING_WAIT_MS);
+    await this.waitForReadyIndex(api);
     if (this.disposed) return;
     const waitDuration = Date.now() - waitStart;
-    const postStatus = api.getIndexingStatus();
-
-    logger.debug(`waitForIndexing ${waitDuration}ms, post: isIndexing=${postStatus.isIndexing}` + (postStatus.progress ? `, ${postStatus.progress.current}/${postStatus.progress.total}` : ''));
-
-    if (postStatus.isIndexing) {
-      logger.info('Indexing notes; waiting for VaultQuery indexing to complete', postStatus.progress);
-      await this.waitForIndexingCompletion(api);
-      if (this.disposed) return;
-      const latestStatus = api.getIndexingStatus();
-
-      logger.info(`Indexing complete, total ${Date.now() - startTime}ms` + (latestStatus.progress ? `, ${latestStatus.progress.current}/${latestStatus.progress.total}` : ''));
-    } else {
-      logger.info(`Complete in ${Date.now() - startTime}ms`);
-    }
-
+    logger.debug(`waitForIndexing ${waitDuration}ms`);
+    logger.info(`Complete in ${Date.now() - startTime}ms`);
     await this.onInitialized(api);
     this.subscribeToDatabaseEvents();
   }
 
+  protected async waitForReadyIndex(api: IVaultQueryAPI): Promise<void> {
+    while (!this.disposed) {
+      try {
+        await api.waitForIndexing(VaultQueryService.INDEX_READINESS_CHECK_MS, this.lifetime.signal);
+      } catch (error) {
+        if (this.disposed) break;
+        const timedOut = error instanceof Error && 'code' in error
+          ? error.code === 'VAULTQUERY_INDEX_TIMEOUT'
+          : getErrorMessage(error) === 'Timed out waiting for indexing to complete';
+        if (!timedOut) throw error;
+        if (api.getIndexingStatus().isIndexing) continue;
+        await api.waitForIndexing(0);
+      }
+      if (!this.disposed) return;
+    }
+
+    throw new VaultQueryPreparingError('Places was unloaded while waiting for VaultQuery.');
+  }
+
   private async assertDatabaseHealthy(api: IVaultQueryAPI): Promise<void> {
-    if (!('checkDatabaseHealthAsync' in api)) {
+    const health = await api.checkDatabaseHealthAsync();
+
+    if (health.healthy) return;
+    if (health.diagnostics.workerCallTimedOut === true) {
+      logger.warn('Database health check timed out, proceeding with indexing checks', health.diagnostics);
+
       return;
     }
 
-    let lastHealth: Awaited<ReturnType<IVaultQueryAPI['checkDatabaseHealthAsync']>> | null = null;
-
-    for (let attempt = 1; attempt <= VaultQueryService.DATABASE_HEALTH_MAX_ATTEMPTS; attempt++) {
-      const health = await api.checkDatabaseHealthAsync();
-
-      lastHealth = health;
-
-      if (health.healthy) {
-        logger.debug('Database health check passed');
-
-        return;
-      }
-
-      if (!this.isTransientDatabaseHealthFailure(health)) {
-        logger.warn('Database health check failed', health.error, health.diagnostics);
-
-        throw new Error(`VaultQuery database is not healthy: ${health.error ?? 'unknown error'}`);
-      }
-
-      if (attempt < VaultQueryService.DATABASE_HEALTH_MAX_ATTEMPTS) {
-        logger.warn(`Database health check timed out, retrying (${attempt}/${VaultQueryService.DATABASE_HEALTH_MAX_ATTEMPTS})`, health.error, health.diagnostics);
-
-        await sleep(VaultQueryService.DATABASE_HEALTH_RETRY_DELAY_MS);
-      }
-    }
-
-    logger.warn('Database health check timed out after retries; proceeding with normal indexing/query readiness checks', lastHealth?.error, lastHealth?.diagnostics);
-  }
-
-  private isTransientDatabaseHealthFailure(health: Awaited<ReturnType<IVaultQueryAPI['checkDatabaseHealthAsync']>>): boolean {
-    const message = health.error ?? '';
-    const diagnostics = health.diagnostics ?? {};
-
-    return /timed out|timeout/i.test(message) || diagnostics.workerCallTimedOut === true || diagnostics.healthCheckTimedOut === true;
+    throw new Error(`VaultQuery database is not healthy: ${health.error ?? 'unknown error'}`);
   }
 
   protected onInitialized(_api: IVaultQueryAPI): void | Promise<void> {}
 
-  private async waitForIndexingCompletion(api: IVaultQueryAPI): Promise<void> {
-    if (!api.getIndexingStatus().isIndexing) {
-      return;
+  async openParameterScope(request: ParameterScopeRequest): Promise<ParameterScope> {
+    if (!this.ready) {
+      let canceled = false;
+
+      request.owner.register(() => { canceled = true; });
+      await this.ensureReady();
+      if (canceled) throw new VaultQueryPreparingError('Parameter view was closed during startup.');
     }
+    const api = this.getApi();
 
-    await new Promise<void>((resolve) => {
-      let ref: EventRef | null = null;
+    if (!api) throw new Error('VaultQuery API not available');
 
-      const complete = (): void => {
-        if (ref) {
-          api.off(ref);
-          ref = null;
-        }
-
-        this.cancelIndexingWait = null;
-        resolve();
-      };
-
-      this.cancelIndexingWait = complete;
-      ref = api.on('vault-indexed', complete);
-
-      if (!api.getIndexingStatus().isIndexing) {
-        complete();
-      }
-    });
+    return api.parameters.openScope(request);
   }
 
   protected getApi(): IVaultQueryAPI | null {
@@ -223,8 +183,6 @@ export class VaultQueryService {
       // Unsubscribe before clearing the ref: since VaultQuery's event bus
       // survives database recovery, leaving the listener attached and then
       // re-subscribing would accumulate a duplicate per recovery cycle.
-      // (On older VaultQuery versions the bus dies with the API, making
-      // this off() a harmless no-op.)
       if (this.databaseLostRef) {
         api.off(this.databaseLostRef);
       }
@@ -254,7 +212,6 @@ export class VaultQueryService {
   }
 
   getLoadingProgress(): { current: number; total: number } | undefined {
-    if (this.ready) return undefined;
     const status = this.getApi()?.getIndexingStatus();
 
     return status?.isIndexing ? status.progress : undefined;
@@ -266,15 +223,14 @@ export class VaultQueryService {
     const api = this.getApi()!;
 
     try {
-      return await api.query(sql, sourcePath) || [];
+      return await api.query(sql, sourcePath);
     } catch (error) {
       throw vaultQuerySqlError(sql, sourcePath, error);
     }
   }
 
   cleanup(): void {
-    this.disposed = true;
-    this.cancelIndexingWait?.();
+    this.lifetime.abort();
 
     if (this.databaseLostRef) {
       const api = this.getApi();

@@ -1,15 +1,19 @@
+import { isManagedOverlayPreset, type OverlayPreset } from 'places-shared/overlay';
 import { autocompletion, completionStatus, startCompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
 import { EditorState, Prec, type Extension } from "@codemirror/state";
 import { EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import type { App, TFile } from "obsidian";
 import { parseNamedCoordinate } from "places-shared/geo";
-import { parameterValueOptions, type ParameterDefinition } from "places-shared/services";
-import { CACHE_PARAMETER_DESCRIPTION, CACHE_VALUE_SUGGESTIONS, getYamlColumn, PLACE_SETTINGS_PATHS, STYLE_RULE_KEYS, valueDetail } from "places-shared/settings";
+import { DEFAULT_DENSITY_COLOR_SCHEME, DEFAULT_HEATMAP_COLOR_SCHEME } from 'places-shared/track';
+import { completionDetail, parameterDefaults, parameterValueOptions, type ParameterDefinition } from "places-shared/services";
+import { MAP_CONTROLS, DEFAULT_SETTINGS, type IPlacesPluginSettings, DEFAULT_MARKER_ICON, CACHE_PARAMETER_DESCRIPTION, CACHE_VALUE_SUGGESTIONS, getYamlColumn, PLACE_SETTINGS_PATHS, MAP_RULE_KEYS, valueDetail } from "places-shared/settings";
 import { normalizePropertyName, readNormalizedProperty } from "places-shared/utils";
 import { IMAGE_OVERLAY_FILE_EXTENSIONS, isImageOverlayDefinition } from "places-shared/overlay";
-import { CodeBlockRegistry } from "../services/CodeBlockRegistry";
+import { RASTER_OVERLAY_IGNORED_KEYS, CodeBlockRegistry, isTemplateKey } from "../services/CodeBlockRegistry";
 import { TileJsonLayerIndex } from "../services/TileJsonLayerIndex";
+import { isKnapTemplatePath } from "../settings/KnapTemplateFileSuggest";
 import type { ProviderStyle } from "../services/ProviderStyles";
+import { isSqlCompletionTrigger, placesSqlCompletionSource } from "./PlacesSqlCompletion";
 import { getPlacesYamlLine, yamlScopeValues, getPlacesFenceAtPos, getPreviousMeaningfulLine, getYamlEmptyKey, type PlacesFence } from "./PlacesEditorContext";
 
 interface SuggestionItem {
@@ -39,6 +43,9 @@ interface PlacesCompletionContext {
 }
 
 interface PlacesCompletionServices {
+  getSettings?: () => IPlacesPluginSettings;
+  isTrackMatchAvailable?: (provider: string) => boolean;
+  getOverlayPreset?: (id: string) => OverlayPreset | undefined;
   app: App;
   getMapProviders: () => string[];
   getRouteProviders: () => string[];
@@ -51,39 +58,29 @@ interface PlacesCompletionServices {
   resolveMapProvider: (explicitProvider?: string) => string;
 }
 
-const KEY_ALIASES: Record<string, string> = {
-  ignoreRoads: "ignoreRoadClasses",
-  maxSamples: "maxSamplesPerTrack",
-  naming: "trailNaming",
-  prefer: "preferHighlights",
-  sample: "sampleDistance",
-  water: "waterDetection",
-};
-
 const GENERIC_KEY_DESCRIPTIONS: Record<string, string> = {
   bounds: "Image overlay bounds",
   cache: CACHE_PARAMETER_DESCRIPTION,
   cellSelection: "Weather grid cell preference for coastal areas",
   clusterGeoJsonOverlays: "Include GeoJSON overlay points in marker clustering",
-  clusterStyle: "Draw clusters as counted circles or as a density heatmap",
+  clusterStyle: "How to draw marker clusters",
   iconImageDetail: "Detail each iconImage photograph is drawn with",
-  clusterThreshold: "Viewport point count above which markers collapse into clusters; 0 disables clustering",
-  debug: "Render a diagnostic panel instead of, or alongside, the normal output",
-  gradeDistance: "Deprecated spelling of gradeWindow, in feet",
-  gradeWindow: "Rolling-grade window: maps accept distance; charts also accept time",
-  speedWindow: "Span speed and pace are averaged over: a distance such as 200m, or a time such as 30s",
+  clusterThreshold: "Minimum point count for clustering on this map",
+  debug: "Diagnostics to display",
+  gradeWindow: "Interval used to calculate grade",
+  speedWindow: "Interval used to average speed and pace",
   poiDiscovery: "Allow clicking points of interest baked into the base map (vector tile styles only)",
-  showCurrentDevicePosition: "Available on mobile.",
   queryParameters: "Interactive controls whose values substitute into the query and other settings as {parameter.name}",
-  costing: "Valhalla costing name, overriding the one mode resolves to",
+  costing: "The provider's own cost model, overriding the one mode resolves to",
   costingOptions: "Options for the effective costing, passed through verbatim",
-  shapeMatch: "Valhalla matching strategy",
-  traceOptions: "Valhalla trace options that tune the matcher itself",
+  shapeMatch: "Matching strategy",
+  traceOptions: "Options that tune the matcher itself",
   wayDetails: "Report the named ways and surfaces the match ran along",
-  tidy: "Collapse near-duplicate points before matching (Mapbox)",
+  tidy: "Collapse near-duplicate points before matching",
   timestamps: "Send recorded point times to the matcher",
-  exclude: "Way classes to keep the match off (Mapbox)",
+  exclude: "Way classes to keep the match off",
   queryParametersCollapsed: "Start the parameter strip collapsed",
+  queryParametersLayout: "Layout of query controls",
   queryParametersPosition: "Where the parameter strip sits relative to the block",
   radius: "Filter results to those within a distance of one or more points",
   centers: "Isochrone center points",
@@ -96,17 +93,14 @@ const GENERIC_KEY_DESCRIPTIONS: Record<string, string> = {
   directions: "Directions overlay configuration",
   endDate: "Inclusive end date",
   endTime: "End hour filter",
-  overlays: "Overlay files (geodata, image, or vector tile)",
+  overlays: "Layers to display over the map",
   height: "Rendered block height",
-  iconImageStyles: "Picture marker style rules",
-  iconStyles: "Marker icon style rules",
   isochrones: "Isochrone overlay configuration",
-  labelStyles: "Map label style rules",
   labelTemplate: "Marker label template",
   iconRotation: "Marker rotation in degrees clockwise from north; a number or a per-place template",
   places: "Linked files and manual place properties",
   location: "Location name or coordinates",
-  markerRenderer: "Marker rendering mode",
+  markerRenderer: "How to draw map markers",
   minutely15: "15-minute weather variables",
   routeProvider: "Directions or isochrone provider",
   startTime: "Start hour filter",
@@ -120,11 +114,9 @@ const MULTI_VALUE_KEYS = new Set([
   "current",
   "daily",
   "hourly",
-  "ignoreRoadClasses",
   "mapProvider",
   "minutely15",
   "overlays",
-  "preferHighlights",
   "stats",
   "tables",
 ]);
@@ -138,10 +130,7 @@ const QUIET_EMPTY_VALUE_KEYS = new Set([
   "queryParameters",
   "dataview",
   "directions",
-  "iconImageStyles",
-  "iconStyles",
   "isochrones",
-  "labelStyles",
   "query",
   "routes",
   "centers",
@@ -162,8 +151,22 @@ function getNestedKeyItems(blockType: string, parentKey: string): SuggestionItem
   }));
 }
 
-function getContextualNestedKeyItems(state: EditorState, context: PlacesCompletionContext, parentKey: string): SuggestionItem[] {
+function getContextualNestedKeyItems(state: EditorState, context: PlacesCompletionContext, parentKey: string, services?: PlacesCompletionServices): SuggestionItem[] {
   const items = getNestedKeyItems(context.fence.language, parentKey);
+
+  if (parentKey === 'overlays') {
+    const scope = getPlacesYamlLine(state, context.fence, state.doc.lineAt(context.from).number).scope;
+
+    if (yamlScopeValues(scope).get('type') === 'raster-tile') return items.filter(item => !RASTER_OVERLAY_IGNORED_KEYS.has(normalizePropertyName(item.label)));
+  }
+
+  if (parentKey === 'overlays.parameters' || parentKey === 'parameters') {
+    const scope = getPlacesYamlLine(state, context.fence, state.doc.lineAt(context.from).number).scope;
+    const id = yamlScopeValues(scope, true).get('preset');
+    const preset = id ? services?.getOverlayPreset?.(id) : undefined;
+
+    return preset && isManagedOverlayPreset(preset) ? (preset.parameters ?? []).map(parameter => ({ label: parameter.key, apply: `${parameter.key}: `, detail: parameter.description ?? parameter.label, type: 'property' })) : [];
+  }
 
   if (parentKey === 'content.options') {
     const scope = getPlacesYamlLine(state, context.fence, state.doc.lineAt(context.from).number).scope;
@@ -203,6 +206,8 @@ const METRIC_WINDOW_ITEMS: SuggestionItem[] = [
 ];
 
 const FORMAT_VALUE_ITEMS: Record<string, SuggestionItem[]> = {
+  "directions.name": [{ label: "bike route", apply: "bike route", type: "text" }],
+  "isochrones.name": [{ label: "walking distance", apply: "walking distance", type: "text" }],
   axisColor: [exampleItem("#3388ff", "Hex color, rgb(), or CSS color")],
   cache: CACHE_VALUE_SUGGESTIONS.map((suggestion) => ({
     label: suggestion.value,
@@ -212,7 +217,7 @@ const FORMAT_VALUE_ITEMS: Record<string, SuggestionItem[]> = {
   })),
   bounds: [exampleItem("41.407,-75.663,41.409,-75.661", "Southwest then northeast corner")],
   corners: [exampleItem("41.409,-75.663,41.409,-75.662,41.408,-75.662,41.408,-75.663", "Four corners clockwise from NW (NW, NE, SE, SW)")],
-  tiles: [exampleItem("https://api.maptiler.com/tiles/contours-v2/{z}/{x}/{y}.pbf?key=YOUR_KEY", "Vector tile URL with {z}/{x}/{y}")],
+  tiles: [exampleItem("https://tiles.openstreetmap.us/vector/contours-feet/{z}/{x}/{y}.mvt", "Vector tile URL with {z}/{x}/{y}")],
   url: [exampleItem("https://tiles.openstreetmap.us/vector/contours-feet.json", "TileJSON endpoint URL")],
   sourceLayer: [exampleItem("contours", "Source layer name inside the tiles")],
   color: [exampleItem("#3388ff", "#RRGGBB")],
@@ -226,24 +231,22 @@ const FORMAT_VALUE_ITEMS: Record<string, SuggestionItem[]> = {
   coordinates: [exampleItem("Scranton: 41.408, -75.662", "Optional name, then latitude and longitude; separate multiple with ;")],
   options: [exampleItem("small, medium, large", "Comma-separated allowed values for an enum or list parameter")],
   timezone: [exampleItem("America/New_York", "IANA timezone name, or UTC")],
-  clusterThreshold: [exampleItem("100", "0 to disable clustering, or a positive threshold")],
   elevationColor: [exampleItem("#3388ff", "Hex color, rgb(), or CSS color")],
   fillOpacity: [exampleItem("0.25", "Decimal from 0 to 1, or percentage")],
   fontSize: [exampleItem("14", "Number in pixels")],
   gradeColor: [exampleItem("#3388ff", "Hex color, rgb(), or CSS color")],
-  gradeDistance: [exampleItem("100", "Distance in feet; gradeWindow takes precedence")],
   gradeWindow: METRIC_WINDOW_ITEMS,
   "track.gradeWindow": DISTANCE_WINDOW_ITEMS,
   "track.directionArrows": [
     { label: "0", apply: "0", detail: "Hide arrows", type: "enum" },
     { label: "0.5", apply: "0.5", detail: "Half-size arrows", type: "enum" },
-    { label: "1", apply: "1", detail: "Default arrow size", type: "enum" },
+    { label: "1", apply: "1", detail: "Normal arrow size", type: "enum" },
     { label: "2", apply: "2", detail: "Double-size arrows", type: "enum" },
   ],
-  "labels.visibility": ["all", "none", "start", "midpoint", "end"].map(value => ({ label: value, apply: value, type: "enum" })),
+  "labels.visibility": ["all", "none", "start", "midpoint", "end"].map(value => ({ label: value, apply: value, detail: valueDetail("visibility", value), type: "enum" })),
   lineStyle: [
     { label: "solid", apply: "solid", detail: "Continuous line", type: "enum" },
-    { label: "dashed", apply: "dashed", detail: "Default dash pattern", type: "enum" },
+    { label: "dashed", apply: "dashed", detail: "Dashed line", type: "enum" },
     { label: '"2,5"', apply: '"2,5"', detail: "Dash 2 line widths, gap 5 line widths", type: "text" },
   ],
   speedWindow: METRIC_WINDOW_ITEMS,
@@ -265,36 +268,29 @@ const FORMAT_VALUE_ITEMS: Record<string, SuggestionItem[]> = {
   ],
   markerFilter: [
     exampleItem("tag IN {parameter.show}", "Show markers whose field matches any listed value; pairs with a multiselect parameter (tag IN for tags)"),
-    exampleItem("tag NOT IN closed, private", "Hide markers whose field matches any listed value"),
-    exampleItem("category == restaurant", "Show only markers whose field equals the value"),
-    exampleItem("status != closed", "Hide markers whose field equals the value"),
+    exampleItem('tag NOT IN "closed", "private"', "Hide markers whose field matches any listed value"),
+    exampleItem('category == "restaurant"', "Show only markers whose field equals the value"),
+    exampleItem('status != "closed"', "Hide markers whose field equals the value"),
+    exampleItem("visited IS NULL", "Show markers with no recorded visit value"),
+    exampleItem("rating IS NOT NULL", "Show markers with a recorded rating, including zero"),
+    exampleItem('favorite AND (tag:cafe OR tag:park)', "Group alternatives inside a condition"),
+    exampleItem("today().month IN coalesce(closed_months, winter_closure_months, [])", "Use the first available list of months"),
+    exampleItem("today().month IN closed_months", "Match the local calendar month against a list field"),
     exampleItem("rating >= 4", "Numeric comparison; also <, >, and <="),
     exampleItem("favorite", "Show only markers where the field is present and truthy"),
-    exampleItem("rating >= 4 AND tag IN food", "Combine two conditions with AND or OR"),
+    exampleItem('rating >= 4 AND tag IN "food"', "Combine two conditions with AND or OR"),
   ],
   maxOpacity: [exampleItem("1.0", "Decimal from 0 to 1")],
   maxResults: [exampleItem(100, "Positive integer; omit for all matches")],
-  maxSegments: [exampleItem(200, "Positive integer; defaults to 100")],
+  maxSegments: [exampleItem(200, "Positive integer")],
   minFrequency: [exampleItem("2", "Positive integer")],
   minOpacity: [exampleItem("0.1", "Decimal from 0 to 1")],
   minOverlap: [exampleItem("70", "Percentage or decimal")],
   minSimilarity: [exampleItem("70", "Percentage or decimal")],
   minZoom: [exampleItem(8, "Zoom level from 0 to 24")],
   maxZoom: [exampleItem(12, "Zoom level from 0 to 24")],
-  metricLabels: [
-    exampleItem("total", "Show only the total route distance and duration label"),
-    exampleItem("legs", "Show distance and duration between each stop"),
-    exampleItem("both", "Show both total route and per-stop labels"),
-    exampleItem("none", "Hide generated route metric labels"),
-  ],
   name: [exampleItem("My Overlay")],
-  "queryParameters.name": [exampleItem("days", "Required. Referenced as {parameter.name} in the query or any other block setting")],
-  "queryParameters.width": [exampleItem("240px", "Fixed lengths size the input; a percentage sizes the complete parameter relative to the control strip. Fixed lengths have no effect on toggle, segmented, and multiselect")],
-  "queryParameters.default": [
-    { label: "all", apply: "all", detail: "List parameters: start with every option selected, including options an optionsQuery resolves later", type: "enum" },
-    exampleItem(7),
-  ],
-  "places-similar.tolerance": [exampleItem(0.01, "Degrees; defaults to 0.01")],
+  "places-similar.tolerance": [exampleItem(0.01, "Degrees")],
   "style.radius": [exampleItem(4, "Circle radius in pixels")],
   "hoverStyle.radius": [exampleItem(4, "Circle radius in pixels")],
   circleRadius: [exampleItem(4, "Circle radius in pixels")],
@@ -303,7 +299,7 @@ const FORMAT_VALUE_ITEMS: Record<string, SuggestionItem[]> = {
   "hoverStyle.width": [exampleItem("4", "Line width in pixels")],
   "style.colors": [exampleItem("#3388ff, #22c55e", "Isochrone contour colors from first to last range; repeat when there are more contours than colors")],
   "hoverStyle.colors": [exampleItem("#3388ff, #22c55e", "Isochrone contour colors from first to last range; repeat when there are more contours than colors")],
-  "colorRelief.colors": [exampleItem("viridis", "Elevation tint: a preset (hypsometric, viridis, spectral, grayscale) or a list of <elevation in meters>: <color> stops")],
+  "colorRelief.colors": [],
   opacity: [exampleItem(0.8, "Decimal from 0 to 1")],
   overlapTolerance: [exampleItem(25, "Distance in meters")],
   paceColor: [exampleItem("#3388ff", "Hex color, rgb(), or CSS color")],
@@ -321,7 +317,7 @@ const FORMAT_VALUE_ITEMS: Record<string, SuggestionItem[]> = {
     {
       label: "[transportation]",
       apply: "[transportation]",
-      detail: "Source-layer name (default)",
+      detail: "Default · Source-layer name",
       type: "enum",
     },
     {
@@ -335,7 +331,7 @@ const FORMAT_VALUE_ITEMS: Record<string, SuggestionItem[]> = {
   strokeOpacity: [exampleItem("0.85", "Decimal from 0 to 1, or percentage")],
   strokeWidth: [exampleItem("4", "Line width in pixels")],
   tolerance: [exampleItem("25m", "Distance in meters or feet")],
-  width: [exampleItem("500px", "CSS size such as px, %, vw, or calc()")],
+  width: [exampleItem("500px", "Fixed width in pixels"), exampleItem("100%", "Full note width"), exampleItem("100vw", "Full window width")],
 };
 
 function exampleItem(sample: string | number, detail?: string): SuggestionItem {
@@ -409,15 +405,10 @@ function getKeyItems(blockType: string): SuggestionItem[] {
       continue;
     }
 
-    const canonicalKey = KEY_ALIASES[key];
-    const aliasOf = canonicalKey && parameterMap.has(canonicalKey)
-      ? parameterMap.get(canonicalKey)?.name
-      : undefined;
-
     items.push({
       label: key,
       apply: `${key}: `,
-      detail: aliasOf ? `Alias for ${aliasOf}` : describeKey(blockType, key, canonicalKey ?? key),
+      detail: describeKey(blockType, key),
       type: "property",
     });
   }
@@ -434,6 +425,31 @@ const MANUAL_PLACE_FIELDS = [
   { name: "Overlay Cache", description: "Precomputed GeoJSON for this place" },
 ];
 
+const placeRuleKeys = PLACE_SETTINGS_PATHS.filter(path => MAP_RULE_KEYS.has(path));
+
+function getRuleItems(state: EditorState, context: PlacesCompletionContext, rawKey: string): SuggestionItem[] | undefined {
+  const root = rawKey.replace(/\.\d+$/u, '');
+  const key = context.mode === 'placeValue' ? placeRuleKeys.find(path => normalizePropertyName(path) === normalizePropertyName(root)) : rawKey;
+
+  if (!key || !MAP_RULE_KEYS.has(key)) return;
+  const parameter = CodeBlockRegistry.instance.getDefinition(context.fence.language)?.parameters.find(item => item.name === key);
+
+  if (typeof parameter?.values !== 'string') return [];
+  const rule = parameter.values.replace(/^- /u, '');
+
+  if (root !== rawKey) return [exampleItem(rule)];
+  const line = state.doc.lineAt(context.from);
+  const { keyOffset } = getPlacesYamlLine(state, context.fence, line.number);
+  const prefix = context.fence.prefix;
+  const indent = ' '.repeat(getYamlColumn(line.text.slice(prefix.length), keyOffset - prefix.length) + 2);
+  const space = state.doc.sliceString(context.from - 1, context.from) === ':' ? ' ' : '';
+
+  return [
+    { label: rule, apply: `${space}|\n${prefix}${indent}${rule}`, type: 'text' },
+    { label: '[]', apply: `${space}[]`, detail: 'Clear inherited rules.', type: 'text' },
+  ];
+}
+
 function getManualPlaceKeyItems(state: EditorState, context: PlacesCompletionContext): SuggestionItem[] {
   const currentLine = state.doc.lineAt(context.from).number;
   const scope = getPlacesYamlLine(state, context.fence, currentLine).scope;
@@ -447,28 +463,35 @@ function getManualPlaceKeyItems(state: EditorState, context: PlacesCompletionCon
   for (const path of PLACE_SETTINGS_PATHS) {
     const parts = path.split(".");
     const key = parts[parts.length - 1];
-    const parent = parts[parts.length - 2];
+    const parent = parts.length > 1 && nestedKeyForPath("places", parts.slice(0, -1).join("."));
     const detail = parent
-      ? CodeBlockRegistry.instance.getNestedKeys("places", parent)?.find(item => item.name === key)?.description
-      : describeKey("places", key, key);
+      ? CodeBlockRegistry.instance.getNestedKeys("places", parent)?.find(item => item.name === key)?.description ?? describeKey("places", key)
+      : describeKey("places", key);
 
     items.push({ label: path, apply: `${path}: `, detail, type: "property" });
   }
 
-  const indexed = context.query.match(/^(popup\.content|iconStyles|iconImageStyles|labelStyles)\.(\d+)(?:\.|$)/iu);
+  const indexed = context.query.match(/^(popup\.content|\w+)\.(\d+)(?:\.|$)/iu);
+  const root = indexed && ['popup.content', ...placeRuleKeys].find(key => key.toLowerCase() === indexed[1].toLowerCase());
 
-  if (indexed) {
-    const root = indexed[1].toLowerCase() === "popup.content" ? "popup.content"
-      : [...STYLE_RULE_KEYS].find(key => key.toLowerCase() === indexed[1].toLowerCase())!;
-    const paths = root === "popup.content" ? ["renderer", "options", "options.templateFile"].map(key => `${root}.${indexed[2]}.${key}`) : [`${root}.${indexed[2]}`];
+  if (indexed && root) {
+    const paths = root === "popup.content" ? ["renderer", "options", "options.fields", "options.templateFile"].map(key => `${root}.${indexed[2]}.${key}`) : [`${root}.${indexed[2]}`];
 
-    for (const path of paths) items.push({ label: path, apply: `${path}: `, type: "property" });
+    for (const path of paths) {
+      const detail = items.find(item => item.label === path.replace(/\.\d+/, ""))?.detail;
+
+      items.push({ label: path, apply: `${path}: `, detail, type: "property" });
+    }
   }
 
   const entryText = state.doc.line(context.placeStartLine!).text;
-  const keyIndent = " ".repeat(getYamlColumn(entryText, getPlacesYamlLine(state, context.fence, context.placeStartLine!).keyOffset));
+  const newEntryPrefix = context.applyPrefix?.split("\n").pop();
+  const keyColumn = newEntryPrefix
+    ? getYamlColumn(newEntryPrefix, newEntryPrefix.length)
+    : getYamlColumn(entryText, getPlacesYamlLine(state, context.fence, context.placeStartLine!).keyOffset);
+  const keyIndent = " ".repeat(keyColumn);
 
-  items.push({ label: "popup", apply: reindentMultilineApply("popup:\n  content:\n    - renderer: knap\n      options:\n        templateFile: Places Templates/Popup.knap.md", keyIndent), detail: describeKey("places", "popup", "popup"), type: "property" });
+  items.push({ label: "popup", apply: reindentMultilineApply("popup:\n  content:\n    - renderer: knap\n      options:\n        templateFile: ", keyIndent), detail: describeKey("places", "popup"), type: "property" });
   const usesNestedPopup = used.has("popup");
   const usesFlatPopup = [...used].some(key => key.startsWith("popup."));
 
@@ -505,16 +528,16 @@ function getManualPlaceValueItems(services: PlacesCompletionServices, rawKey: st
   if (normalized === "icon") {
     const used = vaultIconCounts(services.app);
 
-    if (used.length === 0) return ["📍", "🏠", "🏢", "🥾", "👀", "🍽️", "🅿️", "➤"].map(icon => exampleItem(icon));
+    if (used.length === 0) return [DEFAULT_MARKER_ICON, "🏠", "🏢", "🥾", "👀", "🍽️", "🅿️", "➤"].map(icon => exampleItem(icon));
 
     return used.map(([icon]) => exampleItem(icon));
   }
 
   if (normalized === "tags") return [exampleItem("hiking, viewpoint", "Comma-separated tags")];
-  if (/^(iconstyles|labelstyles)(\.\d+)?$/u.test(normalized)) return [exampleItem("=> color: #16a34a", "An unconditional style rule"), exampleItem("rating >= 4 => opacity: 1", "A rule using this place's rating property")];
+
   if (normalized === "track.style") return [exampleItem("4 solid #16a34a", "Width, pattern, and color"), exampleItem("4 dashed #16a34a 0.9; 8 solid #000000 0.3", "Line style followed by outline style")];
   if (/^popup\.content(?:\.\d+)?$/u.test(normalized)) return [exampleItem("none", "Hide the popup body")];
-  if (/^popup\.content(?:\.\d+)?\.renderer$/u.test(normalized)) return getKnownValueItems("places", "renderer", "renderer");
+  if (/^popup\.content(?:\.\d+)?\.renderer$/u.test(normalized)) return getKnownValueItems("places", "renderer");
   if (/^popup\.content(?:\.\d+)?\.options\.templatefile$/u.test(normalized)) return getVaultFileItems(services, "templateFile");
   if (key === "track.labels.visibility") return FORMAT_VALUE_ITEMS["labels.visibility"];
   if (/^track\.labels\.(start|midpoint|end)$/u.test(key)) return [exampleItem("{this.name}", "Use this place's name")];
@@ -524,7 +547,7 @@ function getManualPlaceValueItems(services: PlacesCompletionServices, rawKey: st
   if (key === "track.colorBy" || key === "track.defaultVisibility" || key === "track.outline") {
     const leaf = key.slice("track.".length);
 
-    return getKnownValueItems("places", leaf, leaf);
+    return getKnownValueItems("places", leaf, "track");
   }
 
   return [];
@@ -543,38 +566,49 @@ function addItems(target: SuggestionItem[], seen: Set<string>, items: Suggestion
   }
 }
 
-function describeKey(blockType: string, key: string, canonicalKey: string): string | undefined {
+function describeKey(blockType: string, key: string): string | undefined {
   const registry = CodeBlockRegistry.instance;
   const definition = registry.getDefinition(blockType);
-  const parameter = definition?.parameters.find((item) => item.name === key || item.name === canonicalKey);
+  const parameter = definition?.parameters.find((item) => item.name === key);
 
   if (parameter) return parameter.description;
 
   return registry.findNestedKeyDescription(blockType, key)
-    ?? registry.findNestedKeyDescription(blockType, canonicalKey)
-    ?? GENERIC_KEY_DESCRIPTIONS[canonicalKey];
+    ?? GENERIC_KEY_DESCRIPTIONS[key];
 }
 
-function describeValue(blockType: string, key: string, canonicalKey: string, value: string, parentKey?: string | null): string | undefined {
+function describeValue(blockType: string, key: string, value: string, parentKey?: string | null): string | undefined {
   const registry = CodeBlockRegistry.instance;
 
-  return registry.getValueDetailForBlock(blockType, `${parentKey}.${canonicalKey}`, value)
+  return registry.getValueDetailForBlock(blockType, `${parentKey}.${key}`, value)
     ?? registry.getValueDetailForBlock(blockType, key, value)
-    ?? registry.getValueDetailForBlock(blockType, canonicalKey, value)
-    ?? valueDetail(canonicalKey, value)
+    ?? (parentKey ? valueDetail(`${parentKey}.${key}`, value) : undefined)
     ?? valueDetail(key, value)
-    ?? registry.getProvidedValueDescription(canonicalKey, value)
     ?? registry.getProvidedValueDescription(key, value);
 }
 
-function getKnownValueItems(blockType: string, key: string, canonicalKey: string, parentKey?: string): SuggestionItem[] {
-  if (canonicalKey === "style" || canonicalKey === "cache") {
+function getQueryParameterValueItems(key: string): SuggestionItem[] {
+  const info = CodeBlockRegistry.instance.getQueryParameterKey(key);
+
+  return [
+    ...(info?.choices ?? []).map(value => {
+      const description = info?.choiceDetails?.[value] ?? valueDetail(key, value);
+      const detail = description?.replace(/ \(default\)$/, '');
+
+      return { label: value, apply: value, detail: completionDetail(detail, detail !== description), type: "enum" };
+    }),
+    ...(info?.examples ?? []).map(value => ({ label: value, apply: value, detail: info?.choiceDetails?.[value], type: "text" })),
+  ];
+}
+
+function getKnownValueItems(blockType: string, key: string, parentKey?: string): SuggestionItem[] {
+  if (key === "style" || key === "cache") {
     return [];
   }
 
   const registry = CodeBlockRegistry.instance;
-  const blockValues = registry.getKnownValuesForBlock(blockType, key)
-    ?? registry.getKnownValuesForBlock(blockType, canonicalKey);
+  const scoped = parentKey ? registry.getKnownValuesForBlock(blockType, `${parentKey}.${key}`) : undefined;
+  const blockValues = scoped?.size ? scoped : registry.getKnownValuesForBlock(blockType, key);
 
   if (!blockValues || blockValues.size === 0) {
     return [];
@@ -585,7 +619,7 @@ function getKnownValueItems(blockType: string, key: string, canonicalKey: string
     .map((value) => ({
       label: value,
       apply: value,
-      detail: describeValue(blockType, key, canonicalKey, value, parentKey),
+      detail: describeValue(blockType, key, value, parentKey),
       type: "enum",
     }));
 }
@@ -603,32 +637,33 @@ function vaultIconCounts(app: App): Array<[icon: string, notes: number]> {
   return [...counts].sort(([left, leftNotes], [right, rightNotes]) => rightNotes - leftNotes || left.localeCompare(right));
 }
 
-function getDefinitionValueItems(blockType: string, key: string, canonicalKey: string, parentKey: string | null): SuggestionItem[] {
-  const scopedItems = FORMAT_VALUE_ITEMS[`${parentKey}.${canonicalKey}`]
-    ?? FORMAT_VALUE_ITEMS[`${blockType}.${canonicalKey}`];
+function getDefinitionValueItems(blockType: string, key: string, parentKey: string | null): SuggestionItem[] {
+  const scopedItems = FORMAT_VALUE_ITEMS[`${parentKey}.${key}`]
+    ?? FORMAT_VALUE_ITEMS[`${blockType}.${key}`];
 
   if (scopedItems) return scopedItems;
   const registry = CodeBlockRegistry.instance;
-  const parameter = registry.getDefinition(blockType)?.parameters.find(item => item.name === key || item.name === canonicalKey);
+  const parameter = registry.getDefinition(blockType)?.parameters.find(item => item.name === key);
   const values = parameter ? parameterValueOptions(parameter.values) : [];
 
-  if (!values.length) return FORMAT_VALUE_ITEMS[canonicalKey] ?? [];
+  if (!values.length) return FORMAT_VALUE_ITEMS[key] ?? [];
 
   return values.map(value => ({
     label: value,
-    apply: value,
-    detail: describeValue(blockType, key, canonicalKey, value, parentKey),
+    apply: value.startsWith("#") ? JSON.stringify(value) : value,
+    detail: describeValue(blockType, key, value, parentKey),
     type: 'enum',
   }));
 }
 
 // The TileJSON URL a vector tile overlay entry points at, if it declares one.
 function getEntryTileJsonUrl(entry: Map<string, string>): string | undefined {
-  return entry.get("url") ?? entry.get("tileJson") ?? entry.get("tilejson");
+  const path = entry.get("path");
+  return entry.get("url") ?? entry.get("tileJson") ?? entry.get("tilejson") ?? (path?.toLowerCase().endsWith(".pmtiles") ? path : undefined);
 }
 
-function getTileJsonItems(state: EditorState, fence: PlacesFence, currentLine: number, canonicalKey: string): { items: SuggestionItem[]; authoritative: boolean } {
-  if (canonicalKey !== "sourceLayer" && canonicalKey !== "sourceLayers" && canonicalKey !== "filter") {
+function getTileJsonItems(state: EditorState, fence: PlacesFence, currentLine: number, key: string): { items: SuggestionItem[]; authoritative: boolean } {
+  if (key !== "sourceLayer" && key !== "sourceLayers" && key !== "filter") {
     return { items: [], authoritative: false };
   }
 
@@ -639,7 +674,7 @@ function getTileJsonItems(state: EditorState, fence: PlacesFence, currentLine: n
 
   const index = TileJsonLayerIndex.instance;
 
-  if (canonicalKey === "filter") {
+  if (key === "filter") {
     const fields = index.fields(url, entry.get("sourceLayer"));
 
     if (!fields) return { items: [], authoritative: false };
@@ -688,14 +723,15 @@ function getVaultFileItems(services: PlacesCompletionServices, key: string, pare
   if (key === 'fromTemplate') return noteFileSuggestions(services.app.vault.getFiles());
 
   if (key === 'templateFile') return services.app.vault.getFiles()
-    .filter(file => file.path.endsWith('.knap.md'))
+    .filter(file => isKnapTemplatePath(file.path))
     .sort((left, right) => left.path.localeCompare(right.path))
     .map(file => exampleItem(file.path));
 
-  if (key !== 'overlays' && !(key === 'path' && parentKey === 'overlays')) return [];
+  if (key !== 'iconImage' && key !== 'overlays' && !(key === 'path' && parentKey === 'overlays')) return [];
+  const extensions = key === 'iconImage' ? IMAGE_FILE_EXTENSIONS : OVERLAY_FILE_EXTENSIONS;
 
   return services.app.vault.getFiles()
-    .filter(file => OVERLAY_FILE_EXTENSIONS.has(file.extension.toLowerCase()))
+    .filter(file => extensions.has(file.extension.toLowerCase()))
     .sort((left, right) => left.path.localeCompare(right.path))
     .map(file => {
       const isImage = IMAGE_FILE_EXTENSIONS.has(file.extension.toLowerCase());
@@ -703,7 +739,7 @@ function getVaultFileItems(services: PlacesCompletionServices, key: string, pare
 
       return {
         label: file.path,
-        apply: key === 'path' ? path : `- path: ${path}${isImage ? '\n  bounds: ' : ''}`,
+        apply: key !== 'overlays' ? path : `- path: ${path}${isImage ? '\n  bounds: ' : ''}`,
         type: 'text',
       };
     });
@@ -794,13 +830,12 @@ function getVaultReferenceListItems(services: PlacesCompletionServices, listKey:
   return [...getCurrentNoteCoordinateItems(services), COORDINATE_ITEM, ...noteFileSuggestions(files)];
 }
 
-function getContextualValueItems(state: EditorState, fence: PlacesFence, currentLine: number, key: string, canonicalKey: string): SuggestionItem[] {
+function getContextualValueItems(state: EditorState, fence: PlacesFence, currentLine: number, key: string): SuggestionItem[] {
   const registry = CodeBlockRegistry.instance;
   const contextPairs = yamlScopeValues(getPlacesYamlLine(state, fence, currentLine).scope, true);
 
   for (const [contextKey, contextValue] of contextPairs) {
-    const values = registry.getContextualKnownValuesForBlock(fence.language, key, contextKey, contextValue.toLowerCase())
-      ?? registry.getContextualKnownValuesForBlock(fence.language, canonicalKey, contextKey, contextValue.toLowerCase());
+    const values = registry.getContextualKnownValuesForBlock(fence.language, key, contextKey, contextValue.toLowerCase());
 
     if (!values || values.size === 0) {
       continue;
@@ -809,7 +844,7 @@ function getContextualValueItems(state: EditorState, fence: PlacesFence, current
     return Array.from(values)
       .sort((left, right) => left.localeCompare(right))
       .map((value) => {
-        const detail = registry.getValueDetailForBlock(fence.language, canonicalKey, value) ?? valueDetail(canonicalKey, value);
+        const detail = describeValue(fence.language, key, value);
 
         return { label: value, apply: value, ...(detail ? { detail } : {}), type: "enum" };
       });
@@ -843,40 +878,100 @@ function toProviderItems(providers: readonly string[], defaultProvider: string |
     }));
 }
 
+function markDefaults(items: SuggestionItem[], defaults: readonly string[]): SuggestionItem[] {
+  for (const value of defaults) {
+    const index = items.findIndex(candidate => candidate.label.toLowerCase() === value.toLowerCase());
+
+    if (index >= 0) items[index] = { ...items[index], detail: completionDetail(items[index].detail, true) };
+    else items.push({ label: value, apply: value.startsWith('#') ? JSON.stringify(value) : value, detail: 'Default', type: 'enum' });
+  }
+
+  return items;
+}
+
 function getValueItems(services: PlacesCompletionServices, state: EditorState, fence: PlacesFence, currentLine: number, key: string): SuggestionItem[] {
-  const canonicalKey = KEY_ALIASES[key] ?? key;
   const scope = getPlacesYamlLine(state, fence, currentLine).scope;
+
+  if (scope.path === 'mapControls') {
+    const control = MAP_CONTROLS.find(control => control.name === key);
+
+    if (!control) return [];
+    const settings = services.getSettings?.() ?? DEFAULT_SETTINGS;
+
+    return markDefaults(getKnownValueItems(fence.language, key, scope.path), [String(settings[control.setting])]);
+  }
+
+  if (scope.path === 'overlays' && key === 'cache') {
+    const values = yamlScopeValues(scope);
+    const preset = services.getOverlayPreset?.(values.get('preset') ?? '');
+    const choices = preset && isManagedOverlayPreset(preset) && preset.cacheRetention === 'mutable' ? ['true', 'false', '30m'] : values.get('type') === 'raster-tile' ? ['true', 'false'] : undefined;
+
+    if (choices) return choices.map(value => ({ label: value, apply: value, type: 'enum',
+      detail: value === 'true' ? 'Reuse cached tiles' : value === 'false' ? 'Request fresh tiles' : 'Reuse tiles for 30 minutes' }));
+  }
+
+  if (scope.path === 'overlays.parameters' || scope.path.endsWith('.overlays.parameters')) {
+    const id = yamlScopeValues(scope, true).get('preset');
+    const preset = id ? services.getOverlayPreset?.(id) : undefined;
+    const definition = preset && isManagedOverlayPreset(preset) ? preset.parameters?.find(parameter => normalizePropertyName(parameter.key) === normalizePropertyName(key)) : undefined;
+
+    if (definition?.type === 'choice') return definition.choices.filter(choice => {
+      const values = yamlScopeValues(scope);
+
+      return !choice.when || Object.entries(choice.when).every(([key, allowed]) => {
+        const selected = [...values].find(([candidate]) => normalizePropertyName(candidate) === normalizePropertyName(key))?.[1] ?? (preset && isManagedOverlayPreset(preset) ? preset.parameters?.find(parameter => normalizePropertyName(parameter.key) === normalizePropertyName(key))?.defaultValue : undefined);
+
+        return selected === undefined || String(selected).includes('{') || allowed.some(value => (value === null || typeof value !== 'object') && String(value) === String(selected));
+      });
+    }).map(choice => {
+      const isDefault = definition.defaultValue === choice.id;
+
+      return { label: choice.id, apply: choice.id, detail: completionDetail(choice.label, isDefault), type: 'enum' };
+    });
+    if (definition?.type === 'boolean') return ['true', 'false'].map(value => ({ label: value, apply: value, detail: completionDetail(undefined, value === String(definition.defaultValue)), type: 'enum' }));
+    if (definition?.type === 'distance') return ['10km', '10mi', '500m'].map(value => ({ label: value, apply: value, type: 'text' }));
+
+    const examples = (definition?.examples ?? []).map(value => ({ label: value, apply: value, type: 'text' }));
+
+    return markDefaults(examples, definition?.defaultValue === undefined ? [] : [String(definition.defaultValue)]);
+  }
 
   if (scope.path.endsWith('content.options')) {
     const renderer = yamlScopeValues(scope, true).get('renderer');
-    const optionKey = `content.options.${renderer}.${canonicalKey}`;
-    const declared = getKnownValueItems(fence.language, optionKey, optionKey);
+    const parent = `content.options.${renderer}`;
+    const optionKey = `${parent}.${key}`;
+    const declared = getKnownValueItems(fence.language, optionKey);
 
-    if (declared.length) return declared;
+    if (declared.length) {
+      const defaultValue = CodeBlockRegistry.instance.getNestedKeys(fence.language, parent)?.find(item => item.name === key)?.defaultValue;
+
+      return markDefaults(declared, defaultValue ? [defaultValue] : []);
+    }
   }
 
-  const parentKey = getPlacesYamlLine(state, fence, currentLine).scope.path.split(".").slice(-1)[0] ?? "";
+  const parentKey = scope.path.split(".").slice(-1)[0] ?? "";
 
-  if (canonicalKey === "style" && parentKey === "track") return getManualPlaceValueItems(services, "track.style");
+  if (key === "pitch" && parentKey === "playback") return [exampleItem(60, "Camera tilt in degrees from vertical")];
+  if (key === "style" && parentKey === "track") return getManualPlaceValueItems(services, "track.style");
+  if (parentKey === "queryParameters") return getQueryParameterValueItems(key);
   const items: SuggestionItem[] = [];
   const seen = new Set<string>();
-  const fenceProvider = canonicalKey === "style"
+  const fenceProvider = key === "style"
     ? getMapProviderForFence(services, state, fence, currentLine)?.toLowerCase() ?? null
     : null;
 
-  addItems(items, seen, getContextualValueItems(state, fence, currentLine, key, canonicalKey));
+  addItems(items, seen, getContextualValueItems(state, fence, currentLine, key));
 
-  if (canonicalKey !== "style" || !fenceProvider) {
-    addItems(items, seen, getKnownValueItems(fence.language, key, canonicalKey, parentKey));
+  if (key !== "style" || !fenceProvider) {
+    addItems(items, seen, getKnownValueItems(fence.language, key, parentKey));
   }
 
-  if (canonicalKey === "mapProvider") {
+  if (key === "mapProvider") {
     addItems(items, seen, toProviderItems(services.getMapProviders(), services.resolveMapProvider()));
   }
 
-  if (canonicalKey === "routeProvider" || canonicalKey === "provider") {
-    const underTerrain = canonicalKey === "provider"
-      && parentKey === "terrain";
+  if (key === "routeProvider" || key === "provider" || key === "reliefProvider") {
+    const underTerrain = parentKey === "terrain";
     const isSnapFence = fence.language === "places-snap";
     const isElevationFence = fence.language === "places-elevation";
     const providers = underTerrain
@@ -888,7 +983,7 @@ function getValueItems(services: PlacesCompletionServices, state: EditorState, f
           : services.getRouteProviders();
     const routeDefault = getMapProviderForFence(services, state, fence, currentLine)?.toLowerCase();
     const defaultProvider = underTerrain
-      ? undefined
+      ? key === "reliefProvider" ? yamlScopeValues(scope).get("provider") ?? routeDefault : undefined
       : !isElevationFence && !isSnapFence && routeDefault && providers.includes(routeDefault)
         ? routeDefault
         : providers[0];
@@ -896,11 +991,13 @@ function getValueItems(services: PlacesCompletionServices, state: EditorState, f
     addItems(items, seen, toProviderItems(providers, defaultProvider));
   }
 
-  if (canonicalKey === "matchProvider") {
-    addItems(items, seen, toProviderItems(services.getTrackMatchProviders(), "valhalla"));
+  if (key === "matchProvider") {
+    const providers = services.getTrackMatchProviders();
+
+    addItems(items, seen, toProviderItems(providers, providers.find(name => services.isTrackMatchAvailable?.(name))));
   }
 
-  if (canonicalKey === "style") {
+  if (key === "style") {
     const providerNames = fenceProvider
       ? [fenceProvider]
       : services.getStyleProviders().sort((left, right) => left.localeCompare(right));
@@ -923,35 +1020,63 @@ function getValueItems(services: PlacesCompletionServices, state: EditorState, f
     }
   }
 
-  const tileJson = getTileJsonItems(state, fence, currentLine, canonicalKey);
+  const tileJson = getTileJsonItems(state, fence, currentLine, key);
 
   addItems(items, seen, tileJson.items);
 
-  const overlayParentKey = canonicalKey === "path"
+  if (key === 'overlays' && fence.language !== 'places-image-align') {
+    const presets = getKnownValueItems(fence.language, 'preset');
+
+    addItems(items, seen, presets.map(item => ({ ...item, apply: `- preset: ${item.apply}` })));
+  }
+
+  const overlayParentKey = key === "path"
     ? parentKey
     : null;
 
-  addItems(items, seen, getVaultFileItems(services, canonicalKey, overlayParentKey));
+  addItems(items, seen, getVaultFileItems(services, key, overlayParentKey));
 
-  if (!tileJson.authoritative && canonicalKey !== "templateFile") {
-    addItems(items, seen, getDefinitionValueItems(fence.language, key, canonicalKey, parentKey));
+  if (!tileJson.authoritative && key !== "templateFile") {
+    addItems(items, seen, getDefinitionValueItems(fence.language, key, parentKey));
   }
 
-  if (canonicalKey === "type") {
-    const inQueryParameters = parentKey === "queryParameters";
+  const registry = CodeBlockRegistry.instance;
+  const parent = nestedKeyForPath(fence.language, scope.path);
+  const nested = parent && registry.getNestedKeys(fence.language, parent)?.find(item => item.name === key);
+  const parameter = registry.getDefinition(fence.language)?.parameters.find(item => item.name === key);
+  const settings = services.getSettings?.() ?? DEFAULT_SETTINGS;
 
-    return items.filter((item) => item.type !== "enum" || QUERY_PARAMETER_TYPE_VALUES.has(item.label) === inQueryParameters);
+  if (key === 'colorScheme' && fence.language === 'places-heatmap') {
+    const density = yamlScopeValues(scope).get('strategy') === 'density-cloud';
+
+    return markDefaults(items, [density ? DEFAULT_DENSITY_COLOR_SCHEME : DEFAULT_HEATMAP_COLOR_SCHEME]);
+  }
+  if (key === 'symbolPlacement' && parent === 'overlays') return markDefaults(items, [yamlScopeValues(scope).get('iconField') ? 'point' : 'line']);
+  if (!parent && parameter && (key === 'units' || key === 'clusterStyle' || key === 'clusterGeoJsonOverlays' || key === 'showHelpWithEmptyMap')) {
+    return markDefaults(items, [String(settings[key])]);
+  }
+  if (key === 'poiDiscovery' && (fence.language === 'places' || fence.language === 'places-template' || fence.language === 'places-bases')) {
+    return markDefaults(items, [String(settings.poiDiscovery)]);
+  }
+  if (parent === 'track' && (key === 'gradeWindow' || key === 'speedWindow')) return markDefaults(items, [settings[key]]);
+  if (nested && nested.defaultValue) return markDefaults(items, [nested.defaultValue]);
+  if (parameter && (!parent || parent === 'directions' || parent === 'isochrones')) {
+    markDefaults(items, parameterDefaults(parameter.values));
   }
 
-  if (canonicalKey === "visibility"
+  if (key === "type" && parentKey !== "queryParameters") {
+    const parameterTypes = new Set(CodeBlockRegistry.instance.getQueryParameterKey("type")?.choices);
+
+    return items.filter((item) => item.type !== "enum" || !parameterTypes.has(item.label));
+  }
+
+  if (key === "visibility"
     && parentKey === "labels") {
     return items.filter(item => item.label !== "mid" && item.label !== "middle");
   }
 
   return items;
 }
-
-const QUERY_PARAMETER_TYPE_VALUES = new Set(["int", "float", "string", "date", "datetime", "time", "boolean", "enum", "list", "location"]);
 
 function indentExpandedListSnippet(snippet: string, parentIndent: string): string {
   const itemIndent = `${parentIndent}  `;
@@ -967,9 +1092,7 @@ function prepareValueItemsForContext(state: EditorState, context: PlacesCompleti
     return items;
   }
 
-  const canonicalKey = KEY_ALIASES[context.key] ?? context.key;
-
-  if (!EXPANDED_LIST_VALUE_KEYS.has(canonicalKey)) {
+  if (!EXPANDED_LIST_VALUE_KEYS.has(context.key)) {
     return items;
   }
 
@@ -989,16 +1112,14 @@ function prepareValueItemsForContext(state: EditorState, context: PlacesCompleti
 }
 
 function isMultiValueKey(blockType: string, key: string): boolean {
-  const canonicalKey = KEY_ALIASES[key] ?? key;
-
-  if (MULTI_VALUE_KEYS.has(canonicalKey)) {
+  if (MULTI_VALUE_KEYS.has(key)) {
     return true;
   }
 
   const definition = CodeBlockRegistry.instance.getDefinition(blockType);
-  const parameter = definition?.parameters.find((item) => item.name === key || item.name === canonicalKey);
+  const parameter = definition?.parameters.find((item) => item.name === key);
 
-  return parameter?.multiValue ?? CodeBlockRegistry.instance.getMultiValueKeysForBlock(blockType).has(canonicalKey);
+  return parameter?.multiValue ?? CodeBlockRegistry.instance.getMultiValueKeysForBlock(blockType).has(key);
 }
 
 function getValueSegmentStart(line: string, valueStart: number, blockType: string, key: string, cursorCh: number): number {
@@ -1040,6 +1161,7 @@ function getTriggerStartForSegment(line: string, segmentStart: number, cursorCh:
 function nestedKeyForPath(blockType: string, path: string): string | undefined {
   const registry = CodeBlockRegistry.instance;
 
+  if (path === 'overlays.parameters' || path.endsWith('.overlays.parameters')) return 'overlays.parameters';
   if (path.endsWith('content.options') && registry.hasNestedKeys(blockType, 'content.options')) return 'content.options';
   if (registry.hasNestedKeys(blockType, path)) return path;
   const leaf = path.split('.').slice(-1)[0];
@@ -1056,7 +1178,8 @@ export function getCompletionContext(state: EditorState, pos: number): PlacesCom
 
   if (!structure || structure.literal || docLine.text.trimStart().startsWith('#')) return null;
   const { scope, key, keyOffset, dash } = structure;
-  const line = docLine.text;
+  const line = docLine.text.startsWith(fence.prefix)
+    ? ' '.repeat(fence.prefix.length) + docLine.text.slice(fence.prefix.length) : docLine.text;
   const cursorCh = pos - docLine.from;
   const beforeCursor = line.slice(0, cursorCh);
   const colon = structure.colon;
@@ -1064,6 +1187,8 @@ export function getCompletionContext(state: EditorState, pos: number): PlacesCom
   const isMapBlock = fence.language === 'places' || fence.language === 'places-template';
   const parentKey = scope.path.split('.').slice(-1)[0] ?? '';
   const path = scope.path ? `${scope.path}.${key}` : key ?? '';
+
+  if (fence.language === 'places-template' && !isTemplateKey(parentKey || key || '')) return null;
 
   if (scope.path === 'places') {
     if (!isMapBlock) return null;
@@ -1125,7 +1250,7 @@ export function getCompletionContext(state: EditorState, pos: number): PlacesCom
   if (start > cursorCh) return null;
   const query = beforeCursor.slice(start).trim();
 
-  if (!query && beforeCursor.slice(-1) !== '.' && QUIET_EMPTY_VALUE_KEYS.has(KEY_ALIASES[key!] ?? key!)) return null;
+  if (!query && beforeCursor.slice(-1) !== '.' && QUIET_EMPTY_VALUE_KEYS.has(key!)) return null;
 
   return { mode: 'value', fence, from: docLine.from + start, to: pos, query, key };
 }
@@ -1140,6 +1265,12 @@ export function getCompletionItems(services: PlacesCompletionServices, state: Ed
 
     return state.doc.lineAt(context.from).number === context.placeStartLine && !state.doc.lineAt(context.from).text.includes(':')
       ? [...items, ...getVaultReferenceListItems(services, 'places')] : items;
+  }
+
+  if ((context.mode === 'value' || context.mode === 'placeValue') && context.key) {
+    const ruleItems = getRuleItems(state, context, context.key);
+
+    if (ruleItems) return ruleItems;
   }
 
   if (context.mode === "placeValue" && context.key) return getManualPlaceValueItems(services, context.key);
@@ -1184,7 +1315,7 @@ export function getCompletionItems(services: PlacesCompletionServices, state: Ed
     const previousEntryKeys = getPlacesYamlLine(state, context.fence, dashLine.number).scope.previousEntry?.fields;
     const entryIndent = " ".repeat(dashIndent + 2);
 
-    return withApplyPrefix(getContextualNestedKeyItems(state, context, context.listParentKey).map((item) => {
+    return withApplyPrefix(getContextualNestedKeyItems(state, context, context.listParentKey, services).map((item) => {
       if (context.fence.language === 'places-image-align' || !previousEntryKeys || previousEntryKeys.has(item.label)) {
         return { ...item, apply: reindentMultilineApply(item.apply, entryIndent) };
       }
@@ -1203,7 +1334,7 @@ export function getCompletionItems(services: PlacesCompletionServices, state: Ed
       ? state.doc.lineAt(context.from).text.match(/^\s*/u)?.[0] ?? ""
       : "  ";
 
-    return withApplyPrefix(getContextualNestedKeyItems(state, context, context.nestedBlockKey).map((item) => ({
+    return withApplyPrefix(getContextualNestedKeyItems(state, context, context.nestedBlockKey, services).map((item) => ({
       ...item,
       apply: reindentMultilineApply(item.apply, lineIndent),
     })));
@@ -1304,6 +1435,10 @@ function shouldStartCompletionAfterUpdate(update: ViewUpdate): boolean {
     return false;
   }
 
+  if (isSqlCompletionTrigger(update.state, selection.main.head)) {
+    return true;
+  }
+
   const context = getCompletionContext(update.state, selection.main.head);
 
   if (context && isIndentOnlyEmptyKeyContext(update.state, selection.main.head, context)) {
@@ -1378,10 +1513,11 @@ function tileJsonCompletionRefresher(): Extension {
 
 export function createPlacesCompletionExtension(services: PlacesCompletionServices): Extension {
   const source = placesCompletionSource(services);
+  const sqlSource = placesSqlCompletionSource(services.app);
 
   return [
-    autocompletion(),
-    EditorState.languageData.of(() => [{ autocomplete: source }]),
+    autocompletion({ tooltipClass: () => "places-completions" }),
+    EditorState.languageData.of(() => [{ autocomplete: source }, { autocomplete: sqlSource }]),
     placesLiteralInputHandler(),
     Prec.lowest(placesCompletionStarter()),
     tileJsonCompletionRefresher(),

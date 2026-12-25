@@ -1,8 +1,8 @@
-import { App, TFile, normalizePath } from "obsidian";
-import { extractTemplateBlock, parseTemplateReference, TEMPLATE_BLOCK_LANGUAGE, type TemplateReference } from 'places/core';
+import { templateInputs } from './BlockTemplateResolver';
+import { App, TFile } from "obsidian";
+import { extractTemplateBlock, parseTemplateReference, type TemplateReference } from 'places/core';
 export { extractTemplateBlock, parseTemplateReference, TEMPLATE_BLOCK_LANGUAGE } from "places/core";
 export type { TemplateReference } from "places/core";
-import { getAvailableVaultPath } from "places-shared/obsidian/utils";
 
 // A template is a `places-template` block in a note, referenced by link.
 //
@@ -23,9 +23,36 @@ export class TemplateNoteService {
     else this.bodies.delete(path);
   }
 
-  // Whether this note has ever been read as a template, i.e. whether anything depends on it.
-  isCached(path: string): boolean {
-    return this.bodies.has(path);
+  private readonly subscriptions = new Map<object, { matches: (path?: string, name?: string) => boolean; refresh: () => void }>();
+  revision = 0;
+
+  watch(owner: object, settings: Record<string, unknown>, sourcePath: string, defaultTemplate: string | undefined, refresh: () => void): () => void {
+    const { references, vaultDefault, usesDefault } = templateInputs(settings, defaultTemplate);
+    const links = [...references, vaultDefault].filter(Boolean).flatMap(raw => {
+      const reference = parseTemplateReference(raw);
+      return reference ? [reference] : [];
+    });
+    const resolve = (reference: TemplateReference) => this.resolveFile(reference, sourcePath)?.path;
+    const paths = links.map(resolve);
+    const names = links.map(link => link.linkpath.split('/').pop()?.replace(/\.md$/iu, '').toLowerCase());
+    const matches = (path?: string, name?: string) => path === undefined ? usesDefault
+      : paths.includes(path) || (names.includes(name) && links.some(link => resolve(link) === path));
+    const subscription = { matches, refresh };
+
+    this.subscriptions.set(owner, subscription);
+    return () => {
+      if (this.subscriptions.get(owner) === subscription) this.subscriptions.delete(owner);
+    };
+  }
+
+  changed(path?: string): void {
+    if (path && !path.toLowerCase().endsWith('.md')) return;
+    const name = path?.split('/').pop()?.slice(0, -3).toLowerCase();
+    const affected = [...this.subscriptions.values()].filter(entry => entry.matches(path, name));
+
+    if (!path || this.bodies.has(path) || affected.length) this.revision++;
+    if (path) this.invalidate(path);
+    for (const entry of affected) entry.refresh();
   }
 
   // The note a reference resolves to, relative to the note holding the block.
@@ -44,35 +71,14 @@ export class TemplateNoteService {
 
     if (!file) return undefined;
 
+    const mtime = file.stat.mtime;
     const cached = this.bodies.get(file.path);
-    const markdown = cached && cached.mtime === file.stat.mtime
+    const markdown = cached && cached.mtime === mtime
       ? cached.markdown
       : await this.app.vault.cachedRead(file);
 
-    this.bodies.set(file.path, { mtime: file.stat.mtime, markdown });
+    if (file.stat.mtime === mtime) this.bodies.set(file.path, { mtime, markdown });
 
     return extractTemplateBlock(markdown, reference.heading);
   }
-
-  // A starter note body: a new template opens on something valid to edit.
-  static scaffold(name: string, body = "height: 500px\n"): string {
-    return `Template. Apply it with \`fromTemplate: [[${name}]]\` in a places block.\n\n\`\`\`${TEMPLATE_BLOCK_LANGUAGE}\n${body.endsWith("\n") ? body : `${body}\n`}\`\`\`\n`;
-  }
-}
-
-// Create a template note beside the note that will use it, and return it.
-export async function createTemplateNote(app: App, folder: string, body?: string, preferredName = "New template"): Promise<TFile | undefined> {
-  const root = normalizePath(folder.trim());
-
-  if (root && root !== "." && !app.vault.getAbstractFileByPath(root)) {
-    await app.vault.createFolder(root).catch(() => undefined);
-  }
-
-  const prefix = root && root !== "." ? `${root}/` : "";
-  const path = getAvailableVaultPath(app, `${prefix}${preferredName}.md`);
-  // The scaffold names the template in its own body, and must match whatever
-  // name survived deduplication rather than the one that was asked for.
-  const name = path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/, "");
-
-  return app.vault.create(path, TemplateNoteService.scaffold(name, body)).catch(() => undefined);
 }

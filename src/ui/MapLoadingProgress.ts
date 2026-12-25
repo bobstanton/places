@@ -1,62 +1,99 @@
 import { MarkdownRenderChild } from 'obsidian';
+import { beginLoading, MAP_LOADING, type LoadingHandle } from 'places-shared/obsidian/ui';
+import type { PreparePhase } from '../services/PlacesRenderPreparer';
+
+type LoadingPhase = PreparePhase | { kind: 'map' } | { kind: 'analyzing' } | { kind: 'waiting-for-provider'; tableName: string };
+type Counts = { current: number; total: number };
+const numbers = new Intl.NumberFormat();
 
 export class MapLoadingProgress extends MarkdownRenderChild {
-  private readonly bar: HTMLElement;
-  private readonly label: HTMLElement;
-  private readonly timer: number;
-  private phase = 'Loading places...';
-  private indexing = false;
+  private static readonly active = new WeakMap<HTMLElement, MapLoadingProgress>();
+  private readonly loading: LoadingHandle;
+  private timer?: number;
+  private phase: LoadingPhase = { kind: 'map' };
+  private removed = false;
 
-  constructor(container: HTMLElement, private readonly readProgress: () => { current: number; total: number } | undefined) {
-    super(container);
-    this.bar = container.createDiv({
-      cls: 'places-refresh-progress places-map-startup-progress',
-      attr: { role: 'progressbar', 'aria-label': 'Loading places' },
-    });
-    this.label = container.createDiv({ cls: 'places-loading-text places-map-startup-status' });
-    this.update();
-    this.timer = window.setInterval(() => this.update(), 250);
+  static clear(container: HTMLElement): void {
+    MapLoadingProgress.active.get(container)?.remove();
   }
 
-  setPhase(phase: string, indexing = false): void {
+  constructor(container: HTMLElement, private readonly readIndexProgress?: () => Counts | undefined) {
+    super(container);
+    MapLoadingProgress.clear(container);
+    MapLoadingProgress.active.set(container, this);
+    this.loading = beginLoading(container, MAP_LOADING);
+  }
+
+  setPhase(phase: LoadingPhase): void {
+    if (this.removed) return;
+    const win = this.containerEl.ownerDocument.defaultView;
+
+    if (phase.kind === 'waiting-for-index' && this.readIndexProgress) {
+      this.timer ??= win?.setInterval(() => this.update(), 250);
+    } else if (this.timer !== undefined) {
+      win?.clearInterval(this.timer);
+      this.timer = undefined;
+    }
     this.phase = phase;
-    this.indexing = indexing;
     this.update();
   }
 
   private update(): void {
-    if (this.bar.parentElement !== this.containerEl) this.containerEl.append(this.bar);
-    if (this.label.parentElement !== this.containerEl) this.containerEl.append(this.label);
-    const progress = this.indexing ? this.readProgress() : undefined;
-    const measured = progress && Number.isFinite(progress.current) && Number.isFinite(progress.total) && progress.total > 0;
+    let progress: Counts | undefined;
+    let label: string;
+    let unit = '';
 
-    this.bar.toggleClass('is-determinate', Boolean(measured));
-    let text = this.phase;
-
-    if (measured) {
-      const current = Math.max(0, Math.min(progress.current, progress.total));
-
-      this.bar.setAttribute('aria-valuemin', '0');
-      this.bar.setAttribute('aria-valuemax', String(progress.total));
-      this.bar.setAttribute('aria-valuenow', String(current));
-      this.bar.style.setProperty('--places-startup-progress', `${current / progress.total * 100}%`);
-      text = `Indexing notes (${current.toLocaleString()} / ${progress.total.toLocaleString()})`;
-    } else {
-      this.bar.removeAttribute('aria-valuenow');
-      this.bar.removeAttribute('aria-valuemin');
-      this.bar.removeAttribute('aria-valuemax');
+    switch (this.phase.kind) {
+      case 'map':
+        this.loading.setProgress(undefined, MAP_LOADING.status);
+        return;
+      case 'controls':
+        label = 'Loading controls';
+        break;
+      case 'waiting-for-index':
+        progress = this.readIndexProgress?.();
+        label = progress ? 'VaultQuery indexing' : 'Waiting for VaultQuery';
+        unit = ' files';
+        break;
+      case 'waiting-for-provider':
+        label = `Waiting for provider table ${this.phase.tableName}`;
+        break;
+      case 'querying':
+        label = 'Loading places';
+        break;
+      case 'reading-entries':
+        label = 'Reading place entries';
+        progress = this.phase.progress;
+        break;
+      case 'analyzing':
+        label = 'Analyzing tracks';
+        break;
+      case 'building':
+        label = 'Preparing markers';
+        progress = this.phase.progress;
+        break;
     }
 
-    this.bar.setAttribute('aria-valuetext', text);
-    this.bar.setAttribute('aria-label', this.indexing ? 'Indexing notes' : 'Loading places');
-    this.label.textContent = text;
+    if (progress && Number.isFinite(progress.current) && Number.isFinite(progress.total) && progress.total > 0) {
+      const current = Math.max(0, Math.min(progress.current, progress.total));
+
+      label += ', ' + numbers.format(current) + ' / ' + numbers.format(progress.total) + unit;
+    } else {
+      progress = undefined;
+      label += this.phase.kind === 'querying' && this.phase.ready
+        ? ', ' + numbers.format(this.phase.ready) + ' ready' : '...';
+    }
+
+    this.loading.setProgress(progress, label);
   }
 
   override onunload(): void { this.remove(); }
 
   remove(): void {
-    window.clearInterval(this.timer);
-    this.bar.remove();
-    this.label.remove();
+    if (this.removed) return;
+    this.removed = true;
+    if (this.timer !== undefined) this.containerEl.ownerDocument.defaultView?.clearInterval(this.timer);
+    this.loading.remove();
+    MapLoadingProgress.active.delete(this.containerEl);
   }
 }

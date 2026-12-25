@@ -18,9 +18,5 @@ export function isFitBase64(content: string): boolean {
 
   if (!/^[A-Za-z0-9+/]+$/.test(header)) return false;
 
-  try {
-    return isFitBytes(base64ToBytes(header));
-  } catch {
-    return false;
-  }
+  return isFitBytes(base64ToBytes(header));
 }

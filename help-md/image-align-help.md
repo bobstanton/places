@@ -3,24 +3,24 @@ id: image-align-help
 title: Image Overlay Alignment Tool
 ---
 
-# Image Overlay Alignment Tool
+# Image overlay alignment tool
 
 ## Settings
 
-| Setting       | Description                                                  | Examples                                |
-| ------------- | ------------------------------------------------------------ | --------------------------------------- |
-| mapProvider   | Defaults to the configured provider                          | {{dynamic:imageAlignmentProviderNames}} |
-| overlays      | One image and optional reference tracks, in any order        | See below                               |
-| height        |                                                              | **500px**, 600px, calc(100vh - 200px)   |
-| width         | Includes controls and output. Percentages use the note width | **100%**, 800px, 90vw                   |
-| style         | Provider-specific base map style                             | streets, satellite, outdoors            |
-| initialZoom   | Defaults to fitting the image                                | 1-20                                    |
-| initialCenter | Defaults to the image center                                 | 41.408,-75.662                          |
+| Setting       | Description                                           | Examples                                                                                                      |
+| ------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| mapProvider   | Source of the base map                                | {{dynamic:imageAlignmentProviderNames}}<br>Omitted - use the configured provider                              |
+| overlays      | One image and optional reference tracks, in any order | `overlays:`<br>`  - path: 02 - Overlays/scranton-1889-usgs-topo.jpg`<br>`    bounds: -75.75,41.25,-75.5,41.5` |
+| height        | Vertical space reserved for the alignment map in CSS units | **500px**                                                                                                     |
+| width         | Total width of controls and output                    | **100%** - full note width                                                                                    |
+| style         | Base map theme. Available styles vary by provider     | streets, satellite, outdoors                                                                                  |
+| initialZoom   | Zoom level when the image opens                       | `12`<br>Omitted - fit the image                                                                               |
+| initialCenter | Map center when the image opens                       | 41.408,-75.662<br>Omitted - center on the image                                                               |
 
 ~~~places-image-align
 overlays:
   - path: 02 - Overlays/scranton-1889-usgs-topo.jpg
-    bounds: 41.40,-75.67,41.42,-75.65
+    bounds: -75.67,41.40,-75.65,41.42
     opacity: 0.4
   - path: Morning Run - Monday.md
 height: 600px
@@ -28,7 +28,7 @@ height: 600px
 
 Image `opacity` accepts an unquoted number from 0 to 1 (default: 1). 
 
-Reference tracks accept GPX, FIT, CSV, GeoJSON, and note paths through the regular overlay loader. Notes resolve `Overlay Source` or `Overlay Cache`, including compressed data. References support overlay styling and labels; References remain beneath the image regardless of list order. 
+Reference tracks accept GPX, FIT, CSV, GeoJSON or note paths. Notes use `Overlay Source` or `Overlay Cache`, including compressed data. Styled tracks and labels stay beneath the image regardless of list order.
 
 ## Adjust image
 
@@ -59,13 +59,13 @@ The image opens beside the map; narrow layouts stack the panes.
 | Preserve proportions (`similarity`) | 2 distinct pairs      | Move, rotate, uniformly scale |
 | Allow stretching/skew (`affine`)    | 3 non-collinear pairs | Also stretch and skew         |
 
-All enabled pairs contribute to the fit. Duplicate locations, collinear image points for affine fitting, and collapsed or mirrored results prevent fitting. Image replacement with different dimensions requires new pairs. Disabled **Fit image** shows the reason on hover.
+Fitting uses all enabled pairs. Duplicate locations, collinear affine image points and collapsed or mirrored results prevent fitting. Hover over **Fit image** for the reason. Images with different dimensions require new pairs.
 
-Mismatch uses the Places unit setting: feet for imperial, meters for metric. **Fit up to date** means the current pairs were used, not that the entire image aligns. Three affine pairs can have zero mismatch while compressing the image severely when the map points nearly form a line. Pairs spread across both panes constrain the image width and height.
+Mismatch uses feet or meters. **Fit up to date** confirms the current pairs were used. Spread pairs across both panes. Three nearly collinear map points can give zero mismatch while severely compressing the image.
 
-Dragging pans each pane; the wheel zooms it. Image zoom and **View whole image** controls are inside the image pane. **View track** is inside the map. **Show overlay** controls image visibility. **Snap to track** snaps map points within 12 screen pixels of a track segment and previews the snapped position. Track popups are suspended in this mode.
+Drag to pan and scroll to zoom. **Snap to track** previews and snaps points within 12 screen pixels of a segment. Track popups pause during snapping.
 
-Point pairs retain image pixels and map coordinates through manual adjustments. **Manually adjusted** marks manual placement; **Fit outdated** marks changed pairs or fitting settings. Fitting again replaces manual placement. **Undo** and **Redo** restore point edits, fits, adjustments, and resets; each drag is one action.
+Manual adjustments retain point pairs. **Fit outdated** indicates changed pairs or settings. Refitting replaces manual placement. **Undo** and **Redo** cover point edits, fits, adjustments and resets. Each drag counts once.
 
 ## Saving
 
@@ -99,7 +99,7 @@ In **Match points**, the output below the panes matches the clipboard's complete
 | Format    | Coordinate order                                |
 | --------- | ----------------------------------------------- |
 | `corners` | nwLat,nwLng,neLat,neLng,seLat,seLng,swLat,swLng |
-| `bounds`  | swLat,swLng,neLat,neLng                         |
+| `bounds`  | west,south,east,north                           |
 
 `bounds` appears only for axis-aligned images.
 

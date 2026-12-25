@@ -1,28 +1,43 @@
+import type { MapDataRefreshResult } from './MapDataRefreshRunner';
 import { withPlanCamera, type MapRenderPlan, type MapCameraIntent } from "places-shared/render";
 import type { MapSurfaceLifecycleEvent, MapSurfaceLifecycleState } from "places-shared/map";
 import type { MapRenderRequest } from "places-shared/settings";
+import { isMobileHost } from "places-shared/services";
+import { yieldToHost } from "places-shared/utils";
+
+const LARGE_UPDATE_THRESHOLD = 1024;
+
+function shouldYieldBeforeUpdate(previous: MapRenderPlan, next: MapRenderPlan): boolean {
+  if (next.places.length <= LARGE_UPDATE_THRESHOLD) return false;
+  if (isMobileHost()) return true;
+
+  return previous.dataState === 'loading' && next.places.length > previous.places.length
+    && previous.places.some(place => !place.metadata?.boundsAnchor);
+}
 
 export type MapSurfacePendingReason = 'awaiting-load' | 'awaiting-size' | `temporarily-unavailable:${string}` | `declined-detached:${string}`;
 
 export interface MapSurfaceDriver {
   isAttached(): boolean;
-  hasLayoutSize?(): boolean;
+  hasLayoutSize(): boolean;
   lifecycle(): Readonly<MapSurfaceLifecycleState>;
   onLifecycleEvent(listener: (state: Readonly<MapSurfaceLifecycleState>, event: MapSurfaceLifecycleEvent) => void): () => void;
   render(plan: MapRenderPlan): Promise<{ rendered: boolean; reason?: string }>;
-  update(previous: MapRenderPlan | null, next: MapRenderPlan): Promise<{ refreshed: boolean; status?: 'requires-rebuild' | 'temporarily-unavailable'; reason?: string }>;
+  update(previous: MapRenderPlan, next: MapRenderPlan): Promise<MapDataRefreshResult>;
   applyCamera(camera: MapCameraIntent, request: MapRenderRequest): { applied: boolean; reason?: string };
-  rememberFittedViewport?(plan: MapRenderPlan): void;
-  applyMarkerVisibility?(hiddenPlaceIds: readonly string[]): void;
+  rememberFittedViewport(plan: MapRenderPlan): void;
+  applyMarkerVisibility(hiddenPlaceIds: readonly string[]): void;
   rerender(reason: string): Promise<void>;
-  resolveCamera?(plan: MapRenderPlan): MapCameraIntent;
+  resolveCamera(plan: MapRenderPlan): MapCameraIntent;
   warn(message: string, details?: Record<string, unknown>): void;
-  debug?(message: string, details?: Record<string, unknown>): void;
+  debug(message: string, details?: Record<string, unknown>): void;
 }
 
 export interface MapSurfaceControllerOptions {
   // Warn when an intent stays pending this long (default 10s, aligned with the provider load timeout).
   pendingWarnMs?: number;
+  preparePlan?: (plan: MapRenderPlan) => MapRenderPlan;
+  onDispose?: () => void;
   scheduler?: {
     schedule(fn: () => void, ms: number): number;
     cancel(id: number): void;
@@ -49,13 +64,12 @@ export class MapSurfaceController {
   private declinedSignature: string | null = null;
   // Last-applied live marker-visibility deny-list key; visibility rides outside the plan signature.
   private appliedMarkerVisibilityKey: string | null = null;
-  private pending: { reason: MapSurfacePendingReason; since: number } | null = null;
+  private pending: MapSurfaceControllerState['pending'] = null;
   private pendingWarnTimer: number | null = null;
   private activeReconcile: Promise<void> | null = null;
   private dirty = false;
   private disposed = false;
   private userCameraInteracted = false;
-  private fittedLoadingData = false;
   private fittedCameraValid = false;
   private rememberedBoundsSignature: string | null = null;
   private readonly unsubscribeLifecycle: () => void;
@@ -78,10 +92,11 @@ export class MapSurfaceController {
   // Every plan change enters here. Never drops intent; latest plan wins.
   setPlan(next: MapRenderPlan, meta?: { source?: string }): void {
     if (this.disposed) return;
+    next = this.options.preparePlan?.(next) ?? next;
     this.desiredPlan = next;
     if (this.renderFailedSignature !== next.signature) this.renderFailedSignature = null;
     if (this.declinedSignature !== next.signature) this.declinedSignature = null;
-    this.driver.debug?.('map surface plan set', { source: meta?.source });
+    this.driver.debug('map surface plan set', { source: meta?.source });
     void this.reconcile();
   }
 
@@ -96,9 +111,9 @@ export class MapSurfaceController {
 
   restartSurface(reason: string): void {
     if (this.disposed) return;
-    this.driver.debug?.('map surface restart', { reason });
+    this.driver.debug('map surface restart', { reason });
 
-    if (this.desiredPlan && this.driver.resolveCamera) {
+    if (this.desiredPlan) {
       this.desiredPlan = withPlanCamera(this.desiredPlan, this.driver.resolveCamera(this.desiredPlan));
     }
 
@@ -139,8 +154,14 @@ export class MapSurfaceController {
     return loop;
   }
 
+  canRevealTrackPoint(): boolean {
+    const lifecycle = this.driver.lifecycle();
+
+    return !this.disposed && !!this.appliedPlan && lifecycle.sized && lifecycle.phase === 'loaded';
+  }
+
   storesPlansOnly(): boolean {
-    return !this.appliedPlan && this.driver.hasLayoutSize?.() === false;
+    return !this.appliedPlan && !this.driver.hasLayoutSize();
   }
 
   getState(): Readonly<MapSurfaceControllerState> {
@@ -157,6 +178,7 @@ export class MapSurfaceController {
     if (this.disposed) return;
     this.disposed = true;
     this.unsubscribeLifecycle();
+    this.options.onDispose?.();
     this.clearPending();
   }
 
@@ -172,7 +194,7 @@ export class MapSurfaceController {
     this.userCameraInteracted ||= this.driver.lifecycle().userCameraInteracted;
 
     if (!this.appliedPlan) {
-      if (this.driver.hasLayoutSize?.() === false) {
+      if (!this.driver.hasLayoutSize()) {
         this.setPending('awaiting-size');
 
         return;
@@ -205,7 +227,15 @@ export class MapSurfaceController {
         return;
       }
 
-      const result = await this.driver.update(this.appliedPlan, desired);
+      const previous = this.appliedPlan;
+
+      if (shouldYieldBeforeUpdate(previous, desired)) {
+        await yieldToHost();
+
+        if (this.disposed || this.appliedPlan !== previous || this.desiredPlan !== desired || desired.runtime.isStale?.()) return;
+      }
+
+      const result = await this.driver.update(previous, desired);
 
       if (this.disposed) return;
 
@@ -215,7 +245,7 @@ export class MapSurfaceController {
       } else if (result.status === 'requires-rebuild') {
         if (this.driver.isAttached()) {
           if (desired.dataState === 'loading' || this.appliedPlan.dataState === 'loading') {
-            const camera = this.driver.resolveCamera?.(desired) ?? { kind: 'preserve' as const };
+            const camera = this.driver.resolveCamera(desired);
             const rebuilt = await this.driver.render(withPlanCamera(desired, camera));
 
             if (this.disposed) return;
@@ -231,7 +261,7 @@ export class MapSurfaceController {
             this.appliedMarkerVisibilityKey = null;
             this.options.onPlanApplied?.(desired);
           } else {
-            this.driver.debug?.('map surface update declined; rebuilding', { reason: result.reason });
+            this.driver.debug('map surface update declined; rebuilding', { reason: result.reason });
             await this.driver.rerender(result.reason ?? 'update declined');
 
             return;
@@ -246,7 +276,7 @@ export class MapSurfaceController {
 
         return;
       } else {
-        this.driver.debug?.('map surface update declined; holding current surface', { reason: result.reason });
+        this.driver.debug('map surface update declined; holding current surface', { reason: result.reason });
         this.declinedSignature = desired.signature;
         this.clearPending();
 
@@ -254,23 +284,23 @@ export class MapSurfaceController {
       }
     } else if (this.appliedPlan !== desired) {
       const completed = this.appliedPlan.dataState !== desired.dataState;
+      const overlayRequestsChanged = this.appliedPlan.runtime.overlayPresetRequests !== desired.runtime.overlayPresetRequests;
 
       this.appliedPlan = desired;
-      if (completed) this.options.onPlanApplied?.(desired);
+      if (completed || overlayRequestsChanged) this.options.onPlanApplied?.(desired);
     }
 
     this.reconcileMarkerVisibility(this.appliedPlan);
 
     const applied = this.appliedPlan;
 
-    if (applied.camera.kind === 'fit-data' && this.fittedBoundsSignature !== applied.boundsSignature
-      && !(applied.dataState === 'loading' && this.fittedLoadingData)) {
+    if (applied.camera.kind === 'fit-data' && applied.dataState !== 'loading'
+      && this.fittedBoundsSignature !== applied.boundsSignature) {
       const lifecycle = this.driver.lifecycle();
 
       if (this.userCameraInteracted || lifecycle.userCameraInteracted) {
-        this.driver.debug?.('map surface fit skipped - user owns the camera', { boundsSignature: applied.boundsSignature });
+        this.driver.debug('map surface fit skipped - user owns the camera', { boundsSignature: applied.boundsSignature });
         this.fittedBoundsSignature = applied.boundsSignature;
-        if (applied.dataState === 'loading') this.fittedLoadingData = true;
       } else if (lifecycle.phase !== 'loaded') {
         this.setPending('awaiting-load');
 
@@ -285,13 +315,12 @@ export class MapSurfaceController {
         this.fittedCameraValid = result.applied;
 
         if (result.applied) {
-          this.driver.debug?.('map surface camera applied', { camera: applied.camera.kind, boundsSignature: applied.boundsSignature });
+          this.driver.debug('map surface camera applied', { camera: applied.camera.kind, boundsSignature: applied.boundsSignature });
         } else {
           this.driver.warn('map surface camera not applied', { reason: result.reason });
         }
 
         this.fittedBoundsSignature = applied.boundsSignature;
-        if (applied.dataState === 'loading') this.fittedLoadingData = true;
       }
     }
 
@@ -302,7 +331,7 @@ export class MapSurfaceController {
       && this.rememberedBoundsSignature !== applied.boundsSignature
       && lifecycle.phase === 'loaded' && lifecycle.sized
       && !this.userCameraInteracted && !lifecycle.userCameraInteracted) {
-      this.driver.rememberFittedViewport?.(applied);
+      this.driver.rememberFittedViewport(applied);
       this.rememberedBoundsSignature = applied.boundsSignature;
     }
 
@@ -320,7 +349,7 @@ export class MapSurfaceController {
 
     if (key === this.appliedMarkerVisibilityKey) return;
     this.appliedMarkerVisibilityKey = key;
-    this.driver.applyMarkerVisibility?.(hiddenIds);
+    this.driver.applyMarkerVisibility(hiddenIds);
   }
 
   private setPending(reason: MapSurfacePendingReason): void {
@@ -341,10 +370,10 @@ export class MapSurfaceController {
       // 0-size). Both apply their intent the moment they are shown and the
       // ResizeObserver reports real size. Only a laid-out surface still stuck is
       // anomalous and worth a warning.
-      const notLaidOut = this.driver.hasLayoutSize ? !this.driver.hasLayoutSize() : !this.driver.isAttached();
+      const notLaidOut = !this.driver.hasLayoutSize();
 
       if (notLaidOut && (this.pending.reason === 'awaiting-size' || this.pending.reason.startsWith('declined-detached:'))) {
-        this.driver.debug?.('map surface intent held while not laid out', details);
+        this.driver.debug('map surface intent held while not laid out', details);
 
         return;
       }

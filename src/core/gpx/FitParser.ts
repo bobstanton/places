@@ -4,8 +4,9 @@ import { meters, km, kph } from "places-shared/units";
 import { base64ToBytes } from "places-shared/utils";
 import { decodeFitMessages, type FitFieldValue, type FitMessage } from "./FitDecoder";
 import type { TrackDocumentModel } from "./TrackDocumentModel";
-import { TrackPointProcessor, type RawTrackPoint } from "./TrackPointProcessor";
-import type { SegmentedTrackData } from "./GpxParser";
+import * as TrackPointProcessor from "./TrackPointProcessor";
+import { type RawTrackPoint } from "./TrackPointProcessor";
+import { isValidCoordinate, type TrackData } from "places-shared/geo";
 
 const MESSAGE_SPORT = 12;
 const MESSAGE_SESSION = 18;
@@ -75,172 +76,208 @@ const COURSE_POINT_TYPES: Record<number, string> = {
   21: 'Slight right', 22: 'Sharp right', 23: 'U-turn', 24: 'Segment start', 25: 'Segment end',
 };
 
-export class FitParser {
-  static parseModel(content: string | Uint8Array): TrackDocumentModel {
-    const messages = decodeFitMessages(typeof content === 'string' ? base64ToBytes(content) : content);
-    const segments = this.readSegments(messages);
-    const name = this.readName(messages);
+const MESSAGE_NAMES: Record<number, string> = {
+  0: 'file_id', [MESSAGE_SPORT]: 'sport', [MESSAGE_SESSION]: 'session', 19: 'lap', [MESSAGE_RECORD]: 'record',
+  [MESSAGE_EVENT]: 'event', 23: 'device_info', [MESSAGE_COURSE]: 'course', [MESSAGE_COURSE_POINT]: 'course_point', 34: 'activity',
+};
 
-    return {
-      metadata: { name },
-      tracks: segments.length > 0 ? [{ name, segments }] : [],
-      routes: [],
-      waypoints: this.readCoursePoints(messages),
-    };
+const RECORD_FIELDS: Record<number, [string, (value: number) => number]> = {
+  [RECORD_POSITION_LAT]: ['latitude', n => n * SEMICIRCLES_TO_DEGREES],
+  [RECORD_POSITION_LONG]: ['longitude', n => n * SEMICIRCLES_TO_DEGREES],
+  [RECORD_ALTITUDE]: ['altitude_m', n => n / ALTITUDE_SCALE - ALTITUDE_OFFSET_METERS],
+  [RECORD_ENHANCED_ALTITUDE]: ['enhanced_altitude_m', n => n / ALTITUDE_SCALE - ALTITUDE_OFFSET_METERS],
+  [RECORD_DISTANCE]: ['distance_m', n => n / DISTANCE_SCALE_PER_METER],
+  [RECORD_SPEED]: ['speed_m_s', n => n / SPEED_SCALE_PER_METER_PER_SECOND],
+  [RECORD_ENHANCED_SPEED]: ['enhanced_speed_m_s', n => n / SPEED_SCALE_PER_METER_PER_SECOND],
+  [RECORD_HEART_RATE]: ['heart_rate', n => n],
+  [RECORD_CADENCE]: ['cadence_rpm', n => n],
+  [RECORD_POWER]: ['power_w', n => n],
+  [RECORD_TEMPERATURE]: ['temperature_c', n => n],
+};
+
+export function describeFitMessage({ globalMessageNumber: id, fields }: FitMessage) {
+  const values: Record<string, FitFieldValue> = {};
+
+  for (const [number, value] of fields) {
+    const field = id === MESSAGE_RECORD ? RECORD_FIELDS[number] : undefined;
+
+    if (number === FIELD_TIMESTAMP && typeof value === 'number') values.timestamp = fitTimestampToDate(value).toISOString();
+    else if (field && typeof value === 'number') values[field[0]] = field[1](value);
+    else values['field_' + number] = value;
   }
 
-  static parse(content: string | Uint8Array, speedWindow?: MetricWindow): SegmentedTrackData {
-    return this.trackFromModel(this.parseModel(content), speedWindow);
+  return { message: MESSAGE_NAMES[id] ?? id, fields: values };
+}
+
+function fitPosition(message: FitMessage, latField: number, lonField: number) {
+  const latitude = numberField(message, latField);
+  const longitude = numberField(message, lonField);
+
+  if (latitude === undefined || longitude === undefined) return null;
+  const point = { latitude: latitude * SEMICIRCLES_TO_DEGREES, longitude: longitude * SEMICIRCLES_TO_DEGREES };
+
+  return isValidCoordinate(point) ? point : null;
+}
+
+export function parseModel(content: string | Uint8Array): TrackDocumentModel {
+  const messages = decodeFitMessages(typeof content === 'string' ? base64ToBytes(content) : content);
+  return modelFromMessages(messages);
+}
+
+export function modelFromMessages(messages: FitMessage[]): TrackDocumentModel {
+  const segments = readSegments(messages);
+  const name = readName(messages);
+
+  return {
+    metadata: { name },
+    tracks: segments.length > 0 ? [{ name, segments }] : [],
+    routes: [],
+    waypoints: readCoursePoints(messages),
+  };
+}
+
+export function parse(content: string | Uint8Array, speedWindow?: MetricWindow): TrackData {
+  return trackFromModel(parseModel(content), speedWindow);
+}
+
+export function trackFromModel(model: TrackDocumentModel, speedWindow?: MetricWindow): TrackData {
+  const segments = model.tracks.flatMap(track => track.segments);
+  const waypoints = model.waypoints;
+
+  if (segments.length === 0 && waypoints.length === 0) {
+    throw new Error('No position records or course points found in FIT file');
   }
 
-  static trackFromModel(model: TrackDocumentModel, speedWindow?: MetricWindow): SegmentedTrackData {
-    const segments = model.tracks.flatMap(track => track.segments);
-    const waypoints = model.waypoints;
-
-    if (segments.length === 0 && waypoints.length === 0) {
-      throw new Error('No position records or course points found in FIT file');
-    }
-
-    if (segments.length === 0) {
-      return {
-        points: [],
-        metrics: { distance: km(0), elevationGain: meters(0), elevationLoss: meters(0) },
-        waypoints,
-        metadata: { name: model.metadata.name, source: 'fit' },
-      };
-    }
-
-    const { points, metrics } = TrackPointProcessor.processSegmentedTrackData(segments, speedWindow);
-
+  if (segments.length === 0) {
     return {
-      points,
-      segments: segments.length > 1 ? segments.map(segment => TrackPointProcessor.createTrackPoints(segment, speedWindow)) : undefined,
-      metrics,
+      points: [],
+      metrics: { distance: km(0), elevationGain: meters(0), elevationLoss: meters(0) },
       waypoints,
       metadata: { name: model.metadata.name, source: 'fit' },
     };
   }
 
-  private static readSegments(messages: FitMessage[]): RawTrackPoint[][] {
-    const restarts = this.readTimerRestarts(messages);
-    const segments: RawTrackPoint[][] = [];
-    let current: RawTrackPoint[] = [];
-    let nextRestart = 0;
+  return {
+    ...TrackPointProcessor.processSegmentedTrackData(segments, speedWindow),
+    waypoints,
+    metadata: { name: model.metadata.name, source: 'fit', featureCount: model.tracks.length },
+  };
+}
 
-    for (const message of messages) {
-      if (message.globalMessageNumber !== MESSAGE_RECORD) continue;
-      const point = this.readRecordPoint(message);
+function readSegments(messages: FitMessage[]): RawTrackPoint[][] {
+  const restarts = readTimerRestarts(messages);
+  const segments: RawTrackPoint[][] = [];
+  let current: RawTrackPoint[] = [];
+  let nextRestart = 0;
 
-      if (!point) continue;
+  for (const message of messages) {
+    if (message.globalMessageNumber !== MESSAGE_RECORD) continue;
+    const point = readRecordPoint(message);
 
-      const timestamp = numberField(message, FIELD_TIMESTAMP);
-      let resumed = false;
+    if (!point) continue;
 
-      while (timestamp !== undefined && nextRestart < restarts.length && timestamp >= restarts[nextRestart]) {
-        nextRestart += 1;
-        resumed = true;
-      }
-
-      if (resumed && current.length > 0) {
-        segments.push(current);
-        current = [];
-      }
-
-      current.push(point);
-    }
-
-    if (current.length > 0) segments.push(current);
-
-    return segments;
-  }
-
-  private static readTimerRestarts(messages: FitMessage[]): number[] {
-    const restarts: number[] = [];
-    let stopped = false;
-
-    for (const message of messages) {
-      if (message.globalMessageNumber !== MESSAGE_EVENT) continue;
-      if (numberField(message, EVENT_FIELD) !== EVENT_TIMER) continue;
-      const eventType = numberField(message, EVENT_TYPE_FIELD);
-      const timestamp = numberField(message, FIELD_TIMESTAMP);
-
-      if (eventType === EVENT_TYPE_START) {
-        if (stopped && timestamp !== undefined) restarts.push(timestamp);
-        stopped = false;
-      } else {
-        stopped = true;
-      }
-    }
-
-    return restarts;
-  }
-
-  private static readRecordPoint(message: FitMessage): RawTrackPoint | null {
-    const latitude = numberField(message, RECORD_POSITION_LAT);
-    const longitude = numberField(message, RECORD_POSITION_LONG);
-
-    if (latitude === undefined || longitude === undefined) return null;
-
-    const altitude = numberField(message, RECORD_ENHANCED_ALTITUDE) ?? numberField(message, RECORD_ALTITUDE);
     const timestamp = numberField(message, FIELD_TIMESTAMP);
-    const distance = numberField(message, RECORD_DISTANCE);
-    const speed = numberField(message, RECORD_ENHANCED_SPEED) ?? numberField(message, RECORD_SPEED);
+    let resumed = false;
 
-    return {
-      latitude: latitude * SEMICIRCLES_TO_DEGREES,
-      longitude: longitude * SEMICIRCLES_TO_DEGREES,
-      elevationMeters: altitude === undefined ? undefined : meters(altitude / ALTITUDE_SCALE - ALTITUDE_OFFSET_METERS),
-      time: timestamp === undefined ? undefined : fitTimestampToDate(timestamp),
-      deviceDistanceKm: distance === undefined ? undefined : km(distance / DISTANCE_SCALE_PER_METER / 1000),
-      deviceSpeedKph: speed === undefined ? undefined : kph(speed / SPEED_SCALE_PER_METER_PER_SECOND * SECONDS_PER_HOUR / 1000),
-      heartRateBpm: numberField(message, RECORD_HEART_RATE),
-      cadenceRpm: numberField(message, RECORD_CADENCE),
-      powerWatts: numberField(message, RECORD_POWER),
-      temperatureCelsius: numberField(message, RECORD_TEMPERATURE),
-    };
-  }
-
-  private static readCoursePoints(messages: FitMessage[]): Waypoint[] {
-    const waypoints: Waypoint[] = [];
-
-    for (const message of messages) {
-      if (message.globalMessageNumber !== MESSAGE_COURSE_POINT) continue;
-      const latitude = numberField(message, COURSE_POINT_LAT);
-      const longitude = numberField(message, COURSE_POINT_LONG);
-
-      if (latitude === undefined || longitude === undefined) continue;
-
-      const pointType = numberField(message, COURSE_POINT_TYPE);
-      const timestamp = numberField(message, FIELD_TIMESTAMP);
-
-      waypoints.push({
-        name: stringField(message, COURSE_POINT_NAME) ?? '',
-        lat: latitude * SEMICIRCLES_TO_DEGREES,
-        lon: longitude * SEMICIRCLES_TO_DEGREES,
-        type: pointType === undefined ? undefined : COURSE_POINT_TYPES[pointType],
-        time: timestamp === undefined ? undefined : fitTimestampToDate(timestamp),
-      });
+    while (timestamp !== undefined && timestamp >= (restarts[nextRestart] ?? Infinity)) {
+      nextRestart += 1;
+      resumed = true;
     }
 
-    return waypoints;
+    if (resumed && current.length > 0) {
+      segments.push(current);
+      current = [];
+    }
+
+    current.push(point);
   }
 
-  private static readName(messages: FitMessage[]): string | undefined {
-    const course = messages.find(message => message.globalMessageNumber === MESSAGE_COURSE);
-    const courseName = course && stringField(course, NAME_FIELD);
+  if (current.length > 0) segments.push(current);
 
-    if (courseName) return courseName;
+  return segments;
+}
 
-    const sport = messages.find(message => message.globalMessageNumber === MESSAGE_SPORT);
-    const sportName = sport && stringField(sport, SPORT_NAME_FIELD);
+function readTimerRestarts(messages: FitMessage[]): number[] {
+  const restarts: number[] = [];
+  let stopped = false;
 
-    if (sportName) return sportName;
+  for (const message of messages) {
+    if (message.globalMessageNumber !== MESSAGE_EVENT) continue;
+    if (numberField(message, EVENT_FIELD) !== EVENT_TIMER) continue;
+    const eventType = numberField(message, EVENT_TYPE_FIELD);
+    const timestamp = numberField(message, FIELD_TIMESTAMP);
 
-    const sportValue = (sport && numberField(sport, SPORT_FIELD))
-      ?? numberField(messages.find(message => message.globalMessageNumber === MESSAGE_SESSION), SESSION_SPORT_FIELD);
-
-    return sportValue === undefined ? undefined : SPORT_NAMES[sportValue];
+    if (eventType === EVENT_TYPE_START) {
+      if (stopped && timestamp !== undefined) restarts.push(timestamp);
+      stopped = false;
+    } else {
+      stopped = true;
+    }
   }
+
+  return restarts;
+}
+
+function readRecordPoint(message: FitMessage): RawTrackPoint | null {
+  const point = fitPosition(message, RECORD_POSITION_LAT, RECORD_POSITION_LONG);
+
+  if (!point) return null;
+  const altitude = numberField(message, RECORD_ENHANCED_ALTITUDE) ?? numberField(message, RECORD_ALTITUDE);
+  const timestamp = numberField(message, FIELD_TIMESTAMP);
+  const distance = numberField(message, RECORD_DISTANCE);
+  const speed = numberField(message, RECORD_ENHANCED_SPEED) ?? numberField(message, RECORD_SPEED);
+
+  return {
+    ...point,
+    elevationMeters: altitude === undefined ? undefined : meters(altitude / ALTITUDE_SCALE - ALTITUDE_OFFSET_METERS),
+    time: timestamp === undefined ? undefined : fitTimestampToDate(timestamp),
+    deviceDistanceKm: distance === undefined ? undefined : km(distance / DISTANCE_SCALE_PER_METER / 1000),
+    deviceSpeedKph: speed === undefined ? undefined : kph(speed / SPEED_SCALE_PER_METER_PER_SECOND * SECONDS_PER_HOUR / 1000),
+    heartRateBpm: numberField(message, RECORD_HEART_RATE),
+    cadenceRpm: numberField(message, RECORD_CADENCE),
+    powerWatts: numberField(message, RECORD_POWER),
+    temperatureCelsius: numberField(message, RECORD_TEMPERATURE),
+  };
+}
+
+function readCoursePoints(messages: FitMessage[]): Waypoint[] {
+  const waypoints: Waypoint[] = [];
+
+  for (const message of messages) {
+    if (message.globalMessageNumber !== MESSAGE_COURSE_POINT) continue;
+    const point = fitPosition(message, COURSE_POINT_LAT, COURSE_POINT_LONG);
+
+    if (!point) continue;
+    const pointType = numberField(message, COURSE_POINT_TYPE);
+    const timestamp = numberField(message, FIELD_TIMESTAMP);
+
+    waypoints.push({
+      name: stringField(message, COURSE_POINT_NAME) ?? '',
+      lat: point.latitude,
+      lon: point.longitude,
+      type: pointType === undefined ? undefined : COURSE_POINT_TYPES[pointType],
+      time: timestamp === undefined ? undefined : fitTimestampToDate(timestamp),
+    });
+  }
+
+  return waypoints;
+}
+
+function readName(messages: FitMessage[]): string | undefined {
+  const course = messages.find(message => message.globalMessageNumber === MESSAGE_COURSE);
+  const courseName = course && stringField(course, NAME_FIELD);
+
+  if (courseName) return courseName;
+
+  const sport = messages.find(message => message.globalMessageNumber === MESSAGE_SPORT);
+  const sportName = sport && stringField(sport, SPORT_NAME_FIELD);
+
+  if (sportName) return sportName;
+
+  const sportValue = (sport && numberField(sport, SPORT_FIELD))
+    ?? numberField(messages.find(message => message.globalMessageNumber === MESSAGE_SESSION), SESSION_SPORT_FIELD);
+
+  return sportValue === undefined ? undefined : SPORT_NAMES[sportValue];
 }
 
 export function fitTimestampToDate(timestamp: number): Date {

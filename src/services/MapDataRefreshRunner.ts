@@ -13,8 +13,8 @@ export interface MapDataRefreshRequest {
   mapContainer: HTMLElement;
   places: MapPlace[];
   renderRequest: MapRenderRequest;
-  previousPlan?: MapRenderPlan | null;
-  nextPlan?: MapRenderPlan | null;
+  previousPlan: MapRenderPlan;
+  nextPlan: MapRenderPlan;
   providerName?: string;
   logger?: MapDataRefreshLogger;
 }
@@ -37,14 +37,10 @@ export async function runMapDataRefresh(request: MapDataRefreshRequest): Promise
     logger,
   } = request;
 
-  const planDiff = nextPlan ? diffMapRenderPlans(previousPlan, nextPlan) : null;
+  const planDiff = diffMapRenderPlans(previousPlan, nextPlan);
 
   try {
-    if (!previousPlan || !nextPlan) {
-      return { refreshed: false, status: 'requires-rebuild', reason: 'canonical render plans are required for incremental updates' };
-    }
-
-    const changes = classifyMapRenderPlanChanges(previousPlan, nextPlan, planDiff ?? undefined);
+    const changes = classifyMapRenderPlanChanges(previousPlan, nextPlan, planDiff);
     const capabilities = provider.getIncrementalUpdateCapabilities();
     const unsupported = [...changes].filter(change => !capabilities[change]);
 
@@ -59,9 +55,9 @@ export async function runMapDataRefresh(request: MapDataRefreshRequest): Promise
     logger?.debug('map data update started', {
       provider: providerName,
       places: places.length,
-      previousPlanHash: previousPlan ? hashString36(previousPlan.signature) : undefined,
-      nextPlanHash: nextPlan ? hashString36(nextPlan.signature) : undefined,
-      planDiff: planDiff ? summarizeMapRenderPlanDiff(planDiff) : undefined,
+      previousPlanHash: hashString36(previousPlan.signature),
+      nextPlanHash: hashString36(nextPlan.signature),
+      planDiff: summarizeMapRenderPlanDiff(planDiff),
     });
 
     const updateStarted = Date.now();

@@ -4,11 +4,11 @@ import { createDiv, createSpan, setCssProperties } from 'places-shared/utils';
 
 export type LegendPosition = 'top' | 'bottom' | null;
 
-export function getLegendPosition(colorBy: string | undefined, legend: string): LegendPosition {
+export function getLegendPosition(colorBy: string | undefined, legend: 'hidden' | 'top' | 'bottom'): LegendPosition {
   if (legend === 'hidden') return null;
   if (colorBy !== 'elevation' && colorBy !== 'grade') return null;
 
-  return legend as 'top' | 'bottom';
+  return legend;
 }
 
 export function createGradeLegend(container: HTMLElement): HTMLElement {

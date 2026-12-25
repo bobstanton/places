@@ -1,8 +1,8 @@
-import { Coordinate, Meters, MapPlace, DistanceCalculator, createSegmentOverlayPlace, parseTrackLineStyle, createBoundsAnchors, ColorSchemes, clamp } from "places-shared/worker-safe";
+import { type GeoBounds, Coordinate, MapPlace, DistanceCalculator, createSegmentOverlayPlace, parseTrackLineStyle, createBoundsAnchors, ColorSchemes, clamp } from "places-shared/worker-safe";
 import { IFrequencyStrategy, FrequencyTrackData, FrequencyAnalysisResult, StrategyOptions, FrequencySegment } from "./IFrequencyStrategy";
-import { SpatialUtils } from "./SpatialUtils";
+import * as SpatialUtils from "./SpatialUtils";
 import { ProgressReporter } from "./ProgressReporter";
-import { CoordinateSimplifier } from "./CoordinateSimplifier";
+import * as CoordinateSimplifier from "./CoordinateSimplifier";
 import { getDeviceOptimalSettings } from "./DeviceSettings";
 import { StrategyTimings } from "./StrategyTimings";
 
@@ -15,7 +15,7 @@ export class OpacityStackingStrategy implements IFrequencyStrategy {
   }
 
   private analyzeSync(tracks: FrequencyTrackData[], options: StrategyOptions): FrequencyAnalysisResult {
-    const { gridSize = 100 as Meters, maxSegments, onProgress, minOpacity = 0.02, maxOpacity = 1.0 } = options;
+    const { gridSize, maxSegments, onProgress, minOpacity, maxOpacity } = options;
     const progress = new ProgressReporter(onProgress);
     const timings = new StrategyTimings();
 
@@ -29,15 +29,15 @@ export class OpacityStackingStrategy implements IFrequencyStrategy {
       return { segments: [], bounds: { minLat: 0, maxLat: 0, minLng: 0, maxLng: 0 } };
     }
 
-    const deviceSettings = getDeviceOptimalSettings(options.isMobile ?? false);
+    const deviceSettings = getDeviceOptimalSettings(options.isMobile);
 
     progress.report(0);
 
-    progress.reportPhase("Simplifying tracks", 0, 20, 0);
+    progress.reportPhase(0, 20, 0);
     const simplifiedTracks = timings.measure('simplification', () => this.simplifyTracks(valid, deviceSettings.targetPointsPerTrack, progress));
 
-    progress.reportPhase("Detecting overlap", 20, 50, 0);
-    const maxOverlap = timings.measure('overlapDetection', () => this.detectMaximumOverlapWithInterpolation(simplifiedTracks, gridSize as number));
+    progress.reportPhase(20, 50, 0);
+    const maxOverlap = timings.measure('overlapDetection', () => this.detectMaximumOverlapWithInterpolation(simplifiedTracks, gridSize));
 
     const opacity = Math.max(minOpacity, maxOpacity / Math.max(1, maxOverlap));
 
@@ -51,7 +51,7 @@ export class OpacityStackingStrategy implements IFrequencyStrategy {
         const t = lim[i];
 
         if (i % 10 === 0) {
-          progress.reportPhase("Creating segments", 50, 100, i / lim.length);
+          progress.reportPhase(50, 100, i / lim.length);
         }
 
         segments.push({
@@ -73,7 +73,7 @@ export class OpacityStackingStrategy implements IFrequencyStrategy {
   private simplifyTracks(tracks: FrequencyTrackData[], targetPointsPerTrack: number, progress: ProgressReporter): FrequencyTrackData[] {
     return tracks.map((track, i) => {
       if (i % 10 === 0) {
-        progress.reportPhase("Simplifying tracks", 0, 20, i / tracks.length);
+        progress.reportPhase(0, 20, i / tracks.length);
       }
 
       return {
@@ -84,13 +84,13 @@ export class OpacityStackingStrategy implements IFrequencyStrategy {
   }
 
   private detectMaximumOverlapWithInterpolation(tracks: FrequencyTrackData[], gridSizeMeters: number): number {
-    const cellTracks = new Map<string, Set<number>>();
+    const cellTracks = new Map<string, Set<string>>();
 
     const mark = (c: Coordinate, trackIndex: number) => {
       const k = SpatialUtils.getGridKey(c.latitude, c.longitude, gridSizeMeters);
 
       if (!cellTracks.has(k)) cellTracks.set(k, new Set());
-      cellTracks.get(k)!.add(trackIndex);
+      cellTracks.get(k)!.add(tracks[trackIndex].sourceFile);
     };
 
     for (let ti = 0; ti < tracks.length; ti++) {
@@ -138,7 +138,7 @@ export class OpacityStackingStrategy implements IFrequencyStrategy {
     return max;
   }
 
-  private boundsFromTracks(tracks: FrequencyTrackData[]): { minLat: number; maxLat: number; minLng: number; maxLng: number } {
+  private boundsFromTracks(tracks: FrequencyTrackData[]): GeoBounds {
     if (tracks.length === 0) {
       return { minLat: 0, maxLat: 0, minLng: 0, maxLng: 0 };
     }

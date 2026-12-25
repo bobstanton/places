@@ -1,12 +1,13 @@
 export * from './TrackDocumentModel';
 export * from './TrackDocumentGpx';
-export * from './GpxParser';
+export * as GpxParser from './GpxParser';
 export * from './FitDecoder';
-export * from './FitParser';
+export * as FitParser from './FitParser';
 export * from './TrackPointProcessor';
-export * from './TrackMetricsCalculator';
+export * as TrackPointProcessor from './TrackPointProcessor';
 export * from './GpxWaypointFeature';
 export * from './CsvCoordinateParser';
 export * from './OverlaySourceConverter';
 
 export { MIN_MOVING_SPEED_KPH } from './TrackPointProcessor';
+export { describeFitMessage } from './FitParser';

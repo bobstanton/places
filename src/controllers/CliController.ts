@@ -1,11 +1,10 @@
 import { App, CliData, Platform, Plugin, TFile, normalizePath } from "obsidian";
 import { IPlacesPluginSettings } from "places-shared/settings";
-import { OverlayImportService } from 'places/core';
+import { type MultiTrackMode, OverlayImportService } from 'places/core';
 import { TrackImportController } from "./TrackImportController";
 
 interface NodeFileSystemPromises { readFile(path: string, encoding: "utf8" | "base64"): Promise<string>; }
 interface DesktopModuleLoader { (moduleName: "fs/promises"): NodeFileSystemPromises; }
-type ImportMode = "combined" | "separate";
 
 export class CliController {
   constructor(private readonly app: App, private readonly overlays: OverlayImportService, private readonly tracks: TrackImportController, private readonly getSettings: () => IPlacesPluginSettings) {}
@@ -38,20 +37,20 @@ export class CliController {
       : mode === "separate" ? this.overlays.parseGpxTracksAsSeparate(content) : this.overlays.parseGpxForImport(content);
 
     if (imports.length === 0) throw new Error(`Invalid ${isFit ? "FIT" : "GPX"} format or no track points found: ${sourcePath}`);
-    const createdFiles: Array<{ path: string; basename: string }> = [];
-    const skippedFiles: Array<{ path: string; reason: string }> = [];
-
-    for (const result of imports) {
-      const imported = await this.tracks.createCliTrackNote(result, filename, targetFolder, website);
-
-      if (imported.createdFile) createdFiles.push({ path: imported.createdFile.path, basename: imported.createdFile.basename });
-      if (imported.skippedPath) skippedFiles.push({ path: imported.skippedPath, reason: "exists" });
-    }
+    const outcome = await this.tracks.importTracks(imports, {
+      filename,
+      folder: targetFolder ?? "",
+      waypointsNote: mode === "separate",
+      existing: "skip",
+      properties: website ? { Website: website } : undefined,
+    });
+    const createdFiles = outcome.created.map(file => ({ path: file.path, basename: file.basename }));
+    const skippedFiles = outcome.skipped.map(path => ({ path, reason: "exists" }));
 
     return JSON.stringify(this.result(sourcePath, targetFolder, mode, website, createdFiles, skippedFiles));
   }
 
-  private result(sourcePath: string, targetFolder: string | undefined, mode: ImportMode, website: string | undefined, createdFiles: Array<{ path: string; basename: string }>, skippedFiles: Array<{ path: string; reason: string }>) {
+  private result(sourcePath: string, targetFolder: string | undefined, mode: MultiTrackMode, website: string | undefined, createdFiles: Array<{ path: string; basename: string }>, skippedFiles: Array<{ path: string; reason: string }>) {
     return { sourcePath, targetFolder: normalizePath(targetFolder ?? ""), mode, website, createdFiles, skippedFiles };
   }
 
@@ -66,7 +65,7 @@ export class CliController {
     return null;
   }
 
-  private resolveMode(params: CliData): ImportMode {
+  private resolveMode(params: CliData): MultiTrackMode {
     const mode = this.optionalString(params, "mode");
 
     if (mode === "combined" || mode === "single-note") return "combined";

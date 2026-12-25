@@ -1,36 +1,19 @@
 import { logger } from "places-shared/utils";
-import { openLocalFile } from "places-shared/obsidian/utils";
+import { getLocationStringFromFrontmatter, openLocalFile } from "places-shared/obsidian/utils";
 import { popupLinkClass } from "places-shared/map";
-import { createLoadingIndicator } from "places-shared/obsidian/ui";
+import { RenderStalenessGuard, createLoadingIndicator } from "places-shared/obsidian/ui";
 import { App, MarkdownPostProcessorContext, normalizePath } from "obsidian";
-import { km, kph, meters, formatKmInSystem, formatKphInSystem, UnitsSystem, Kilometers, Meters } from "places-shared/units";
-import { normalizePercentage, parsePositiveFloat, parsePositiveInt, parseBoolean, parseLongDistanceAsKilometers, parseDistanceStringAsKilometers, conditionalProps } from "places-shared/settings";
-import { renderError, formatDisplayCoordinate, getErrorMessage, clamp, scalarToString } from "places-shared/utils";
-import { parseCoordinate } from "places-shared/geo";
+import { km, kph, formatKmInSystem, formatKphInSystem, Kilometers } from "places-shared/units";
+import { parseDistanceStringAsKilometers } from "places-shared/settings";
+import { renderError, formatDisplayCoordinate, getErrorMessage, clamp } from "places-shared/utils";
+import { parseCoordinate, type Coordinate } from "places-shared/geo";
 import PlacesPlugin from "../main";
 import { BlockParameterSupport } from "../services/BlockParameters";
-import { ParsedCodeBlock, optionalStringSetting, parseCodeBlock } from 'places/core';
+import { ParsedCodeBlock, parseCodeBlock, parseSimilarTracksSettings, shouldShowSimilarity, type SimilarTracksSettings } from 'places/core';
 import { SimilarTracksService } from "../services/SimilarTracksService";
 import { TrackDataService } from "../services/TrackDataService";
-import { registerRefreshableCodeBlock, createOwnNoteEditRefreshGuard } from "./RefreshableCodeBlock";
+import { registerRefreshableCodeBlock, clearBlockOutput, createOwnNoteEditRefreshGuard } from "./RefreshableCodeBlock";
 import { renderHoverPlaceholder } from "places-shared/obsidian/ui";
-
-interface SimilarTracksBlockSettings {
-  // Minimum Fréchet similarity (0-1). Use with or without minOverlap.
-  minSimilarity?: number;
-  // Minimum overlap (0-1). Accepts input as 0-1 or 0-100. Use with or without minSimilarity.
-  minOverlap?: number;
-  radius: Kilometers;
-  maxResults: number;
-  location?: { latitude: number; longitude: number };
-  searchType?: 'track' | 'point';
-  showPersonalBest: boolean;
-  showSpeedTime: boolean;
-  // Distance tolerance in degrees for Fréchet similarity (default: 0.01 ≈ 1.1km). Higher = more lenient matching.
-  tolerance: number;
-  // Tolerance in meters for overlap calculation (default: 50m)
-  overlapTolerance: Meters;
-}
 
 interface EnrichedTrackResult {
   filePath: string;
@@ -45,26 +28,6 @@ interface EnrichedTrackResult {
       duration?: number;
     };
   };
-}
-
-interface SearchLocation {
-  latitude: number;
-  longitude: number;
-}
-
-const SimilarTracksBlockDefaultSettings: SimilarTracksBlockSettings = {
-  minSimilarity: undefined, // Will default to 0.7 if neither minSimilarity nor minOverlap is set
-  minOverlap: undefined,
-  radius: km(1.0),
-  maxResults: Number.MAX_SAFE_INTEGER,
-  showPersonalBest: false,
-  showSpeedTime: false,
-  tolerance: 0.01, // ~1.1km at equator for Fréchet
-  overlapTolerance: meters(50)
-};
-
-function shouldShowSimilarity(settings: SimilarTracksBlockSettings): boolean {
-  return settings.minSimilarity !== undefined || (settings.minSimilarity === undefined && settings.minOverlap === undefined);
 }
 
 export class SimilarTracksBlockProcessor {
@@ -82,19 +45,11 @@ export class SimilarTracksBlockProcessor {
     const parsed = parseCodeBlock(source);
     const autoRefresh = parsed.settings.autorefresh;
     const parameters = await this.blockParameters.apply(parsed, el, ctx);
+    const lifetime = new RenderStalenessGuard(el, ctx.sourcePath);
 
-    registerRefreshableCodeBlock({
-      autoRefresh,
-      source,
-      el,
-      ctx,
-      process: (src, container, context) => this.processCodeBlock(src, container, context),
-      shouldAutoRefresh: createOwnNoteEditRefreshGuard(source, ctx.sourcePath),
-      ariaLabel: 'Refresh similar tracks',
-      onError: error => logger.error('Refresh similar tracks failed:', error),
-      usesParameters: parameters !== null,
-      query: null,
-    });
+    ctx.addChild(lifetime);
+
+    let loading: ReturnType<typeof createLoadingIndicator> | undefined;
 
     try {
       const settings = this.parseSettings(parsed, ctx);
@@ -102,20 +57,19 @@ export class SimilarTracksBlockProcessor {
       let searchLocation = settings.location;
 
       if (!searchLocation && ctx?.sourcePath) {
-        searchLocation = extractLocationFromFrontmatter(this.app, ctx.sourcePath);
+        searchLocation = parseCoordinate(getLocationStringFromFrontmatter(this.app, ctx.sourcePath)) ?? undefined;
       }
 
-      const loadingText = settings.searchType === 'point' || searchLocation
-        ? "Finding tracks near location..."
-        : "Finding similar tracks...";
-
-      createLoadingIndicator(el, loadingText);
+      loading = createLoadingIndicator(el);
+      lifetime.register(loading.remove);
 
       let results: EnrichedTrackResult[];
 
-      const hasTrackData = this.similarTracksService.hasTrackData(ctx?.sourcePath);
+      const hasTrackData = settings.searchType !== 'point' && await this.similarTracksService.hasComparableTrack(ctx.sourcePath);
 
-      if (settings.searchType === 'point' || (!hasTrackData && searchLocation)) {
+      const isPointSearch = settings.searchType === 'point' || (!hasTrackData && !!searchLocation);
+
+      if (isPointSearch) {
         if (!searchLocation) {
           throw new Error("Point-based search requires a location coordinate");
         }
@@ -149,7 +103,7 @@ export class SimilarTracksBlockProcessor {
         throw new Error("No track data or location found for comparison");
       }
 
-      el.empty();
+      clearBlockOutput(el);
 
       if (results.length === 0) {
         el.createDiv({
@@ -159,8 +113,6 @@ export class SimilarTracksBlockProcessor {
 
         return;
       }
-
-      const isPointSearch = settings.searchType === 'point' || (!hasTrackData && !!searchLocation);
 
       let enrichedResults = results;
 
@@ -179,92 +131,32 @@ export class SimilarTracksBlockProcessor {
         message: getErrorMessage(error)
       });
     } finally {
-      await parameters?.renderStrip();
+      loading?.remove();
+      parameters?.renderStrip();
+      registerRefreshableCodeBlock({
+        autoRefresh,
+        source,
+        el,
+        ctx,
+        process: (src, container, context) => this.processCodeBlock(src, container, context),
+        shouldAutoRefresh: createOwnNoteEditRefreshGuard(source, ctx.sourcePath),
+        ariaLabel: 'Refresh similar tracks',
+        onError: error => logger.error('Refresh similar tracks failed:', error),
+        query: null,
+      });
     }
   }
 
-  private parseSettings(parsed: ParsedCodeBlock, ctx: MarkdownPostProcessorContext): SimilarTracksBlockSettings {
-    const pairs = parsed.settings;
-    const settings: SimilarTracksBlockSettings = { ...SimilarTracksBlockDefaultSettings };
-    const units: UnitsSystem = PlacesPlugin.settings.units;
-
-    if (ctx.sourcePath && pairs.radius === undefined) {
-      const distanceRadius = this.getDistanceFromCurrentNote(ctx.sourcePath);
-
-      if (distanceRadius !== null) {
-        settings.radius = distanceRadius;
-      }
-    }
-
-    settings.showPersonalBest = parseBoolean(pairs.showPersonalBest, settings.showPersonalBest);
-    settings.showSpeedTime = parseBoolean(pairs.showSpeedTime, settings.showSpeedTime);
-
-    // Similarity thresholds accept 0-1 or 0-100 format.
-    const minSimilarity = parsePositiveFloat(pairs.minSimilarity);
-    const minOverlap = parsePositiveFloat(pairs.minOverlap);
-
-    Object.assign(settings, conditionalProps({
-      minSimilarity: minSimilarity !== undefined ? normalizePercentage(minSimilarity) : undefined,
-      minOverlap: minOverlap !== undefined ? normalizePercentage(minOverlap) : undefined,
-      overlapTolerance: parsePositiveFloat(pairs.overlapTolerance),
-      tolerance: parsePositiveFloat(pairs.tolerance),
-      maxResults: parsePositiveInt(pairs.maxResults),
-    }));
-
-    if (pairs.radius !== undefined) {
-      const radiusStr = scalarToString(pairs.radius);
-      const fromIndex = radiusStr.toLowerCase().indexOf(' from ');
-
-      if (fromIndex !== -1) {
-        const distanceStr = radiusStr.substring(0, fromIndex).trim();
-        const coordStr = radiusStr.substring(fromIndex + 6).trim();
-        const radiusKm = parseLongDistanceAsKilometers(distanceStr, units);
-
-        if (radiusKm !== undefined) settings.radius = radiusKm;
-        const center = parseCoordinate(coordStr);
-
-        if (center) {
-          settings.location = center;
-          settings.searchType = 'point';
-        }
-      } else {
-        const radiusKm = parseLongDistanceAsKilometers(radiusStr, units);
-
-        if (radiusKm !== undefined) settings.radius = radiusKm;
-      }
-    }
-
-    // Location setting - lower priority than FROM in radius
-    const location = optionalStringSetting(pairs, 'location');
-
-    if (location && !settings.location) {
-      const parsed = parseCoordinate(location);
-
-      if (parsed) {
-        settings.location = parsed;
-        settings.searchType = 'point';
-      }
-    }
-
-    return settings;
+  private parseSettings(parsed: ParsedCodeBlock, ctx: MarkdownPostProcessorContext): SimilarTracksSettings {
+    return parseSimilarTracksSettings(parsed.settings, PlacesPlugin.settings.units, this.getDistanceFromCurrentNote(ctx.sourcePath));
   }
 
-  private getDistanceFromCurrentNote(filePath: string): Kilometers | null {
-    try {
-      const file = this.app.vault.getFileByPath(normalizePath(filePath));
+  private getDistanceFromCurrentNote(filePath: string): Kilometers | undefined {
+    const file = this.app.vault.getFileByPath(normalizePath(filePath));
 
-      if (!file) return null;
+    if (!file) return undefined;
 
-      const fileCache = this.app.metadataCache.getFileCache(file);
-
-      if (!fileCache?.frontmatter) return null;
-
-      const distance: unknown = fileCache.frontmatter['Distance'];
-
-      return parseDistanceStringAsKilometers(distance) ?? null;
-    } catch {
-      return null;
-    }
+    return parseDistanceStringAsKilometers(this.app.metadataCache.getFileCache(file)?.frontmatter?.['Distance']);
   }
 
   private enrichResultsWithTrackData(results: EnrichedTrackResult[]): EnrichedTrackResult[] {
@@ -298,7 +190,7 @@ export class SimilarTracksBlockProcessor {
     });
   }
 
-  private renderResults(el: HTMLElement, results: EnrichedTrackResult[], isPointSearch: boolean, settings: SimilarTracksBlockSettings, searchLocation: SearchLocation | undefined, hasTrackData: boolean, personalBest?: EnrichedTrackResult): void {
+  private renderResults(el: HTMLElement, results: EnrichedTrackResult[], isPointSearch: boolean, settings: SimilarTracksSettings, searchLocation: Coordinate | undefined, hasTrackData: boolean, personalBest?: EnrichedTrackResult): void {
     const container = el.createDiv("places-similar");
 
     container.createEl("h3", {
@@ -313,7 +205,7 @@ export class SimilarTracksBlockProcessor {
     this.addSettingsInfo(container, isPointSearch, settings, searchLocation, hasTrackData);
   }
 
-  private createResultsTable(container: HTMLElement, isPointSearch: boolean, settings: SimilarTracksBlockSettings): HTMLTableElement {
+  private createResultsTable(container: HTMLElement, isPointSearch: boolean, settings: SimilarTracksSettings): HTMLTableElement {
     const table = container.createEl("table");
     const thead = table.createEl("thead");
     const headerRow = thead.createEl("tr");
@@ -353,7 +245,7 @@ export class SimilarTracksBlockProcessor {
     return table;
   }
 
-  private populateTableData(table: HTMLTableElement, results: EnrichedTrackResult[], isPointSearch: boolean, settings: SimilarTracksBlockSettings, personalBest?: EnrichedTrackResult): void {
+  private populateTableData(table: HTMLTableElement, results: EnrichedTrackResult[], isPointSearch: boolean, settings: SimilarTracksSettings, personalBest?: EnrichedTrackResult): void {
     const tbody = table.querySelector("tbody");
 
     if (!tbody) return;
@@ -388,7 +280,7 @@ export class SimilarTracksBlockProcessor {
     }
   }
 
-  private addPointSearchCells(row: HTMLTableRowElement, result: EnrichedTrackResult, _settings: SimilarTracksBlockSettings): void {
+  private addPointSearchCells(row: HTMLTableRowElement, result: EnrichedTrackResult, _settings: SimilarTracksSettings): void {
     const distanceCell = row.createEl("td");
     const distanceText = formatKmInSystem(km(result.distance), PlacesPlugin.settings.units, 1);
 
@@ -399,7 +291,7 @@ export class SimilarTracksBlockProcessor {
     proximityCell.textContent = `${Math.round(result.overlapPercent ?? 0)}%`;
   }
 
-  private addTrackSimilarityCells(row: HTMLTableRowElement, result: EnrichedTrackResult, settings: SimilarTracksBlockSettings): void {
+  private addTrackSimilarityCells(row: HTMLTableRowElement, result: EnrichedTrackResult, settings: SimilarTracksSettings): void {
     if (shouldShowSimilarity(settings)) {
       const similarityCell = row.createEl("td");
 
@@ -456,7 +348,7 @@ export class SimilarTracksBlockProcessor {
     }
   }
 
-  private addSettingsInfo(container: HTMLElement, isPointSearch: boolean, settings: SimilarTracksBlockSettings, searchLocation: SearchLocation | undefined, hasTrackData: boolean): void {
+  private addSettingsInfo(container: HTMLElement, isPointSearch: boolean, settings: SimilarTracksSettings, searchLocation: Coordinate | undefined, hasTrackData: boolean): void {
     let settingsText = "";
 
     if (isPointSearch) {
@@ -493,16 +385,4 @@ export class SimilarTracksBlockProcessor {
       });
     }
   }
-}
-
-function extractLocationFromFrontmatter(app: App, filePath: string): { latitude: number; longitude: number } | undefined {
-  const file = app.vault.getFileByPath(normalizePath(filePath));
-
-  if (!file) return undefined;
-  const fileCache = app.metadataCache.getFileCache(file);
-  const location: unknown = fileCache?.frontmatter?.Location;
-
-  if (typeof location !== 'string') return undefined;
-
-  return parseCoordinate(location) ?? undefined;
 }

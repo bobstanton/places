@@ -2,7 +2,7 @@ import { calculateWindowedSpeeds } from 'places-shared/track';
 import { DistanceCalculator, ElevationAccumulator } from 'places-shared/geo';
 import { DEFAULT_SPEED_WINDOW, formatMetricWindow, type MetricWindow } from 'places-shared/settings';
 import { Kilometers, KilometersPerHour, Meters, km, meters, hours, kph, minPerKm } from 'places-shared/units';
-import type { TrackPoint, TrackMetrics } from 'places-shared/geo';
+import type { TrackData, TrackPoint, TrackMetrics } from 'places-shared/geo';
 
 export const MIN_MOVING_SPEED_KPH = 0.5;
 
@@ -23,8 +23,10 @@ export const TRACK_MEASUREMENT_FIELDS = [
   'deviceDistanceKm', 'deviceSpeedKph', 'heartRateBpm', 'cadenceRpm', 'powerWatts', 'temperatureCelsius',
 ] as const satisfies readonly (keyof RawTrackPoint)[];
 
-function sensorReadings(point: RawTrackPoint): Pick<TrackPoint, 'heartRateBpm' | 'cadenceRpm' | 'powerWatts' | 'temperatureCelsius'> {
+function sensorReadings(point: RawTrackPoint): Pick<TrackPoint, typeof TRACK_MEASUREMENT_FIELDS[number]> {
   return {
+    deviceDistanceKm: point.deviceDistanceKm,
+    deviceSpeedKph: point.deviceSpeedKph,
     heartRateBpm: point.heartRateBpm,
     cadenceRpm: point.cadenceRpm,
     powerWatts: point.powerWatts,
@@ -48,281 +50,268 @@ export function speedWindowCacheToken(): string {
   return formatMetricWindow(speedWindow);
 }
 
-export class TrackPointProcessor {
-  static computeSegmentDistances(rawPoints: RawTrackPoint[]): number[] {
-    const reported = this.reportedSegmentDistances(rawPoints);
+export function computeSegmentDistances(rawPoints: RawTrackPoint[]): number[] {
+  if (!rawPoints.length) return [];
+  const reported = reportedSegmentDistances(rawPoints);
 
-    if (reported) return reported;
+  if (reported) return reported;
 
-    const segmentDistances = new Array<number>(rawPoints.length);
+  const segmentDistances = new Array<number>(rawPoints.length);
 
-    segmentDistances[0] = 0;
+  segmentDistances[0] = 0;
 
-    for (let i = 1; i < rawPoints.length; i++) {
-      segmentDistances[i] = DistanceCalculator.haversineDistance(
-        rawPoints[i - 1].latitude, rawPoints[i - 1].longitude,
-        rawPoints[i].latitude, rawPoints[i].longitude
-      );
-    }
+  for (let i = 1; i < rawPoints.length; i++) {
+    const previous = rawPoints[i - 1];
+    const current = rawPoints[i];
 
-    return segmentDistances;
+    if (!previous || !current) throw new Error('Missing track point.');
+    segmentDistances[i] = DistanceCalculator.haversineDistance(
+      previous.latitude, previous.longitude,
+      current.latitude, current.longitude
+    );
   }
 
-  private static reportedSegmentDistances(rawPoints: RawTrackPoint[]): number[] | null {
-    const distances = new Array<number>(rawPoints.length);
+  return segmentDistances;
+}
 
-    distances[0] = 0;
+function reportedSegmentDistances(rawPoints: RawTrackPoint[]): number[] | null {
+  const distances = new Array<number>(rawPoints.length);
 
-    for (let i = 0; i < rawPoints.length; i++) {
-      const reported = rawPoints[i].deviceDistanceKm;
+  distances[0] = 0;
 
-      if (reported === undefined) return null;
-      if (i === 0) continue;
-      const previous = rawPoints[i - 1].deviceDistanceKm;
+  for (let i = 0; i < rawPoints.length; i++) {
+    const reported = rawPoints[i]?.deviceDistanceKm;
 
-      if (previous === undefined || reported < previous) return null;
-      distances[i] = reported - previous;
-    }
+    if (reported === undefined) return null;
+    if (i === 0) continue;
+    const previous = rawPoints[i - 1]?.deviceDistanceKm;
 
-    return distances;
+    if (previous === undefined || reported < previous) return null;
+    distances[i] = reported - previous;
   }
 
-  static calculateSpeeds(rawPoints: RawTrackPoint[], precomputedSegmentDistances?: number[], window: MetricWindow = speedWindow): Array<{ speed?: number; pace?: number }> {
-    if (rawPoints.length > 0 && rawPoints.every(point => point.deviceSpeedKph !== undefined)) {
-      return rawPoints.map(point => {
-        const speed = point.deviceSpeedKph as number;
+  return distances;
+}
 
-        return speed > 0 ? { speed, pace: 60 / speed } : {};
-      });
-    }
+export function calculateSpeeds(rawPoints: RawTrackPoint[], precomputedSegmentDistances?: number[], window: MetricWindow = speedWindow): Array<{ speed?: number; pace?: number }> {
+  if (rawPoints.length > 0 && rawPoints.every(point => point.deviceSpeedKph !== undefined)) {
+    return rawPoints.map(point => {
+      const speed = point.deviceSpeedKph ?? 0;
 
-    if (!rawPoints.some(point => point.time)) {
-      return rawPoints.map(() => ({}));
-    }
-
-    const segmentDistances = precomputedSegmentDistances ?? this.computeSegmentDistances(rawPoints);
-
-    const times = rawPoints.map(point => point.time?.getTime() ?? NaN);
-
-    return calculateWindowedSpeeds(rawPoints, times, window, segmentDistances)
-      .map(speed => speed === undefined ? {} : { speed, pace: 60 / speed });
-  }
-
-  static createTrackPoints(rawPoints: RawTrackPoint[], window: MetricWindow = speedWindow): TrackPoint[] {
-    let cumulativeDistance = km(0);
-
-    const segmentDistances = this.computeSegmentDistances(rawPoints);
-    const speeds = this.calculateSpeeds(rawPoints, segmentDistances, window);
-
-    return rawPoints.map((point, index) => {
-      if (index > 0) {
-        cumulativeDistance = km(cumulativeDistance + segmentDistances[index]);
-      }
-
-      const speedData = speeds[index];
-
-      return {
-        latitude: point.latitude,
-        longitude: point.longitude,
-        distanceKm: cumulativeDistance,
-        elevationMeters: point.elevationMeters,
-        time: point.time,
-        speedKph: speedData.speed ? kph(speedData.speed) : undefined,
-        paceMinPerKm: speedData.pace ? minPerKm(speedData.pace) : undefined,
-        ...sensorReadings(point),
-      };
+      return speed > 0 ? { speed, pace: 60 / speed } : {};
     });
   }
 
-  static processSegmentedTrackData(segments: RawTrackPoint[][], window: MetricWindow = speedWindow): { points: TrackPoint[]; metrics: TrackMetrics } {
-    const runs = segments.filter(segment => segment.length > 0);
-
-    if (runs.length <= 1) return this.processTrackData(runs[0] ?? [], window);
-
-    const processed = runs.map(run => this.processTrackData(run, window));
-
-    const points: TrackPoint[] = [];
-    let traveled = 0;
-
-    for (const run of processed) {
-      for (const point of run.points) points.push({ ...point, distanceKm: km(traveled + (point.distanceKm as number)) });
-      traveled += run.metrics.distance as number;
-    }
-
-    const total = (pick: (metrics: TrackMetrics) => number | undefined): number =>
-      processed.reduce((sum, run) => sum + (pick(run.metrics) ?? 0), 0);
-    const extreme = (pick: (metrics: TrackMetrics) => number | undefined, isBetter: (value: number, best: number) => boolean): number | undefined => {
-      let best: number | undefined;
-
-      for (const run of processed) {
-        const value = pick(run.metrics);
-
-        if (value !== undefined && (best === undefined || isBetter(value, best))) best = value;
-      }
-
-      return best;
-    };
-
-    const distance = total(metrics => metrics.distance);
-    const durationHours = total(metrics => metrics.duration);
-    const movingHours = total(metrics => metrics.movingTime);
-    const stoppedHours = total(metrics => metrics.stoppedTime);
-    const minElevation = extreme(metrics => metrics.minElevation, (value, best) => value < best);
-    const maxElevation = extreme(metrics => metrics.maxElevation, (value, best) => value > best);
-    const maxSpeed = extreme(metrics => metrics.maxSpeed, (value, best) => value > best);
-    const bestPace = extreme(metrics => metrics.bestPace, (value, best) => value < best);
-
-    const metrics: TrackMetrics = {
-      distance: km(distance),
-      elevationGain: meters(total(run => run.elevationGain)),
-      elevationLoss: meters(total(run => run.elevationLoss)),
-      minElevation: minElevation !== undefined ? meters(minElevation) : undefined,
-      maxElevation: maxElevation !== undefined ? meters(maxElevation) : undefined,
-      maxSpeed: maxSpeed !== undefined ? kph(maxSpeed) : undefined,
-      bestPace: bestPace !== undefined ? minPerKm(bestPace) : undefined,
-    };
-
-    if (durationHours > 0) {
-      metrics.duration = hours(durationHours);
-      const effectiveHours = movingHours > 0 ? movingHours : durationHours;
-
-      if (effectiveHours > 0 && distance > 0) {
-        metrics.averageSpeed = kph(distance / effectiveHours);
-        metrics.averagePace = minPerKm((effectiveHours * 60) / distance);
-      }
-
-      if (movingHours > 0) metrics.movingTime = hours(movingHours);
-      if (stoppedHours > 0) metrics.stoppedTime = hours(stoppedHours);
-    }
-
-    return { points, metrics };
+  if (!rawPoints.some(point => point.time)) {
+    return rawPoints.map(() => ({}));
   }
 
-  static processTrackData(rawPoints: RawTrackPoint[], window: MetricWindow = speedWindow): { points: TrackPoint[]; metrics: TrackMetrics } {
-    if (rawPoints.length < 2) {
-      return {
-        points: rawPoints.map(p => ({
-          latitude: p.latitude,
-          longitude: p.longitude,
-          distanceKm: km(0),
-          elevationMeters: p.elevationMeters,
-          time: p.time,
-          ...sensorReadings(p),
-        })),
-        metrics: {
-          distance: km(0),
-          elevationGain: meters(0),
-          elevationLoss: meters(0)
-        }
-      };
+  const segmentDistances = precomputedSegmentDistances ?? computeSegmentDistances(rawPoints);
+
+  const times = rawPoints.map(point => point.time?.getTime() ?? NaN);
+
+  return calculateWindowedSpeeds(rawPoints, times, window, segmentDistances)
+    .map(speed => speed === undefined ? {} : { speed, pace: 60 / speed });
+}
+
+export function createTrackPoints(rawPoints: RawTrackPoint[], window: MetricWindow = speedWindow): TrackPoint[] {
+  return processTrackData(rawPoints, window).points;
+}
+
+export function processSegmentedTrackData(segments: RawTrackPoint[][], window: MetricWindow = speedWindow): Pick<TrackData, 'points' | 'metrics' | 'segments'> {
+  const runs = segments.filter(segment => segment.length > 0);
+
+  if (runs.length <= 1) return processTrackData(runs[0] ?? [], window);
+
+  const processed = runs.map(run => processTrackData(run, window));
+
+  const points: TrackPoint[] = [];
+  let traveled = 0;
+
+  for (const run of processed) {
+    for (const point of run.points) {
+      point.distanceKm = km(traveled + point.distanceKm);
+      points.push(point);
+    }
+    traveled += run.metrics.distance;
+  }
+
+  const total = (pick: (metrics: TrackMetrics) => number | undefined): number =>
+    processed.reduce((sum, run) => sum + (pick(run.metrics) ?? 0), 0);
+  const extreme = (pick: (metrics: TrackMetrics) => number | undefined, isBetter: (value: number, best: number) => boolean): number | undefined => {
+    let best: number | undefined;
+
+    for (const run of processed) {
+      const value = pick(run.metrics);
+
+      if (value !== undefined && (best === undefined || isBetter(value, best))) best = value;
     }
 
-    const segmentDistances = this.computeSegmentDistances(rawPoints);
-    const speeds = this.calculateSpeeds(rawPoints, segmentDistances, window);
+    return best;
+  };
 
-    const points: TrackPoint[] = [];
-    let cumulativeDistance = 0;
-    let totalDistance = 0;
+  const distance = total(metrics => metrics.distance);
+  const durationHours = total(metrics => metrics.duration);
+  const movingHours = total(metrics => metrics.movingTime);
+  const stoppedHours = total(metrics => metrics.stoppedTime);
+  const minElevation = extreme(metrics => metrics.minElevation, (value, best) => value < best);
+  const maxElevation = extreme(metrics => metrics.maxElevation, (value, best) => value > best);
+  const maxSpeed = extreme(metrics => metrics.maxSpeed, (value, best) => value > best);
+  const bestPace = extreme(metrics => metrics.bestPace, (value, best) => value < best);
 
-    const elevation = new ElevationAccumulator();
-    let minElevation: number | undefined;
-    let maxElevation: number | undefined;
+  const metrics: TrackMetrics = {
+    distance: km(distance),
+    elevationGain: meters(total(run => run.elevationGain)),
+    elevationLoss: meters(total(run => run.elevationLoss)),
+    minElevation: minElevation !== undefined ? meters(minElevation) : undefined,
+    maxElevation: maxElevation !== undefined ? meters(maxElevation) : undefined,
+    maxSpeed: maxSpeed !== undefined ? kph(maxSpeed) : undefined,
+    bestPace: bestPace !== undefined ? minPerKm(bestPace) : undefined,
+  };
 
-    let totalTimeMs = 0;
-    let movingTimeMs = 0;
-    let stoppedTimeMs = 0;
+  if (durationHours > 0) {
+    metrics.duration = hours(durationHours);
+    const effectiveHours = movingHours > 0 ? movingHours : durationHours;
 
-    let maxSpeedValue: number | undefined;
-    let bestPaceValue: number | undefined;
+    if (effectiveHours > 0 && distance > 0) {
+      metrics.averageSpeed = kph(distance / effectiveHours);
+      metrics.averagePace = minPerKm((effectiveHours * 60) / distance);
+    }
 
-    for (let i = 0; i < rawPoints.length; i++) {
-      const point = rawPoints[i];
-      const speedData = speeds[i];
+    if (movingHours > 0) metrics.movingTime = hours(movingHours);
+    if (stoppedHours > 0) metrics.stoppedTime = hours(stoppedHours);
+  }
 
-      if (i > 0) {
-        const prev = rawPoints[i - 1];
-        const segmentDistance = segmentDistances[i];
+  return { points, metrics, segments: processed.map(run => run.points) };
+}
 
-        cumulativeDistance += segmentDistance;
-        totalDistance += segmentDistance;
+export function processTrackData(rawPoints: RawTrackPoint[], window: MetricWindow = speedWindow): Pick<TrackData, 'points' | 'metrics'> {
+  if (rawPoints.length < 2) {
+    return {
+      points: rawPoints.map(p => ({
+        latitude: p.latitude,
+        longitude: p.longitude,
+        distanceKm: km(0),
+        elevationMeters: p.elevationMeters,
+        time: p.time,
+        ...sensorReadings(p),
+      })),
+      metrics: {
+        distance: km(0),
+        elevationGain: meters(0),
+        elevationLoss: meters(0)
+      }
+    };
+  }
 
-        if (prev.time && point.time) {
-          const timeDiffMs = point.time.getTime() - prev.time.getTime();
+  const segmentDistances = computeSegmentDistances(rawPoints);
+  const speeds = calculateSpeeds(rawPoints, segmentDistances, window);
 
-          if (timeDiffMs > 0) {
-            totalTimeMs += timeDiffMs;
-            const segmentSpeedKph = segmentDistance / (timeDiffMs / 3600000);
+  const points: TrackPoint[] = [];
+  let cumulativeDistance = 0;
+  let totalDistance = 0;
 
-            if (segmentSpeedKph >= MIN_MOVING_SPEED_KPH) {
-              movingTimeMs += timeDiffMs;
-            } else {
-              stoppedTimeMs += timeDiffMs;
-            }
+  const elevation = new ElevationAccumulator();
+  let minElevation: number | undefined;
+  let maxElevation: number | undefined;
+
+  let totalTimeMs = 0;
+  let movingTimeMs = 0;
+  let stoppedTimeMs = 0;
+
+  let maxSpeedValue: number | undefined;
+  let bestPaceValue: number | undefined;
+
+  for (let i = 0; i < rawPoints.length; i++) {
+    const point = rawPoints[i];
+    const speedData = speeds[i];
+
+    if (!point || !speedData) throw new Error('Missing track sample.');
+
+    if (i > 0) {
+      const prev = rawPoints[i - 1];
+      const segmentDistance = segmentDistances[i];
+
+      if (!prev || segmentDistance === undefined) throw new Error('Missing track segment.');
+      cumulativeDistance += segmentDistance;
+      totalDistance += segmentDistance;
+
+      if (prev.time && point.time) {
+        const timeDiffMs = point.time.getTime() - prev.time.getTime();
+
+        if (timeDiffMs > 0) {
+          totalTimeMs += timeDiffMs;
+          const segmentSpeedKph = segmentDistance / (timeDiffMs / 3600000);
+
+          if (segmentSpeedKph >= MIN_MOVING_SPEED_KPH) {
+            movingTimeMs += timeDiffMs;
+          } else {
+            stoppedTimeMs += timeDiffMs;
           }
         }
       }
-
-      if (point.elevationMeters !== undefined) {
-        const elev = point.elevationMeters as number;
-
-        if (minElevation === undefined || elev < minElevation) minElevation = elev;
-        if (maxElevation === undefined || elev > maxElevation) maxElevation = elev;
-        elevation.add(elev);
-      }
-
-      if (speedData.speed !== undefined) {
-        if (maxSpeedValue === undefined || speedData.speed > maxSpeedValue) {
-          maxSpeedValue = speedData.speed;
-        }
-      }
-
-      if (speedData.pace !== undefined) {
-        if (bestPaceValue === undefined || speedData.pace < bestPaceValue) {
-          bestPaceValue = speedData.pace;
-        }
-      }
-
-      points.push({
-        latitude: point.latitude,
-        longitude: point.longitude,
-        distanceKm: km(cumulativeDistance),
-        elevationMeters: point.elevationMeters,
-        time: point.time,
-        speedKph: speedData.speed ? kph(speedData.speed) : undefined,
-        paceMinPerKm: speedData.pace ? minPerKm(speedData.pace) : undefined,
-        ...sensorReadings(point),
-      });
     }
 
-    const metrics: TrackMetrics = {
-      distance: km(totalDistance),
-      elevationGain: meters(elevation.gainM),
-      elevationLoss: meters(elevation.lossM),
-      minElevation: minElevation !== undefined ? meters(minElevation) : undefined,
-      maxElevation: maxElevation !== undefined ? meters(maxElevation) : undefined,
-      maxSpeed: maxSpeedValue !== undefined ? kph(maxSpeedValue) : undefined,
-      bestPace: bestPaceValue !== undefined ? minPerKm(bestPaceValue) : undefined
-    };
+    if (point.elevationMeters !== undefined) {
+      const elev = point.elevationMeters;
 
-    if (totalTimeMs > 0) {
-      metrics.duration = hours(totalTimeMs / 3600000);
+      if (minElevation === undefined || elev < minElevation) minElevation = elev;
+      if (maxElevation === undefined || elev > maxElevation) maxElevation = elev;
+      elevation.add(elev);
+    }
 
-      const effectiveTimeHours = movingTimeMs > 0 ? movingTimeMs / 3600000 : totalTimeMs / 3600000;
-
-      if (effectiveTimeHours > 0 && totalDistance > 0) {
-        metrics.averageSpeed = kph(totalDistance / effectiveTimeHours);
-        metrics.averagePace = minPerKm((effectiveTimeHours * 60) / totalDistance);
-      }
-
-      if (movingTimeMs > 0) {
-        metrics.movingTime = hours(movingTimeMs / 3600000);
-      }
-
-      if (stoppedTimeMs > 0) {
-        metrics.stoppedTime = hours(stoppedTimeMs / 3600000);
+    if (speedData.speed !== undefined) {
+      if (maxSpeedValue === undefined || speedData.speed > maxSpeedValue) {
+        maxSpeedValue = speedData.speed;
       }
     }
 
-    return { points, metrics };
+    if (speedData.pace !== undefined) {
+      if (bestPaceValue === undefined || speedData.pace < bestPaceValue) {
+        bestPaceValue = speedData.pace;
+      }
+    }
+
+    points.push({
+      latitude: point.latitude,
+      longitude: point.longitude,
+      distanceKm: km(cumulativeDistance),
+      elevationMeters: point.elevationMeters,
+      time: point.time,
+      speedKph: speedData.speed ? kph(speedData.speed) : undefined,
+      paceMinPerKm: speedData.pace ? minPerKm(speedData.pace) : undefined,
+      ...sensorReadings(point),
+    });
   }
+
+  const metrics: TrackMetrics = {
+    distance: km(totalDistance),
+    elevationGain: meters(elevation.gainM),
+    elevationLoss: meters(elevation.lossM),
+    minElevation: minElevation !== undefined ? meters(minElevation) : undefined,
+    maxElevation: maxElevation !== undefined ? meters(maxElevation) : undefined,
+    maxSpeed: maxSpeedValue !== undefined ? kph(maxSpeedValue) : undefined,
+    bestPace: bestPaceValue !== undefined ? minPerKm(bestPaceValue) : undefined
+  };
+
+  if (totalTimeMs > 0) {
+    metrics.duration = hours(totalTimeMs / 3600000);
+
+    const effectiveTimeHours = movingTimeMs > 0 ? movingTimeMs / 3600000 : totalTimeMs / 3600000;
+
+    if (effectiveTimeHours > 0 && totalDistance > 0) {
+      metrics.averageSpeed = kph(totalDistance / effectiveTimeHours);
+      metrics.averagePace = minPerKm((effectiveTimeHours * 60) / totalDistance);
+    }
+
+    if (movingTimeMs > 0) {
+      metrics.movingTime = hours(movingTimeMs / 3600000);
+    }
+
+    if (stoppedTimeMs > 0) {
+      metrics.stoppedTime = hours(stoppedTimeMs / 3600000);
+    }
+  }
+
+  return { points, metrics };
 }

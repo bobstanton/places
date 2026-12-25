@@ -57,12 +57,15 @@ export const preserveRelativeEsmPlugin = {
 };
 
 export function commonBuildOptions(options = {}) {
+  const { plugins = [], ...overrides } = options;
+
   return {
     target: "es2022",
     logLevel: "info",
     sourcemap: prod ? false : "inline",
     treeShaking: true,
-    ...options,
+    ...overrides,
+    plugins,
   };
 }
 

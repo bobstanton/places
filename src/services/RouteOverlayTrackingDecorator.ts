@@ -2,7 +2,6 @@ import type * as GeoJSON from "geojson";
 import { DirectionsOverlayRequest, IsochroneOverlayRequest, RouteOverlayCapabilities, RouteOverlayService } from "places-shared/services";
 import { ServiceTrackingDecoratorBase } from "../ServiceDecorators";
 import { API_USAGE_SERVICES, type ApiUsageOrigin, type ApiUsageRecorder } from "places-shared/services";
-import { DEFAULT_ROUTE_OVERLAY_CAPABILITIES } from "./RouteOverlayCachingDecorator";
 
 export class RouteOverlayTrackingDecorator
   extends ServiceTrackingDecoratorBase
@@ -17,7 +16,7 @@ export class RouteOverlayTrackingDecorator
   }
 
   getCapabilities(): RouteOverlayCapabilities {
-    return this.wrappedService.getCapabilities?.() ?? DEFAULT_ROUTE_OVERLAY_CAPABILITIES;
+    return this.wrappedService.getCapabilities();
   }
 
   async getDirectionsOverlay(request: DirectionsOverlayRequest): Promise<GeoJSON.FeatureCollection> {

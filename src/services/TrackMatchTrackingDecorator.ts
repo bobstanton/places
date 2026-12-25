@@ -18,7 +18,7 @@ export class TrackMatchTrackingDecorator
     return this.wrappedService.displayName;
   }
 
-  async matchTrack(coordinates: Coordinate[], options?: TrackMatchOptions): Promise<TrackMatchResult> {
+  async matchTrack(coordinates: Coordinate[], options: TrackMatchOptions): Promise<TrackMatchResult> {
     return this.executeAndTrack(() => this.wrappedService.matchTrack(coordinates, options));
   }
 

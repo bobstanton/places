@@ -20,6 +20,7 @@ export default defineConfig([
     rules: {
       "no-empty": ["error", { "allowEmptyCatch": true }],
       "@typescript-eslint/no-base-to-string": "warn",
+      "@typescript-eslint/switch-exhaustiveness-check": "error",
       "@typescript-eslint/no-unnecessary-type-assertion": "warn",
       "@typescript-eslint/restrict-template-expressions": "warn",
     },

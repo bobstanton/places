@@ -1,4 +1,4 @@
-import { Coordinate, Meters, MapPlace } from "places-shared/worker-safe";
+import { type GeoBounds, Coordinate, Meters, MapPlace } from "places-shared/worker-safe";
 
 export interface FrequencySegment {
   coordinates: Coordinate[];
@@ -9,26 +9,19 @@ export interface FrequencySegment {
 
 export interface FrequencyAnalysisResult {
   segments: FrequencySegment[];
-  bounds: {
-    minLat: number;
-    maxLat: number;
-    minLng: number;
-    maxLng: number;
-  };
+  bounds: GeoBounds;
 }
 
+export type FrequencyStrategyName = 'density-cloud' | 'track-corridor' | 'opacity-stacking';
+
 export interface StrategyOptions {
-  gridSize?: Meters;
-  simplificationTolerance?: number;
-  similarityThreshold?: number;
-  snapThreshold?: number;
-  averageSegments?: boolean;
+  gridSize: Meters;
   minFrequency: number;
   maxSegments: number;
   onProgress?: (message: string) => void;
-  minOpacity?: number;  
-  maxOpacity?: number;  
-  isMobile?: boolean;  
+  minOpacity: number;
+  maxOpacity: number;
+  isMobile: boolean;
 }
 
 export interface FrequencyTrackData {

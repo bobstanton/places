@@ -1,7 +1,9 @@
-import { createFloatingRefreshButton } from "places-shared/obsidian/ui";
+import { createFloatingRefreshButton, beginLoading } from "places-shared/obsidian/ui";
 import { MarkdownPostProcessorContext, MarkdownRenderChild } from "obsidian";
-import { BlockRefreshRegistry, resolveAutoRefreshSetting } from "../services/BlockRefreshRegistry";
+import { parseBooleanOptional } from "places-shared/settings";
+import { MapRefreshService } from "../services/MapRefreshService";
 import { createRefreshContext, resolveCurrentSourcePath } from '../services/SourcePathRenames';
+import { disposeManagedChart } from './ManagedChartRenderChild';
 import { cleanupMapContainer } from '../services/MapSurfaceCleanup';
 
 const MAP_CONTAINER_SELECTOR = '.places-map-container';
@@ -15,28 +17,29 @@ interface RefreshableCodeBlockOptions {
   ariaLabel?: string;
   onError?: (error: unknown) => void;
   shouldAutoRefresh?: (changedPath?: string) => boolean;
-  usesParameters?: boolean;
   query?: string | null;
 }
 
 export function registerRefreshableCodeBlock(options: RefreshableCodeBlockOptions): void {
   const { source, el, ctx, process } = options;
-  const registration = BlockRefreshRegistry.register(el, {
+  const registration = MapRefreshService.getInstance().registerBlock(el, {
     onRefresh: async () => {
-      for (const mapContainer of el.querySelectorAll<HTMLElement>(MAP_CONTAINER_SELECTOR)) cleanupMapContainer(mapContainer);
-      el.empty();
+      const loading = beginLoading(el);
 
-      await process(source, el, createRefreshContext(ctx));
+      try {
+        await process(source, el, createRefreshContext(ctx));
+      } finally {
+        loading.remove();
+      }
     },
-    autoRefresh: resolveAutoRefreshSetting(options.autoRefresh),
+    autoRefresh: parseBooleanOptional(options.autoRefresh) ?? true,
     shouldAutoRefresh: options.shouldAutoRefresh,
     sourcePath: ctx.sourcePath,
-    usesParameters: options.usesParameters,
     query: options.query,
   });
   const lifecycle = new MarkdownRenderChild(el);
 
-  lifecycle.register(() => BlockRefreshRegistry.unregister(el, registration));
+  lifecycle.register(() => MapRefreshService.getInstance().unregisterBlock(el, registration));
   ctx.addChild(lifecycle);
 
   if (!options.ariaLabel) return;
@@ -44,9 +47,15 @@ export function registerRefreshableCodeBlock(options: RefreshableCodeBlockOption
     ctx,
     buttonContainer: el.createDiv('places-floating-buttons'),
     ariaLabel: options.ariaLabel,
-    onRefresh: () => BlockRefreshRegistry.refreshForElement(el),
+    onRefresh: () => MapRefreshService.getInstance().refreshBlockForElement(el),
     onError: options.onError,
   });
+}
+
+export function clearBlockOutput(el: HTMLElement): void {
+  for (const map of el.querySelectorAll<HTMLElement>(MAP_CONTAINER_SELECTOR)) cleanupMapContainer(map);
+  disposeManagedChart(el);
+  el.empty();
 }
 
 export function createOwnNoteEditRefreshGuard(source: string, sourcePath: string | undefined, readFrontmatter?: (path: string) => Record<string, unknown>): (changedPath?: string) => boolean {

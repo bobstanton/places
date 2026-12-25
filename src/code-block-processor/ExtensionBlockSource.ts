@@ -1,10 +1,12 @@
-export function splitExtensionBlockSource(source: string, format: 'yaml' | 'yaml-template' = 'yaml') {
+import { CodeBlockReader, type ExtensionBlockInput } from 'places-shared/settings';
+
+export function parseExtensionBlock(source: string, format: 'yaml' | 'yaml-template' = 'yaml', colonTextKeys?: readonly string[]): ExtensionBlockInput {
   const separator = format === 'yaml-template' ? /^---[ \t]*\r?$/m.exec(source) : null;
-  const settings = separator ? source.slice(0, separator.index) : source;
-  const suffix = separator ? source.slice(separator.index) : '';
+  const yaml = separator ? source.slice(0, separator.index) : source;
 
   return {
-    settings,
-    withSettings: (resolvedSettings: string): string => suffix ? `${resolvedSettings}\n${suffix}` : resolvedSettings,
+    source,
+    settings: new CodeBlockReader(yaml, { colonTextKeys }),
+    template: separator ? source.slice(separator.index + separator[0].length).replace(/^\r?\n/, '') : undefined,
   };
 }

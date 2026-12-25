@@ -5,14 +5,31 @@ import { stableSignature, stableSignatureCached } from "places-shared/utils";
 
 const propertyAccess = String.raw`this(?:\.[\w$]+|\[(?:'[^'\\]*'|"[^"\\]*")\])+`;
 const stringLiteral = String.raw`(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")`;
-const stringArgument = `(?:${propertyAccess}|${stringLiteral})`;
-const labelSubstitution = new RegExp(
-  `\\{(?:${propertyAccess}|h\\.(?:before|after|beforeLast|afterLast)\\(\\s*${stringArgument}\\s*,\\s*${stringArgument}\\s*\\))\\}`, 'g',
-);
+
+function substitutions(property: string): RegExp {
+  const argument = `(?:${property}|${stringLiteral})`;
+
+  return new RegExp(
+    `\\{(?:${property}|h\\.(?:before|after|beforeLast|afterLast)\\(\\s*${argument}\\s*,\\s*${argument}\\s*\\))\\}`, 'g',
+  );
+}
+
+const labelSubstitution = substitutions(propertyAccess);
+const nameSubstitution = substitutions(String.raw`this\.name`);
+
+export function markerLabelKey(place: MapPlace, template: string): string | undefined {
+  if (!template.replace(nameSubstitution, '').includes('{')) return JSON.stringify([template, place.name]);
+
+  return labelInputSignature(place, [template]);
+}
+
+export function canReuseLabelContext(templates: readonly string[]): boolean {
+  return templates.every(template => template === DEFAULT_PATH_MIDPOINT_LABEL_TEMPLATE
+    || !template.replace(labelSubstitution, '').includes('{'));
+}
 
 export function labelInputSignature(place: MapPlace, templates: readonly string[]): string | undefined {
-  if (templates.some(template => template !== DEFAULT_PATH_MIDPOINT_LABEL_TEMPLATE
-    && template.replace(labelSubstitution, '').includes('{'))) return undefined;
+  if (!canReuseLabelContext(templates)) return undefined;
 
   return stableSignature({
     templates, name: place.name, originalName: place.originalName ?? place.name,
@@ -29,7 +46,7 @@ export class LabelResultCache<T> {
   private misses = 0;
   private bypasses = 0;
 
-  constructor(private readonly limit = 4000, private readonly budget?: { maxWeight: number; weightOf: (value: T) => number }) {}
+  constructor(private readonly limit: number, private readonly budget: { maxWeight: number; weightOf: (value: T, key: string) => number }) {}
 
   get(key: string | undefined): T | undefined {
     if (key === undefined) {
@@ -59,13 +76,13 @@ export class LabelResultCache<T> {
 
   set(key: string, value: T): void {
     this.remove(key);
-    const weight = this.budget?.weightOf(value) ?? 1;
+    const weight = this.budget.weightOf(value, key);
 
-    if (this.budget && weight > this.budget.maxWeight) return;
+    if (weight > this.budget.maxWeight) return;
     this.entries.set(key, { value, weight });
     this.weight += weight;
 
-    while (this.entries.size > this.limit || (this.budget && this.weight > this.budget.maxWeight)) {
+    while (this.entries.size > this.limit || this.weight > this.budget.maxWeight) {
       this.remove(this.entries.keys().next().value!);
     }
   }
@@ -88,7 +105,7 @@ const MARKER_LABEL_KEY_CHARS = 48;
 export class PlaceLabelCaches {
   readonly markers = new LabelResultCache<string>(MARKER_LABEL_LIMIT, {
     maxWeight: MARKER_LABEL_BUDGET_CHARS,
-    weightOf: label => label.length + MARKER_LABEL_KEY_CHARS,
+    weightOf: (label, key) => label.length + Math.max(key.length, MARKER_LABEL_KEY_CHARS),
   });
   readonly paths = new LabelResultCache<GeoJSON.Feature[]>(1000, { maxWeight: 100_000, weightOf: features => features.length });
 

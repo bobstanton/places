@@ -1,20 +1,21 @@
-import { PlaceholderResolver, SimpleContextProvider, obsidianHelpers } from 'placeholder-resolver';
-import { applyContextOverrides } from 'places/core';
+import { getErrorMessage } from 'places-shared/utils';
+import { PlaceholderResolver, SimpleContextProvider } from 'placeholder-resolver/core';
+import { obsidianHelpers } from 'placeholder-resolver/obsidian';
 import type { MapPlace } from "places-shared/place";
 import { buildPlaceTemplateContext } from "places-shared/map";
 import { logger } from "places-shared/utils";
 
-export { buildPlaceTemplateContext } from 'places-shared/obsidian/map';
+export { buildPlaceTemplateContext };
 
 // The shared resolver for place label templates (marker labels and path/overlay labels).
 // Output is display text, not SQL: values are not escaped here; HTML callers (Leaflet)
 // must escape at insertion. `{h.*}` exposes the generic helpers plus the obsidian
 // helpers ({h.wikilink(...)} etc.).
-export function createPlaceLabelResolver(place: MapPlace, overrides?: Record<string, unknown>): PlaceholderResolver {
-  const context = buildPlaceTemplateContext(place);
+export function createPlaceLabelResolver(place: MapPlace): PlaceholderResolver {
+  return createLabelResolver(buildPlaceTemplateContext(place));
+}
 
-  if (overrides) applyContextOverrides(context, overrides);
-
+export function createLabelResolver(context: Record<string, unknown>): PlaceholderResolver {
   return new PlaceholderResolver(new SimpleContextProvider(context), {
     escapeValue: (value) => value,
     prefix: 'this',
@@ -34,7 +35,7 @@ export async function resolvePlaceLabelTemplate(place: MapPlace, template: strin
     logger.scope('Labels').warn('Label template failed to resolve', {
       template: trimmed,
       place: place.filePath ?? place.name,
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
 
     return '';

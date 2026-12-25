@@ -1,7 +1,7 @@
-import { Coordinate, Meters, DistanceCalculator, MapPlace, numericRange } from "places-shared/worker-safe";
-import { METERS_PER_DEGREE_LAT } from "./spatial";
+import { Coordinate, DistanceCalculator, MapPlace, numericRange } from "places-shared/worker-safe";
+import { SpatialBuckets } from "./SpatialBuckets";
 import { IFrequencyStrategy, FrequencyTrackData, FrequencyAnalysisResult, StrategyOptions, FrequencySegment } from "./IFrequencyStrategy";
-import { SpatialUtils } from "./SpatialUtils";
+import * as SpatialUtils from "./SpatialUtils";
 import { ProgressReporter } from "./ProgressReporter";
 import { StrategyTimings } from "./StrategyTimings";
 
@@ -17,9 +17,24 @@ interface PointWithMetadata extends Coordinate {
   sourceFile: string;
 }
 
-interface DensitySpatialIndex {
-  grid: Map<string, PointWithMetadata[]>;
-  cellSizeDegrees: number;
+class DensitySpatialIndex {
+  private readonly cells = new SpatialBuckets<number>();
+  private readonly cellSizeMeters: number;
+
+  constructor(points: Coordinate[], radiusMeters: number) {
+    this.cellSizeMeters = radiusMeters * 2;
+    for (let i = 0; i < points.length; i++) {
+      const { gridX, gridY } = SpatialUtils.getGridCoordinates(points[i].latitude, points[i].longitude, this.cellSizeMeters);
+
+      this.cells.add(gridX, gridY, i);
+    }
+  }
+
+  visitCandidates(point: Coordinate, visit: (index: number) => void): void {
+    const { gridX, gridY } = SpatialUtils.getGridCoordinates(point.latitude, point.longitude, this.cellSizeMeters);
+
+    this.cells.visit(gridX, gridY, 1, 1, visit);
+  }
 }
 
 export class DensityCloudStrategy implements IFrequencyStrategy {
@@ -31,11 +46,11 @@ export class DensityCloudStrategy implements IFrequencyStrategy {
   }
 
   private analyzeSync(tracks: FrequencyTrackData[], options: StrategyOptions): FrequencyAnalysisResult {
-    const { onProgress, gridSize = 100 as Meters } = options;
+    const { onProgress, gridSize } = options;
     const progress = new ProgressReporter(onProgress);
 
-    const overlapRadiusMeters = gridSize as number;  
-    const sampleDistanceMeters = (gridSize as number) / 2;  
+    const overlapRadiusMeters = gridSize;
+    const sampleDistanceMeters = gridSize / 2;
 
     if (tracks.length === 0) {
       return { segments: [], bounds: { minLat: 0, maxLat: 0, minLng: 0, maxLng: 0 } };
@@ -54,15 +69,15 @@ export class DensityCloudStrategy implements IFrequencyStrategy {
       sampledPoints.push(...trackSamples);
 
       if (trackIdx % 5 === 0) {
-        progress.reportPhase("Sampling tracks", 0, 20, trackIdx / tracks.length);
+        progress.reportPhase(0, 20, trackIdx / tracks.length);
       }
     }
 
     progress.report(20);
-    const spatialIndex = this.buildSpatialIndex(sampledPoints, overlapRadiusMeters);
+    const spatialIndex = new DensitySpatialIndex(sampledPoints, overlapRadiusMeters);
 
     progress.report(25);
-    const segments: FrequencySegment[] = [];
+    const contributors: string[][] = [];
 
     const timings = new StrategyTimings();
 
@@ -72,11 +87,10 @@ export class DensityCloudStrategy implements IFrequencyStrategy {
 
       contributingTracks.add(point.sourceFile);  
 
-      const candidates = this.getCandidatePoints(point, spatialIndex, overlapRadiusMeters);
+      spatialIndex.visitCandidates(point, index => {
+        const other = sampledPoints[index];
 
-      for (const other of candidates) {
-        if (other.trackIndex === point.trackIndex) continue;
-        if (other === point) continue;
+        if (other.trackIndex === point.trackIndex) return;
 
         const distMeters = DistanceCalculator.haversineDistanceMeters(
           point.latitude,
@@ -88,34 +102,26 @@ export class DensityCloudStrategy implements IFrequencyStrategy {
         if (distMeters <= overlapRadiusMeters) {
           contributingTracks.add(other.sourceFile);
         }
-      }
-
-      const frequency = contributingTracks.size;
-      const contributingFiles = Array.from(contributingTracks);
-
-      segments.push({
-        coordinates: [point],
-        frequency,
-        normalizedScore: 0,  
-        contributingFiles
       });
+
+      contributors.push(Array.from(contributingTracks));
 
       const now = Date.now();
 
       if (i % 100 === 0 || timings.shouldReportProgress('frequency-calculation', 200, now)) {
-        progress.reportPhase("Calculating frequency", 25, 85, i / sampledPoints.length);
+        progress.reportPhase(25, 85, i / sampledPoints.length);
       }
     }
 
-    const mergeDistanceMeters = (gridSize as number) / 2;  
+    const mergeDistanceMeters = gridSize / 2;
 
     progress.report(85);
 
-    const mergeIndex = this.buildSpatialIndexForSegments(segments, mergeDistanceMeters);
-    const mergedSegments = this.mergeNearbyPointsWithIndex(segments, mergeIndex, mergeDistanceMeters);
+    const mergeIndex = new DensitySpatialIndex(sampledPoints, mergeDistanceMeters);
+    const mergedSegments = this.mergeNearbyPointsWithIndex(sampledPoints, contributors, mergeIndex, mergeDistanceMeters);
 
     progress.report(95);
-    const minFrequency = options.minFrequency || 2;
+    const { minFrequency } = options;
 
     const freqDistribution = new Map<number, number>();
 
@@ -149,97 +155,52 @@ export class DensityCloudStrategy implements IFrequencyStrategy {
     return { segments: filteredSegments, bounds };
   }
 
-  private buildSpatialIndexForSegments(segments: FrequencySegment[], mergeDistanceMeters: number): Map<string, number[]> {
-    const cellSizeMeters = mergeDistanceMeters * 2;
-    const grid = new Map<string, number[]>();
-
-    for (let i = 0; i < segments.length; i++) {
-      const coord = segments[i].coordinates[0];
-      const key = SpatialUtils.getGridKey(coord.latitude, coord.longitude, cellSizeMeters);
-
-      if (!grid.has(key)) {
-        grid.set(key, []);
-      }
-
-      grid.get(key)!.push(i);
-    }
-
-    return grid;
-  }
-
-  private getCandidateSegmentIndices(coord: Coordinate, grid: Map<string, number[]>, mergeDistanceMeters: number): number[] {
-    const candidates: number[] = [];
-    const cellSizeMeters = mergeDistanceMeters * 2;
-
-    const { gridX, gridY } = SpatialUtils.getGridCoordinates(coord.latitude, coord.longitude, cellSizeMeters);
-
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const key = `${gridX + dx},${gridY + dy}`;
-        const cellIndices = grid.get(key);
-
-        if (cellIndices) {
-          candidates.push(...cellIndices);
-        }
-      }
-    }
-
-    return candidates;
-  }
-
-  private mergeNearbyPointsWithIndex(segments: FrequencySegment[], grid: Map<string, number[]>, mergeDistanceMeters: number): FrequencySegment[] {
-    if (segments.length === 0) return [];
+  private mergeNearbyPointsWithIndex(
+    points: Coordinate[],
+    contributors: string[][],
+    grid: DensitySpatialIndex,
+    mergeDistanceMeters: number
+  ): FrequencySegment[] {
+    if (points.length === 0) return [];
 
     const merged: FrequencySegment[] = [];
-    const processed = new Set<number>();
+    const processed = new Uint8Array(points.length);
 
-    for (let i = 0; i < segments.length; i++) {
-      if (processed.has(i)) continue;
+    for (let i = 0; i < points.length; i++) {
+      if (processed[i]) continue;
 
-      const cluster: FrequencySegment[] = [segments[i]];
+      const seedPoint = points[i];
+      const cluster = [seedPoint];
+      const allFiles = new Set(contributors[i]);
 
-      processed.add(i);
-      const seedPoint = segments[i].coordinates[0];
+      processed[i] = 1;
 
-      const candidateIndices = this.getCandidateSegmentIndices(seedPoint, grid, mergeDistanceMeters);
-
-      for (const j of candidateIndices) {
-        if (j <= i || processed.has(j)) continue;
+      grid.visitCandidates(seedPoint, j => {
+        if (j <= i || processed[j]) return;
 
         const distMeters = DistanceCalculator.haversineDistanceMeters(
           seedPoint.latitude,
           seedPoint.longitude,
-          segments[j].coordinates[0].latitude,
-          segments[j].coordinates[0].longitude
+          points[j].latitude,
+          points[j].longitude
         );
 
         if (distMeters <= mergeDistanceMeters) {
-          cluster.push(segments[j]);
-          processed.add(j);
+          cluster.push(points[j]);
+          for (const file of contributors[j]) allFiles.add(file);
+          processed[j] = 1;
         }
-      }
-
-      const allFiles = new Set<string>();
-
-      cluster.forEach(s => s.contributingFiles?.forEach(f => allFiles.add(f)));
-
-      const centroid = this.calculateSegmentCentroid(cluster);
-
-      const mergedFrequency = allFiles.size;
+      });
 
       merged.push({
-        coordinates: [centroid],
-        frequency: mergedFrequency,
+        coordinates: [SpatialUtils.calculateCentroid(cluster)],
+        frequency: allFiles.size,
         normalizedScore: 0,
         contributingFiles: Array.from(allFiles)
       });
     }
 
     return merged;
-  }
-
-  private calculateSegmentCentroid(segments: FrequencySegment[]): Coordinate {
-    return SpatialUtils.calculateCentroid(segments.map(s => s.coordinates[0]));
   }
 
   private sampleTrackPoints(coordinates: Coordinate[], trackIndex: number, sourceFile: string, sampleDistanceMeters: number): PointWithMetadata[] {
@@ -291,45 +252,6 @@ export class DensityCloudStrategy implements IFrequencyStrategy {
     }
 
     return samples;
-  }
-
-  private buildSpatialIndex(points: PointWithMetadata[], overlapRadiusMeters: number): DensitySpatialIndex {
-    const cellSizeMeters = overlapRadiusMeters * 2;
-    const cellSizeDegrees = cellSizeMeters / METERS_PER_DEGREE_LAT;  
-
-    const grid = new Map<string, PointWithMetadata[]>();
-
-    for (const point of points) {
-      const key = SpatialUtils.getGridKey(point.latitude, point.longitude, cellSizeMeters);
-
-      if (!grid.has(key)) {
-        grid.set(key, []);
-      }
-
-      grid.get(key)!.push(point);
-    }
-
-    return { grid, cellSizeDegrees };
-  }
-
-  private getCandidatePoints(point: PointWithMetadata, spatialIndex: DensitySpatialIndex, overlapRadiusMeters: number): PointWithMetadata[] {
-    const candidates: PointWithMetadata[] = [];
-    const cellSizeMeters = overlapRadiusMeters * 2;
-
-    const { gridX, gridY } = SpatialUtils.getGridCoordinates(point.latitude, point.longitude, cellSizeMeters);
-
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const key = `${gridX + dx},${gridY + dy}`;
-        const cellPoints = spatialIndex.grid.get(key);
-
-        if (cellPoints) {
-          candidates.push(...cellPoints);
-        }
-      }
-    }
-
-    return candidates;
   }
 
   convertToMapPlaces(result: FrequencyAnalysisResult, colorScheme: string, _lineWidth?: number, _lineStyle?: string, _fixedOpacity?: number): MapPlace[] {

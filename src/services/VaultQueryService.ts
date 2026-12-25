@@ -1,23 +1,41 @@
-import { overlayDecodeCacheStats } from './OverlayDecodeCache';
-import { normalizeFrontmatterTags } from "places-shared/map";
+import { SharedConsumers } from './SharedConsumers';
+import { createQueryMarker, fullMarkerColumns, QueryRowPlan, queryPlaceId, queryName } from './QueryRowPlan';
+import { MERCATOR_LIMIT, QueryVectorTiles, type QueryPoint, queryPoint, tileSql } from './QueryVectorTiles';
+import { GPX_PREVIEW_INTERVAL_MS, lookupStandaloneGpx, overlayDecodeCacheStats } from './OverlayDecodeCache';
+import { parametersForSql } from 'places/core';
 import { logger as rootLogger } from "places-shared/utils";
 import { MapPlace } from "places-shared/overlay";
-import { Utilities, getFileNameWithoutExtension, getErrorMessage, scalarToString, normalizePropertyName, sleep } from "places-shared/utils";
-import { OverlayLoadMetrics } from "../core/OverlayLoadMetrics";
+import { WorkSlice, toError, Utilities, getErrorMessage, scalarToString, normalizePropertyName, readNormalizedProperty, sleep, isRecord } from "places-shared/utils";
+import { OverlayLoadMetrics } from "places/core";
 import { VaultQueryPreparingError, VaultQueryService as VaultQueryServiceBase, vaultQuerySqlError } from "./VaultQueryServiceBase";
 export { VaultQueryPreparingError } from "./VaultQueryServiceBase";
-import type { IVaultQueryAPI, EventRef, FileIndexedEvent, FileIndexedSource, FilesIndexedEvent, FileRemovedEvent, ProviderTablesChangedEvent } from "vaultquery/api";
+import type { IVaultQueryAPI, ParameterScope, EventRef, QueryResult } from "vaultquery/api";
 import { resolveCurrentSourcePath } from "./SourcePathRenames";
-import { createMapPlaceFromProperties } from "./MapPlaceFactory";
-import { relationKeys, tablesForIndexedFile } from './QueryTableScope';
+import { relationKeys } from './QueryTableScope';
+
+declare module 'vaultquery/api' {
+  interface IVaultQueryAPI {
+    on(event: 'index-sweep-complete', callback: (event: { table: string }) => void): EventRef;
+  }
+}
 
 export interface VaultQueryPlaceResult {
+  vectorTiles?: QueryVectorTiles;
   places: MapPlace[];
   errors: Array<{ path: string; error: string }>;
 }
 
+export const FIRST_QUERY_PREVIEW_ROWS = 256;
+
 export interface QueryConversionProgress {
-  onBatch?: (result: VaultQueryPlaceResult) => Promise<void>;
+  markerIconRules?: readonly string[];
+  vector?: 'markers' | 'tiles';
+  viewportQuery?: string;
+  previousProviderRows?: readonly MapPlace[];
+  onBatch?: (result: VaultQueryPlaceResult, stream?: object) => Promise<void>;
+  onSnapshotRead?: () => void;
+  onIndexWait?: (waiting: boolean) => void;
+  signal?: AbortSignal;
   isCanceled?: () => boolean;
   isPriorityPlace?: (place: MapPlace) => boolean;
 }
@@ -28,15 +46,18 @@ export class QueryPreparationCanceled extends Error {
 
 const logger = rootLogger.scope('VaultQuery');
 
-const VAULTQUERY_DATABASE_PREPARING_MESSAGE = 'Preparing VaultQuery database...';
+const VAULTQUERY_DATABASE_PREPARING_MESSAGE = 'Waiting for VaultQuery...';
 
-const FRONTMATTER_INDEXING_DISABLED_MESSAGE = 'VaultQuery is not indexing frontmatter, so note properties (including Location) are unavailable to Places queries.';
+const FRONTMATTER_INDEXING_DISABLED_MESSAGE = 'Enable frontmatter indexing in VaultQuery to use note properties (including Location) in Places queries.';
 
-// Older VaultQuery releases do not expose getCapabilities; treat those as enabled.
+function queryCacheKeySourcePath(key: string): unknown {
+  const parsed: unknown = JSON.parse(key);
+
+  return Array.isArray(parsed) ? parsed[1] : undefined;
+}
+
 function isFrontmatterIndexingDisabled(api: IVaultQueryAPI): boolean {
-  const capabilities = (api as unknown as { getCapabilities?: () => { indexing?: { frontmatter?: boolean } } }).getCapabilities?.();
-
-  return capabilities?.indexing?.frontmatter === false;
+  return api.getCapabilities().indexing.frontmatter === false;
 }
 
 function frontmatterIndexingDisabledError(): VaultQueryValidationError {
@@ -69,8 +90,14 @@ interface QueryConsumer {
 }
 
 interface PlaceQueryEntry {
+  reuseKey?: string;
+  reusable?: Map<string, MapPlace[]>;
+  providerOnly?: boolean;
+  invalidatedPaths?: Set<string>;
+  stale?: boolean;
   result: Promise<VaultQueryPlaceResult>;
-  consumers: Set<QueryConsumer>;
+  waitingForIndex?: boolean;
+  consumers: SharedConsumers<QueryConsumer>;
   timestamp: number;
   bytes?: number;
 }
@@ -91,69 +118,134 @@ const QUERY_RESULT_CACHE_TTL_MS = 30 * 1000;
 const QUERY_RESULT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const QUERY_RESULT_CACHE_MAX_ENTRIES = 50;
 
-function queryResultBytes(value: unknown): number {
-  const seen = new Set<object>();
-  let bytes = 0;
-  const visit = (item: unknown): void => {
-    if (bytes > QUERY_RESULT_CACHE_MAX_BYTES) return;
+class QueryByteCounter {
+  private static readonly placeBytes = new WeakMap<MapPlace, number>();
+  private readonly seen = new Set<object | string>();
+  private bytes = 0;
+  private readonly rowValues = new Set<string | object>();
 
-    if (typeof item === 'string') { bytes += 16 + item.length * 2;
+  countPlace(place: MapPlace): void {
+    if (this.bytes > QUERY_RESULT_CACHE_MAX_BYTES) return;
+    if (place.settings) this.visit(place.settings);
+    if (place.settingsLayers) this.visit(place.settingsLayers);
+    const cached = QueryByteCounter.placeBytes.get(place);
 
- return; }
+    if (cached !== undefined) {
+      this.bytes += cached;
+      return;
+    }
+    const before = this.bytes;
+    const { metadata, queryRow } = place;
 
-    if (!item || typeof item !== 'object') { bytes += 8;
+    if (metadata && queryRow && metadata !== queryRow && !this.seen.has(metadata)) {
+      const keys = Object.keys(metadata);
 
- return; }
+      if (keys.every(key => Object.prototype.hasOwnProperty.call(queryRow, key) && metadata[key] === queryRow[key])) {
+        this.rowValues.add(metadata);
+        this.bytes += 64 + keys.length * 24;
+      }
+    }
+    this.visit(place, this.rowValues);
+    this.rowValues.clear();
+    if (!place.overlay && this.bytes <= QUERY_RESULT_CACHE_MAX_BYTES) QueryByteCounter.placeBytes.set(place, this.bytes - before);
+  }
 
+  count(item: unknown): number {
+    this.visit(item);
+
+    return this.bytes;
+  }
+
+  private visit(item: unknown, rowValues?: Set<string | object>): void {
+    if (this.bytes > QUERY_RESULT_CACHE_MAX_BYTES) return;
+    if (typeof item === 'string') {
+      this.bytes += rowValues?.has(item) ? 8 : 16 + item.length * 2;
+      rowValues?.add(item);
+
+      return;
+    }
+    if (!item || typeof item !== 'object') {
+      this.bytes += 8;
+
+      return;
+    }
     if (Array.isArray(item) && item.length > 0 && item.every(value => typeof value === 'number')) {
-      bytes += 32 + item.length * 8;
+      this.bytes += 32 + item.length * 8;
 
       return;
     }
+    if (this.seen.has(item) || rowValues?.has(item)) return;
+    (rowValues ?? this.seen).add(item);
+    this.bytes += 64;
 
-    if (seen.has(item)) return;
-    seen.add(item);
-
-    if (ArrayBuffer.isView(item)) { bytes += 64 + item.buffer.byteLength;
-
- return; }
-
-    if (item instanceof ArrayBuffer) { bytes += 64 + item.byteLength;
-
- return; }
-
-    bytes += 64;
-
-    if (Array.isArray(item)) {
-      for (const value of item) { bytes += 8; visit(value); if (bytes > QUERY_RESULT_CACHE_MAX_BYTES) break; }
-
-      return;
+    if (ArrayBuffer.isView(item)) {
+      this.bytes += item.buffer.byteLength;
+    } else if (item instanceof ArrayBuffer) {
+      this.bytes += item.byteLength;
+    } else if (Array.isArray(item)) {
+      for (const value of item) {
+        this.bytes += 8;
+        this.visit(value, rowValues);
+        if (this.bytes > QUERY_RESULT_CACHE_MAX_BYTES) break;
+      }
+    } else if (isRecord(item)) {
+      for (const key of Object.keys(item)) {
+        this.bytes += 16;
+        if (!this.seen.has(key)) {
+          this.seen.add(key);
+          this.bytes += key.length * 2;
+        }
+        this.visit(item[key], rowValues);
+        if (this.bytes > QUERY_RESULT_CACHE_MAX_BYTES) break;
+      }
     }
-
-    for (const key of Object.keys(item)) {
-      bytes += 16 + key.length * 2;
-      visit((item as Record<string, unknown>)[key]);
-      if (bytes > QUERY_RESULT_CACHE_MAX_BYTES) break;
-    }
-  };
-
-  visit(value);
-
-  return bytes;
+  }
 }
 
-const INDEX_SETTLE_TIMEOUT_MS = 5000;
+function providerKey(id: string | undefined): string | undefined {
+  return id === undefined ? undefined : `\0${id}`;
+}
+
+export function isReusableProviderPlace(place: MapPlace): boolean {
+  return !place.filePath && !place.overlay && !!place.queryRow && queryPlaceId(place.queryRow) !== undefined;
+}
 
 class ConvertedRowReuse {
+  private counter = new QueryByteCounter();
+
+  resultBytes(value: VaultQueryPlaceResult): number {
+    return this.counter.count({ ...value, places: [] }) + value.places.length * 8;
+  }
+
   readonly next = new Map<string, MapPlace[]>();
   private readonly used = new Set<MapPlace>();
   reused = 0;
 
-  constructor(private readonly previous: ReadonlyMap<string, readonly MapPlace[]> | undefined) {}
+  constructor(private previous: ReadonlyMap<string, readonly MapPlace[]> | undefined, private readonly providerOnly = false) {}
+
+  static fromActiveRows(rows: readonly MapPlace[]): ConvertedRowReuse {
+    const previous = new Map<string, MapPlace[]>();
+
+    for (const place of rows) {
+      if (place.queryRow && !place.filePath) ConvertedRowReuse.index(previous, providerKey(queryPlaceId(place.queryRow)), place);
+    }
+
+    return new ConvertedRowReuse(previous);
+  }
+
+  reset(): void {
+    this.counter = new QueryByteCounter();
+    this.previous = undefined;
+    this.next.clear();
+    this.used.clear();
+    this.reused = 0;
+  }
 
   take(path: string | undefined, row: Record<string, unknown>): MapPlace | undefined {
     if (!path || !this.previous) return undefined;
-    const place = this.previous.get(path)?.find(candidate => !this.used.has(candidate) && candidate.queryRow !== undefined && sameColumns(row, candidate.queryRow));
+    const place = this.previous.get(path)?.find(candidate =>
+      (!this.providerOnly || !candidate.filePath) && !this.used.has(candidate)
+      && candidate.queryRow !== undefined && sameColumns(row, candidate.queryRow));
 
     if (!place) return undefined;
     this.used.add(place);
@@ -163,11 +255,16 @@ class ConvertedRowReuse {
   }
 
   record(path: string | undefined, place: MapPlace): void {
+    this.counter.countPlace(place);
+    ConvertedRowReuse.index(this.next, path, place);
+  }
+
+  private static index(index: Map<string, MapPlace[]>, path: string | undefined, place: MapPlace): void {
     if (!path || place.overlay) return;
-    const places = this.next.get(path);
+    const places = index.get(path);
 
     if (places) places.push(place);
-    else this.next.set(path, [place]);
+    else index.set(path, [place]);
   }
 }
 
@@ -187,39 +284,75 @@ function sameColumns(row: Record<string, unknown>, previous: Record<string, unkn
   return columns === 0;
 }
 
-const MAX_REUSED_RESULTS = 4;
+
+
+interface VaultQueryRefresh {
+  onFilesIndexed(paths: readonly string[], tables: readonly string[] | undefined): void;
+  onFileRemoved(path: string): void;
+  onVaultIndexed(): void;
+  onProviderTablesChanged(tables: readonly string[]): void;
+  onIndexSweepComplete(table: string): void;
+}
 
 export class VaultQueryService extends VaultQueryServiceBase {
   private schemaResult: PlacesSchemaResult = { success: false };
   private queryCache: Map<string, QueryCacheEntry> = new Map();
   private placeQueries = new Map<string, PlaceQueryEntry>();
-  private readonly convertedRows = new Map<string, Map<string, MapPlace[]>>();
   // Identical queries already running share one execution.
   //
   // `queryCache` only fills once a query completes, and N map blocks opening
   // together all miss it and each ran its own copy of the same SQL - on an
   // eight-map note the last block waited ~2s for rows the first already had.
   private inFlightQueries: Map<string, Promise<unknown[]>> = new Map();
+  private readonly relationLookups = new Map<string, Promise<{ relations: string[]; complete: boolean } | null>>();
   private queryScopes = new Map<string, { tables?: ReadonlySet<string> }>();
-  private cacheInvalidationRef: EventRef | null = null;
-  private fileRemovedRef: EventRef | null = null;
-  private vaultIndexedRef: EventRef | null = null;
-  private providerTablesChangedRef: EventRef | null = null;
-  private fileIndexedCallbacks: Set<(paths: readonly string[], source: FileIndexedSource) => void> = new Set();
-  private fileRemovedCallbacks: Set<(path: string) => void> = new Set();
-  private vaultIndexedCallbacks: Set<() => void> = new Set();
-  private providerTablesChangedCallbacks: Set<(tables: readonly string[]) => void> = new Set();
-  private cacheExpiry: { window: Window; timer: number } | undefined;
+  private refreshEvents?: { api: IVaultQueryAPI; refs: EventRef[] };
+  private refresh?: VaultQueryRefresh;
+  private cacheExpiry: number | undefined;
   private queriesDisposed = false;
 
   protected override async onInitialized(api: IVaultQueryAPI): Promise<void> {
     await this.ensureFilesView(api);
     this.schemaResult = await this.tryCreateSchema(api);
 
-    this.subscribeToFileIndexedEvents();
-    this.subscribeToFileRemovedEvents();
-    this.subscribeToVaultIndexedEvents();
-    this.subscribeToProviderTablesChangedEvents();
+    this.subscribeToRefreshEvents(api);
+  }
+
+  setRefreshHandler(refresh: VaultQueryRefresh): void {
+    this.refresh = refresh;
+    this.subscribeToRefreshEvents();
+  }
+
+  private subscribeToRefreshEvents(api = this.getApi()): void {
+    if (!api || this.refreshEvents?.api === api || this.queriesDisposed) return;
+    this.unsubscribeFromRefreshEvents();
+    const refs = [
+      api.on('files-indexed', event => this.notifyFileIndexed(event.paths, event.tables)),
+      api.on('index-sweep-complete', ({ table }) => this.refresh?.onIndexSweepComplete(table)),
+      api.on('file-removed', ({ path }) => {
+        this.invalidateCache();
+        this.refresh?.onFileRemoved(path);
+      }),
+      api.on('vault-indexed', () => {
+        this.invalidateCache();
+        this.refresh?.onVaultIndexed();
+      }),
+      api.on('provider-tables-changed', event => {
+        this.invalidateTables(event.tables, 'provider');
+        logger.debug('Provider tables changed', event);
+        this.refresh?.onProviderTablesChanged(event.tables);
+      }),
+    ];
+
+    this.refreshEvents = { api, refs };
+  }
+
+  private unsubscribeFromRefreshEvents(): void {
+    if (!this.refreshEvents) return;
+    const { api, refs } = this.refreshEvents;
+
+    this.refreshEvents = undefined;
+    for (const ref of refs) api.off(ref);
   }
 
   protected override resetState(): void {
@@ -229,30 +362,10 @@ export class VaultQueryService extends VaultQueryServiceBase {
   }
 
   protected override onDatabaseLost(): void {
-    // Unsubscribe before nulling the refs, letting onInitialized() re-subscribe
-    // without duplicates: VaultQuery's event bus survives database recovery,
-    // and the old listeners stay attached unless explicitly removed. (On older
-    // VaultQuery versions the bus dies with the API and off() is a no-op.)
-    const api = this.getApi();
-
-    if (api) {
-      if (this.cacheInvalidationRef) api.off(this.cacheInvalidationRef);
-      if (this.fileRemovedRef) api.off(this.fileRemovedRef);
-      if (this.vaultIndexedRef) api.off(this.vaultIndexedRef);
-      if (this.providerTablesChangedRef) api.off(this.providerTablesChangedRef);
-    }
-
-    this.cacheInvalidationRef = null;
-    this.fileRemovedRef = null;
-    this.vaultIndexedRef = null;
-    this.providerTablesChangedRef = null;
+    this.unsubscribeFromRefreshEvents();
   }
 
   private async ensureFilesView(api: IVaultQueryAPI): Promise<void> {
-    const existing = await api.query("SELECT name FROM sqlite_master WHERE type = 'view' AND name = 'places_files'");
-
-    if (existing.length) return;
-
     await api.execute(`CREATE VIEW IF NOT EXISTS places_files AS
       SELECT path, basename AS title, name, basename, extension, folder,
         size, created, modified, revision, indexed, content_status, content_error,
@@ -268,33 +381,7 @@ export class VaultQueryService extends VaultQueryServiceBase {
     try {
       await api.execute(`CREATE INDEX IF NOT EXISTS idx_prop_location ON properties(path, value) WHERE key = 'Location'`);
     } catch (error) {
-      logger.debug('Optional location index unavailable', { error });
-    }
-
-    try {
-      await api.query(`SELECT 1 FROM note_properties LIMIT 1`);
-    } catch (e) {
-      const msg = getErrorMessage(e);
-
-      logger.warn('note_properties table not available', msg);
-
-      return {
-        success: false,
-        error: VAULTQUERY_DATABASE_PREPARING_MESSAGE
-      };
-    }
-
-    if (await this.isNotePropertiesBootstrapShaped(api)) {
-      if (api.getIndexingStatus().isIndexing) {
-        logger.info('note_properties still has its bootstrap shape; waiting for VaultQuery to finish indexing');
-      } else {
-        logger.info('note_properties still has its bootstrap shape after VaultQuery indexing reported complete; waiting for schema to settle');
-      }
-
-      return {
-        success: false,
-        error: VAULTQUERY_DATABASE_PREPARING_MESSAGE
-      };
+      logger.debug('Location index creation failed', { error: getErrorMessage(error) });
     }
 
     try {
@@ -304,11 +391,10 @@ export class VaultQueryService extends VaultQueryServiceBase {
         await api.execute(`DROP VIEW IF EXISTS ${view}`);
       }
 
-      const missingOverlayColumns: string[] = [];
-
-      for (const column of ['overlay_source', 'overlay_cache']) {
-        if (!await this.notePropertiesColumnExists(api, column)) missingOverlayColumns.push(`NULL AS ${column}`);
-      }
+      const columns = await api.query("SELECT name FROM pragma_table_info('note_properties')");
+      const names = new Set(columns.map(row => String(row.name).toLowerCase()));
+      const missingOverlayColumns = ['overlay_source', 'overlay_cache']
+        .filter(column => !names.has(column)).map(column => `NULL AS ${column}`);
 
       const overlayColumns = missingOverlayColumns.length ? `, ${missingOverlayColumns.join(', ')}` : '';
 
@@ -322,74 +408,22 @@ export class VaultQueryService extends VaultQueryServiceBase {
     } catch (e) {
       logger.error('Failed to create views', e);
 
-      return { success: false };
+      return { success: false, error: getErrorMessage(e) };
     }
-  }
-
-  // VaultQuery bootstraps note_properties as an EAV view over notes/properties
-  // and later replaces it with the pivoted one-column-per-property view. Do not
-  // detect this by selecting `key`, `value`, and `value_type`: those can also be
-  // legitimate frontmatter property names in the pivoted view.
-  private async isNotePropertiesBootstrapShaped(api: IVaultQueryAPI): Promise<boolean> {
-    try {
-      const rows = await api.query(`
-        SELECT sql
-        FROM sqlite_master
-        WHERE type = 'view' AND name = 'note_properties'
-        LIMIT 1
-      `);
-      const firstRow = rows?.[0] as Record<string, unknown> | undefined;
-      const sql = typeof firstRow?.sql === 'string'
-        ? firstRow.sql
-        : typeof firstRow?.SQL === 'string'
-          ? firstRow.SQL
-          : undefined;
-
-      if (!sql) {
-        return false;
-      }
-
-      const normalizedSql = sql.replace(/\s+/g, ' ').toLowerCase();
-
-      return normalizedSql.includes('from notes n left join properties p')
-        && normalizedSql.includes('p.key')
-        && normalizedSql.includes('p.value')
-        && normalizedSql.includes('p.value_type');
-    } catch {
-      return false;
-    }
-  }
-
-  private async notePropertiesColumnExists(api: IVaultQueryAPI, column: string): Promise<boolean> {
-    try {
-      await api.query(`SELECT ${column} FROM note_properties LIMIT 1`);
-
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private isPlacesViewError(error: unknown): boolean {
-    const message = getErrorMessage(error);
-
-    return /no such (table|view):\s*(?:main\.)?(?:places|places_simple|places_tracks|note_properties)\b/i.test(message);
   }
 
   private async recoverQuerySchema(api: IVaultQueryAPI, error: unknown): Promise<boolean> {
-    const message = getErrorMessage(error);
+    if (!isRecord(error) || typeof error.missingRelation !== 'string') return false;
+    const relation = error.missingRelation;
 
-    if (/no such (table|view):\s*(?:main\.)?other_files\b/i.test(message)) {
-      throw new VaultQueryValidationError('File contents are unavailable in VaultQuery.', [{ type: 'text', title: 'Index file contents', items: ['Enable GPX, FIT and GeoJSON in VaultQuery\'s Index other file content setting, then finish indexing.'] }]);
-    }
-
-    if (/no such (table|view):\s*(?:main\.)?places_files\b/i.test(message)) {
+    if (relation === 'other_files') throw new VaultQueryValidationError(getErrorMessage(error), []);
+    if (relation === 'places_files') {
       await this.ensureFilesView(api);
 
       return true;
     }
 
-    if (!this.isPlacesViewError(error)) return false;
+    if (!['places', 'places_simple', 'places_tracks', 'note_properties'].includes(relation)) return false;
     this.schemaResult = await this.tryCreateSchema(api);
     if (this.schemaResult.frontmatterIndexingDisabled) throw frontmatterIndexingDisabledError();
     if (!this.schemaResult.success) throw new VaultQueryPreparingError(this.schemaResult.error ?? VAULTQUERY_DATABASE_PREPARING_MESSAGE);
@@ -397,12 +431,12 @@ export class VaultQueryService extends VaultQueryServiceBase {
     return true;
   }
 
-  private getCacheKey(sql: string, sourcePath?: string): string {
-    return JSON.stringify([sql, sourcePath ?? '']);
+  private getCacheKey(sql: string, sourcePath?: string, parameter?: Record<string, unknown>, vector?: QueryConversionProgress['vector'], markerIconRules?: readonly string[]): string {
+    return JSON.stringify([sql, sourcePath ?? '', parameter, vector, markerIconRules]);
   }
 
   private trimQueryCache(): void {
-    if (this.cacheExpiry) this.cacheExpiry.window.clearTimeout(this.cacheExpiry.timer);
+    if (this.cacheExpiry !== undefined) window.clearTimeout(this.cacheExpiry);
     this.cacheExpiry = undefined;
     const now = Date.now();
     const completed = [
@@ -428,9 +462,7 @@ export class VaultQueryService extends VaultQueryServiceBase {
     }
 
     if (Number.isFinite(expires)) {
-      const timerWindow = activeWindow;
-
-      this.cacheExpiry = { window: timerWindow, timer: timerWindow.setTimeout(() => this.trimQueryCache(), Math.max(1, expires - now)) };
+      this.cacheExpiry = window.setTimeout(() => this.trimQueryCache(), Math.max(1, expires - now));
     }
 
     for (const key of this.queryScopes.keys()) {
@@ -439,11 +471,18 @@ export class VaultQueryService extends VaultQueryServiceBase {
   }
 
   invalidateCache(sourcePath?: string): void {
-    this.invalidateQueryCaches(key => sourcePath === undefined || (JSON.parse(key) as string[])[1] === sourcePath);
+    this.invalidateQueryCaches(key => sourcePath === undefined || queryCacheKeySourcePath(key) === sourcePath);
   }
 
-  private invalidateQueryCaches(matches: (key: string) => boolean): void {
-    for (const cache of [this.queryCache, this.placeQueries, this.inFlightQueries]) {
+  private invalidateQueryCaches(matches: (key: string) => boolean, retainRows?: 'indexed' | 'provider'): void {
+    for (const [key, entry] of this.placeQueries) {
+      if (!matches(key)) continue;
+      if (retainRows && (entry.bytes === undefined || entry.reusable?.size)) {
+        entry.stale = true;
+        if (retainRows === 'provider') entry.providerOnly = true;
+      } else this.placeQueries.delete(key);
+    }
+    for (const cache of [this.queryCache, this.inFlightQueries]) {
       for (const key of cache.keys()) {
         if (matches(key)) cache.delete(key);
       }
@@ -452,10 +491,11 @@ export class VaultQueryService extends VaultQueryServiceBase {
     this.trimQueryCache();
   }
 
-  private invalidateTables(tables?: readonly string[]): void {
-    if (!tables?.length) { this.invalidateCache();
-
- return; }
+  private invalidateTables(tables?: readonly string[], retainRows?: 'indexed' | 'provider'): void {
+    if (!tables?.length) {
+      this.invalidateQueryCaches(() => true, retainRows);
+      return;
+    }
 
     const changed = relationKeys(tables);
 
@@ -463,7 +503,7 @@ export class VaultQueryService extends VaultQueryServiceBase {
       const reads = this.queryScopes.get(key)?.tables;
 
       return !reads || [...changed].some(table => reads.has(table));
-    });
+    }, retainRows);
   }
 
   private rememberQueryScope(key: string, query: string): void {
@@ -477,12 +517,12 @@ export class VaultQueryService extends VaultQueryServiceBase {
     });
   }
 
-  override async executeQuery(sql: string, sourcePath?: string): Promise<unknown[]> {
+  override async executeQuery(sql: string, sourcePath?: string, scope?: ParameterScope): Promise<unknown[]> {
     sourcePath = sourcePath ? resolveCurrentSourcePath(sourcePath) : undefined;
     const api = await this.ensureQueryReady();
 
     this.trimQueryCache();
-    const cacheKey = this.getCacheKey(sql, sourcePath);
+    const cacheKey = this.getCacheKey(sql, sourcePath, parametersForSql(sql, scope?.values()));
     const cached = this.queryCache.get(cacheKey);
 
     if (cached) return cached.results;
@@ -490,9 +530,9 @@ export class VaultQueryService extends VaultQueryServiceBase {
 
     if (existing) return await existing;
 
-    const execution = this.runQuery(api, sql, sourcePath).then(results => {
+    const execution = this.runQuery(api, sql, sourcePath, scope).then(results => {
       if (this.inFlightQueries.get(cacheKey) === execution && results.length && !api.getIndexingStatus().isIndexing) {
-        this.queryCache.set(cacheKey, { results, timestamp: Date.now(), bytes: queryResultBytes(results) + cacheKey.length * 2 });
+        this.queryCache.set(cacheKey, { results, timestamp: Date.now(), bytes: new QueryByteCounter().count(results) + cacheKey.length * 2 });
         this.trimQueryCache();
       }
 
@@ -515,43 +555,125 @@ export class VaultQueryService extends VaultQueryServiceBase {
     return this.getApi()!;
   }
 
-  private async waitForIndex(api: IVaultQueryAPI): Promise<void> {
+  private async waitForIndex(api: IVaultQueryAPI, onWait?: () => void): Promise<void> {
     if (api.getIndexingStatus().isIndexing) {
-      try {
-        await api.waitForIndexing(INDEX_SETTLE_TIMEOUT_MS);
-      } catch (error) {
-        if (getErrorMessage(error) !== 'Timed out waiting for indexing to complete') throw error;
-        if (api.getIndexingStatus().isIndexing) throw new VaultQueryPreparingError(VAULTQUERY_DATABASE_PREPARING_MESSAGE);
-      }
+      onWait?.();
+
+      await this.waitForReadyIndex(api);
     }
 
     if (api.getIndexingStatus().isIndexing) throw new VaultQueryPreparingError(VAULTQUERY_DATABASE_PREPARING_MESSAGE);
   }
 
-  private async runQuery(api: IVaultQueryAPI, sql: string, sourcePath?: string): Promise<unknown[]> {
+  private async runQuery(api: IVaultQueryAPI, sql: string, sourcePath?: string, scope?: ParameterScope): Promise<unknown[]> {
     await this.waitForIndex(api);
 
+    const read = () => scope ? api.query(sql, sourcePath, { scope }) : api.query(sql, sourcePath);
+
     try {
-      return await api.query(sql, sourcePath);
+      return await read();
     } catch (error) {
-      if (await this.recoverQuerySchema(api, error)) return api.query(sql, sourcePath);
+      if (await this.recoverQuerySchema(api, error)) return read();
 
       throw vaultQuerySqlError(sql, sourcePath, error);
     }
   }
 
-  async extractFromQuery(query: string, sourcePath?: string, progress?: QueryConversionProgress): Promise<VaultQueryPlaceResult> {
-    if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+  async extractVectorQuery(query: string, sourcePath: string, progress?: QueryConversionProgress, scope?: ParameterScope): Promise<VaultQueryPlaceResult> {
+    const path = resolveCurrentSourcePath(sourcePath);
+    const sql = query.trim().replace(/;$/, '');
+
+    if (/\blatitude\b/i.test(sql) && /\blongitude\b/i.test(sql)) {
+      const api = await this.ensureQueryReady();
+      const sample = await this.runQuery(api, `SELECT * FROM (\n${sql}\n) AS q LIMIT 1`, path, scope);
+
+      if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+      const first = sample[0];
+
+      if (isRecord(first) && typeof first.latitude === 'number' && typeof first.longitude === 'number'
+        && !fullMarkerColumns(Object.keys(first)).length
+        && !Object.keys(first).some(k => normalizePropertyName(k) === 'path')) {
+        const [summary] = await this.runQuery(api, `SELECT count(*) AS n,
+          count(*) FILTER (WHERE typeof(q.latitude) IN ('integer', 'real') AND typeof(q.longitude) IN ('integer', 'real')
+            AND q.latitude BETWEEN -${MERCATOR_LIMIT} AND ${MERCATOR_LIMIT} AND q.longitude BETWEEN -180 AND 180) AS eligible,
+          min(q.longitude) AS west, min(q.latitude) AS south,
+          max(q.longitude) AS east, max(q.latitude) AS north FROM (\n${sql}\n) AS q`, path, scope);
+
+        if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+        if (!isRecord(summary)) throw new Error('Query bounds missing.');
+        if (summary.eligible !== summary.n) return this.extractFromQuery(query, path, { ...progress, vector: 'tiles' }, scope);
+        progress?.onSnapshotRead?.();
+        const vectorTiles = new QueryVectorTiles(async (bounds, signal, keys) => {
+          const slice = new WorkSlice();
+          const points = new Map<string, QueryPoint>();
+          let plan: QueryRowPlan | undefined;
+
+          let statement = tileSql(sql, bounds);
+          let processed = 0;
+
+          if (keys && !keys.has('Unknown')) {
+            const names = Object.keys(first).map(key => key.toLowerCase());
+            const columns = ['title', 'name'].filter(key => names.includes(key)).map(key => 'q.' + key);
+
+            if (!columns.length) return [];
+            const column = columns.length === 1 ? columns[0] : 'coalesce(' + columns.join(', ') + ')';
+            const values = Array.from(keys, key => "'" + key.replace(/'/g, "''") + "'");
+
+            statement += ` AND CAST(${column} AS TEXT) IN (${values.join(', ')})`;
+          }
+          for await (const batch of api.iterateQueryBatches(statement, path, { signal, snapshot: true, scope })) {
+            signal.throwIfAborted();
+            for (const raw of batch) {
+              plan ??= new QueryRowPlan(Object.keys(raw));
+              const row = plan.normalize(raw);
+              const point = queryPoint(row, queryName(row.title ?? row.name), queryPlaceId(row), undefined, progress?.markerIconRules);
+
+              if (point) points.set(point.fields.placeId, point);
+              if (++processed % 256 === 0) {
+                const pause = slice.pauseIfNeeded();
+
+                if (pause) await pause;
+                signal.throwIfAborted();
+              }
+            }
+          }
+
+          return [...points.values()];
+        }, Number(summary.n), [Number(summary.west), Number(summary.south), Number(summary.east), Number(summary.north)]);
+
+        return { places: [], errors: [], vectorTiles };
+      }
+    }
+
+    return this.extractFromQuery(query, path, { ...progress, vector: 'tiles' }, scope);
+  }
+
+  async extractFromQuery(query: string, sourcePath?: string, progress?: QueryConversionProgress, scope?: ParameterScope): Promise<VaultQueryPlaceResult> {
+    if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
     sourcePath = sourcePath ? resolveCurrentSourcePath(sourcePath) : undefined;
     this.trimQueryCache();
     const now = Date.now();
-    const key = this.getCacheKey(query, sourcePath);
+
+    const parameters = parametersForSql(query, scope?.values());
+    const key = this.getCacheKey(query, sourcePath, parameters, progress?.vector, progress?.markerIconRules);
+    const template = progress?.viewportQuery ?? (parameters ? query : undefined);
+    const reuseKey = progress?.vector ? undefined : template && this.getCacheKey(template, sourcePath);
     const consumer: QueryConsumer = { progress };
     let entry = this.placeQueries.get(key);
 
-    if (!entry) {
-      const consumers = new Set<QueryConsumer>();
-      const active = (): QueryConsumer[] => {
+    if (!entry || entry.stale || entry.consumers.controller.signal.aborted) {
+      let previous = entry;
+      if (!previous && reuseKey) {
+        for (const candidate of this.placeQueries.values()) {
+          if (candidate.reuseKey === reuseKey && candidate.reusable?.size && !candidate.stale
+            && (!previous || candidate.timestamp >= previous.timestamp)) previous = candidate;
+        }
+      }
+      const reuse = !previous?.reusable && progress?.previousProviderRows
+        ? ConvertedRowReuse.fromActiveRows(progress.previousProviderRows)
+        : new ConvertedRowReuse(previous?.reusable, previous?.providerOnly);
+      const consumers = new SharedConsumers<QueryConsumer>();
+      const active = (): Set<QueryConsumer> => {
         if (this.queriesDisposed) consumers.clear();
 
         for (const item of consumers) {
@@ -561,25 +683,46 @@ export class VaultQueryService extends VaultQueryServiceBase {
           }
         }
 
-        return [...consumers];
+        return consumers;
       };
-      const publish = async (batch: VaultQueryPlaceResult): Promise<void> => {
-        await Promise.all(active().map(async item => {
+      const publish = async (batch: VaultQueryPlaceResult, stream?: object): Promise<void> => {
+        await Promise.all(Array.from(active(), async item => {
           try {
- await item.progress?.onBatch?.({ places: [...batch.places], errors: [...batch.errors] }); 
-}
-          catch (error) {
- item.error = error instanceof Error ? error : new Error(getErrorMessage(error)); consumers.delete(item); 
-}
+            await item.progress?.onBatch?.({ places: [...batch.places], errors: [...batch.errors] }, stream);
+          } catch (error) {
+            item.error = toError(error);
+            consumers.delete(item);
+          }
         }));
       };
-      const result = Promise.resolve().then(() => this.extractQueryBatches(query, sourcePath, {
-        isCanceled: () => active().length === 0,
-        isPriorityPlace: place => active().some(item => item.progress?.isPriorityPlace?.(place)),
-        get onBatch() { return active().some(item => item.progress?.onBatch) ? publish : undefined; },
-      }));
+      const result = Promise.resolve().then(() => this.extractQueryBatches(query, reuse, sourcePath, {
+        signal: consumers.controller.signal,
+        markerIconRules: progress?.markerIconRules,
+        vector: progress?.vector,
+        onSnapshotRead: () => {
+          if (current.providerOnly && !current.invalidatedPaths) {
+            current.stale = false;
+            current.providerOnly = false;
+          }
+          for (const item of active()) item.progress?.onSnapshotRead?.();
+        },
+        onIndexWait: waiting => {
+          if (Boolean(current.waitingForIndex) === waiting) return;
+          current.waitingForIndex = waiting;
+          for (const item of active()) item.progress?.onIndexWait?.(waiting);
+        },
+        isCanceled: () => active().size === 0,
+        isPriorityPlace: place => {
+          for (const item of active()) if (item.progress?.isPriorityPlace?.(place)) return true;
+          return false;
+        },
+        get onBatch() {
+          for (const item of active()) if (item.progress?.onBatch) return publish;
+          return undefined;
+        },
+      }, scope));
 
-      entry = { result, consumers, timestamp: now };
+      entry = { result, consumers, timestamp: now, reuseKey };
       this.placeQueries.set(key, entry);
       this.rememberQueryScope(key, query);
       const current = entry;
@@ -587,73 +730,71 @@ export class VaultQueryService extends VaultQueryServiceBase {
       void result.then(value => {
         if (this.placeQueries.get(key) !== current) return;
         current.timestamp = Date.now();
-        current.bytes = queryResultBytes(value) + key.length * 2
-        if (!value.places.length) this.placeQueries.delete(key);
+        if (current.invalidatedPaths) {
+          for (const path of current.invalidatedPaths) reuse.next.delete(path);
+          current.invalidatedPaths = undefined;
+        }
+        current.reusable = reuse.next;
+        current.bytes = reuse.resultBytes(value) + (key.length + (reuseKey?.length ?? 0)) * 2 + reuse.next.size * 96;
+        if ((!value.places.length && !value.vectorTiles) || (current.stale && !reuse.next.size)) this.placeQueries.delete(key);
         this.trimQueryCache();
       }, () => { if (this.placeQueries.get(key) === current) this.placeQueries.delete(key); this.trimQueryCache(); });
     }
 
-    entry.consumers.add(consumer);
+    const release = entry.consumers.join(consumer, progress?.signal);
 
     try {
+      if (entry.waitingForIndex) progress?.onIndexWait?.(true);
       const result = await entry.result;
 
       if (consumer.error) throw consumer.error;
-      if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+      if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
 
-      return { places: [...result.places], errors: [...result.errors] };
+      return { ...result, places: [...result.places], errors: [...result.errors] };
     } catch (error) {
- throw consumer.error ?? (error instanceof Error ? error : new Error(getErrorMessage(error))); 
-}
-    finally {
- entry.consumers.delete(consumer); 
-}
+      throw consumer.error ?? toError(error);
+    } finally {
+      release();
+    }
   }
 
-  private async extractQueryBatches(query: string, sourcePath?: string, progress?: QueryConversionProgress, schemaRetried = false): Promise<VaultQueryPlaceResult> {
+  private async extractQueryBatches(query: string, reuse: ConvertedRowReuse, sourcePath?: string, progress?: QueryConversionProgress, scope?: ParameterScope, schemaRetried = false): Promise<VaultQueryPlaceResult> {
     try {
       const readinessStarted = Date.now();
-      const api = await this.ensureQueryReady();
+      const readiness = this.ensureQueryReady();
 
-      await this.waitForIndex(api);
-      if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+      if (this.pendingReadiness()) progress?.onIndexWait?.(true);
+      const api = await readiness;
+
+      await this.waitForIndex(api, () => progress?.onIndexWait?.(true));
+      progress?.onIndexWait?.(false);
+      if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
       const readinessMs = Date.now() - readinessStarted;
       const controller = new AbortController();
-      const iterator = api.iterateQueryBatches(query, sourcePath, { signal: controller.signal, snapshot: true });
-      let sqlMs = 0;
+      const snapshotTimings = {};
+      const signal = progress?.signal ? AbortSignal.any([controller.signal, progress.signal]) : controller.signal;
+      const iteration = { signal, snapshot: true, snapshotTimings, onSnapshotRead: progress?.onSnapshotRead, ...(scope && { scope }) };
+      const iterator = api.iterateQueryBatches(query, sourcePath, iteration);
+      let iteratorWaitMs = 0;
       let resultRows = 0;
       const resultBatches = (async function* () {
         try {
           while (true) {
-            if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+            if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
             const started = performance.now();
-            const timerWindow = activeWindow;
-            const timer = progress?.isCanceled ? timerWindow.setInterval(() => {
-              if (progress.isCanceled?.()) controller.abort();
-            }, 50) : undefined;
-            let batch: IteratorResult<unknown[]>;
+            const batch = await iterator.next();
 
-            try {
- batch = await iterator.next(); 
-}
-            finally {
- if (timer !== undefined) timerWindow.clearInterval(timer); 
-}
-
-            sqlMs += performance.now() - started;
+            iteratorWaitMs += performance.now() - started;
             if (batch.done) return;
             resultRows += batch.value.length;
             yield batch.value;
           }
         } finally {
- controller.abort();
-
- await iterator.return?.(); 
-}
+          controller.abort();
+          await iterator.return?.();
+        }
       })();
       const metrics = new OverlayLoadMetrics();
-      const reuseKey = `${sourcePath ?? ''}\u0001${query}`;
-      const reuse = new ConvertedRowReuse(this.convertedRows.get(reuseKey));
       const convertStarted = performance.now();
       let batches = 0;
       let publishMs = 0;
@@ -665,23 +806,23 @@ export class VaultQueryService extends VaultQueryServiceBase {
       let conversionComplete = false;
 
       try {
+        const publish = progress?.onBatch;
+        const stream = {};
         converted = await this.convertResultsToPlaces(resultBatches, metrics, {
+          markerIconRules: progress?.markerIconRules,
+          vector: progress?.vector,
           isCanceled: progress?.isCanceled,
           isPriorityPlace: progress?.isPriorityPlace,
-          onBatch: progress?.onBatch ? async batch => {
+          onBatch: publish ? async batch => {
             const started = performance.now();
 
-            await progress.onBatch!(batch);
+            await publish(batch, stream);
             publishMs += performance.now() - started;
             firstBatchMs ??= performance.now() - convertStarted;
             batches++;
           } : undefined,
         }, reuse);
         conversionComplete = true;
-        this.convertedRows.delete(reuseKey);
-        this.convertedRows.set(reuseKey, reuse.next);
-        while (this.convertedRows.size > MAX_REUSED_RESULTS) this.convertedRows.delete(this.convertedRows.keys().next().value!);
-
         return converted;
       } catch (error) {
         conversionCanceled = error instanceof QueryPreparationCanceled || progress?.isCanceled?.() === true;
@@ -691,22 +832,22 @@ export class VaultQueryService extends VaultQueryServiceBase {
         throw error;
       } finally {
         const convertMs = performance.now() - convertStarted;
-        const mirrorStatus = this.getApi()?.getQueryMirrorStatus?.() ?? { active: false, reason: 'VaultQuery is unavailable' };
+        const mirrorStatus = this.getApi()?.getQueryMirrorStatus?.();
 
         rootLogger.scope('Performance').debug('[Places Performance] vault-query timings', {
-          sourcePath, readinessMs, sqlMs, convertMs,
-          activeMs: convertMs - sqlMs - metrics.yieldMs, yieldMs: metrics.yieldMs, maxRowMs: metrics.maxRowMs,
+          sourcePath, readinessMs, iteratorWaitMs, snapshotTimings, convertMs,
+          activeMs: convertMs - iteratorWaitMs - metrics.yieldMs, yieldMs: metrics.yieldMs, maxRowMs: metrics.maxRowMs,
           batches, publishMs, firstBatchMs,
           rows: resultRows, reusedRows: reuse.reused, places: converted?.places.length ?? 0,
           conversionFailed: !conversionComplete && !conversionCanceled && !queryInvalidated, conversionCanceled, queryInvalidated,
           ...(cancellationReason ? { cancellationReason } : {}),
           counts: metrics.counts, phaseMs: metrics.phaseMs, phaseFailures: metrics.phaseFailures,
-          sqlOffThread: mirrorStatus.active, conversionThread: 'main', overlayCache: overlayDecodeCacheStats(),
-          ...(mirrorStatus.reason ? { mirrorReason: mirrorStatus.reason } : {}),
+          sqlOffThread: mirrorStatus?.active, conversionThread: 'main', overlayCache: overlayDecodeCacheStats(),
+          ...(mirrorStatus?.reason ? { mirrorReason: mirrorStatus.reason } : {}),
         });
       }
     } catch (error) {
-      if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+      if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
       if (error instanceof Error && error.name === 'QueryIterationInvalidatedError') throw new VaultQueryPreparingError('The index changed while loading places. Waiting to reload.');
 
       if (Utilities.isVaultQueryUnavailableError(error) || error instanceof VaultQueryValidationError || error instanceof VaultQueryPreparingError || error instanceof QueryPreparationCanceled) {
@@ -715,25 +856,14 @@ export class VaultQueryService extends VaultQueryServiceBase {
 
       const api = this.getApi();
 
-      if (!schemaRetried && api && await this.recoverQuerySchema(api, error)) return this.extractQueryBatches(query, sourcePath, progress, true);
+      if (!schemaRetried && api && await this.recoverQuerySchema(api, error)) {
+        reuse.reset();
+
+        return this.extractQueryBatches(query, reuse, sourcePath, progress, scope, true);
+      }
 
       throw vaultQuerySqlError(query, sourcePath, error);
     }
-  }
-
-  private normalizeRow(rawRow: unknown): Record<string, unknown> {
-    const row = rawRow as Record<string, unknown>;
-    const normalized: Record<string, unknown> = {};
-
-    for (const [key, value] of Object.entries(row)) {
-      const columnKey = key.replace(/:\d+$/, '');
-      const optionPath = columnKey.match(/^(popup\.content(?:\.\d+)?\.options\.)(.+)$/i);
-      const normalKey = optionPath ? optionPath[1].toLowerCase() + optionPath[2] : columnKey.toLowerCase();
-
-      if (!(normalKey in normalized) || normalized[normalKey] == null) normalized[normalKey] = value;
-    }
-
-    return normalized;
   }
 
   private validateColumns(results: Record<string, unknown>[]): void {
@@ -760,7 +890,7 @@ export class VaultQueryService extends VaultQueryServiceBase {
             title: 'Optional columns',
             items: [
               'title - marker label (defaults to filename)',
-              'icon - marker icon (defaults to 📍 when omitted)',
+              'icon - marker icon (uses the default marker icon when omitted)',
               'path - identifies the source and links to it; file contents must be returned in Overlay Source',
               '"Overlay Source" - original overlay text or bytes (including GPX, FIT and GeoJSON); compressed text is also supported',
               '"Overlay Cache" - precomputed GeoJSON for faster rendering',
@@ -778,41 +908,53 @@ export class VaultQueryService extends VaultQueryServiceBase {
     }
   }
 
-  private async convertResultsToPlaces(results: AsyncIterable<unknown[]>, metrics: OverlayLoadMetrics, progress: QueryConversionProgress | undefined, reuse: ConvertedRowReuse): Promise<VaultQueryPlaceResult> {
+  private async convertResultsToPlaces(results: AsyncIterable<QueryResult[]>, metrics: OverlayLoadMetrics, progress: QueryConversionProgress | undefined, reuse: ConvertedRowReuse): Promise<VaultQueryPlaceResult> {
     const places: MapPlace[] = [];
     const errors: VaultQueryPlaceResult['errors'] = [];
+    const vectorTiles = progress?.vector === 'tiles' ? new QueryVectorTiles() : undefined;
 
     const WORK_BUDGET_MS = 8;
-    let budgetStarted = performance.now();
+    let budgetStarted: number | undefined;
     let processed = 0;
     let submitted = 0;
-    let submittedAt = performance.now();
+    let preview: MapPlace[] | undefined;
+    let submittedAt: number | undefined;
     let submittedChars = 0;
     let conversionSinceSubmission = 0;
     let publicationDelayMs = 50;
     let conversionBudgetMs = 100;
     let decodedBudgetChars = 2 * 1024 * 1024;
+    let hasGpx = false;
     let hasTrack = false;
     let submittedTrack = false;
     let hasPriorityTrack = false;
     let submittedPriorityTrack = false;
+    let plan: QueryRowPlan | undefined;
 
     for await (const batch of results) {
-      budgetStarted = performance.now();
+      if (!batch.length) continue;
+      budgetStarted ??= performance.now();
+      submittedAt ??= budgetStarted;
 
       for (const rawRow of batch) {
-        if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+        if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
         const elapsedSinceSubmission = performance.now() - submittedAt;
         const firstPriorityTrack = hasPriorityTrack && !submittedPriorityTrack;
 
-        if (progress?.onBatch && places.length > submitted
-          && ((elapsedSinceSubmission >= publicationDelayMs || conversionSinceSubmission >= conversionBudgetMs)
+        const allowPreview = !hasGpx || (places.length > 1 &&
+          (!submittedTrack || firstPriorityTrack || elapsedSinceSubmission >= GPX_PREVIEW_INTERVAL_MS));
+        const previewPoints = vectorTiles && !preview && !submitted && vectorTiles.pointCount >= FIRST_QUERY_PREVIEW_ROWS
+          && elapsedSinceSubmission >= publicationDelayMs;
+        if (allowPreview && progress?.onBatch && (previewPoints || places.length > submitted)
+          && ((submitted === 0 && (places.length >= FIRST_QUERY_PREVIEW_ROWS || hasGpx))
+            || elapsedSinceSubmission >= publicationDelayMs || conversionSinceSubmission >= conversionBudgetMs
             || (hasTrack && !submittedTrack && elapsedSinceSubmission >= 50)
             || (firstPriorityTrack && elapsedSinceSubmission >= 50)
             || metrics.counts.decodedChars + metrics.counts.binaryBytes - submittedChars >= decodedBudgetChars)) {
           const submittedStarted = performance.now();
 
-          await progress.onBatch({ places: [...places], errors: [...errors] });
+          if (previewPoints) preview = vectorTiles.preview(FIRST_QUERY_PREVIEW_ROWS);
+          await progress.onBatch({ places: preview ? [...preview, ...places] : places, errors });
           const publicationMs = performance.now() - submittedStarted;
 
           publicationDelayMs = Math.min(1000, Math.max(publicationDelayMs * (firstPriorityTrack ? 4 : 2), publicationMs * 2));
@@ -842,21 +984,27 @@ export class VaultQueryService extends VaultQueryServiceBase {
           budgetStarted = performance.now();
           metrics.yieldMs += budgetStarted - yieldedAt;
           metrics.counts.yields++;
-          if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+          if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
         }
 
         const rowStarted = performance.now();
 
         metrics.counts.processedRows++;
-        const row = metrics.measure('normalize', () => this.normalizeRow(rawRow));
+        const keys = Object.keys(rawRow);
 
-        if (processed++ === 0) this.validateColumns([row]);
-        const reusedPath = typeof row.path === 'string' && row.path.trim() ? row.path : undefined;
-        const previous = reuse.take(reusedPath, row);
+        if (!plan?.matches(keys)) plan = new QueryRowPlan(keys, !!progress?.vector);
+        const current = plan;
+        const row = metrics.measure('normalize', () => current.normalize(rawRow));
+
+        if (processed++ === 0 && !(vectorTiles && 'latitude' in row && 'longitude' in row)) this.validateColumns([row]);
+        const path = typeof row.path === 'string' && row.path.trim() ? row.path : undefined;
+        const placeId = path && !progress?.vector ? undefined : queryPlaceId(row);
+        const identity = providerKey(placeId) ?? path;
+        const previous = reuse.take(identity, row);
 
         if (previous) {
           places.push(previous);
-          reuse.record(reusedPath, previous);
+          reuse.record(identity, previous);
           const rowMs = performance.now() - rowStarted;
 
           conversionSinceSubmission += rowMs;
@@ -865,14 +1013,25 @@ export class VaultQueryService extends VaultQueryServiceBase {
         }
 
         try {
-          const path = reusedPath;
-          const name = this.extractName(row.title ?? row.name, path);
-          const tags: unknown = row.note_tags ?? row.tags;
-          const metadata: Record<string, unknown> = path ? { sourceFile: path } : {};
-
-          Object.assign(metadata, row);
+          const name = queryName(row.title ?? row.name, path);
           const noteProperties = path ? this.app.metadataCache?.getCache(path)?.frontmatter : undefined;
-          const place = metrics.measure('place', () => createMapPlaceFromProperties({ properties: row, queryRow: row, noteProperties, name, filePath: path, tags: normalizeFrontmatterTags(tags), metadata, metrics }));
+
+          if (vectorTiles && !current.requiresFullMarker(row, noteProperties)) {
+            const point = queryPoint(row, name, placeId ?? path, noteProperties, progress?.markerIconRules);
+
+            if (point) {
+              point.precedingMarkers = places.length;
+              vectorTiles.add(point);
+              continue;
+            }
+          }
+          const xml = path && /\.gpx$/i.test(path) ? readNormalizedProperty(row, 'overlay source') : undefined;
+          const standaloneGpx = path && typeof xml === 'string' && !readNormalizedProperty(row, 'overlay cache');
+          const gpxCache = standaloneGpx ? await lookupStandaloneGpx(path, xml) : undefined;
+          if (standaloneGpx && progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+          const place = metrics.measure('place', () => createQueryMarker(row, {
+            queryPlan: current.placePlan, gpxCache, noteProperties, name, filePath: path, id: placeId, metrics,
+          }));
 
           if (!place) {
             metrics.counts.skippedRows++;
@@ -881,10 +1040,12 @@ export class VaultQueryService extends VaultQueryServiceBase {
           }
 
           places.push(place);
-          reuse.record(path, place);
+          reuse.record(identity, place);
+          hasGpx ||= Boolean(standaloneGpx && place.overlay?.geojson);
           hasTrack ||= Boolean(place.overlay?.geojson);
           if (place.overlay?.geojson && !hasPriorityTrack) hasPriorityTrack = progress?.isPriorityPlace?.(place) === true;
         } catch (error) {
+          if (error instanceof QueryPreparationCanceled) throw error;
           metrics.counts.rowFailures++;
           errors.push({
             path: scalarToString(row.path ?? row.title) || `Query row ${processed}`,
@@ -899,135 +1060,48 @@ export class VaultQueryService extends VaultQueryServiceBase {
       }
     }
 
-    if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+    if (progress?.signal?.aborted || progress?.isCanceled?.()) throw new QueryPreparationCanceled();
 
-    return { places, errors };
+    return vectorTiles ? { places, errors, vectorTiles } : { places, errors };
   }
 
-  private extractName(title: unknown, path?: string): string {
-    if (title) {
-      return scalarToString(title, 'Unknown');
-    }
+  private notifyFileIndexed(paths: readonly string[], tables: readonly string[] | undefined): void {
+    this.invalidateTables(tables, 'indexed');
 
-    if (!path) {
-      return 'Unknown';
-    }
+    for (const entry of this.placeQueries.values()) {
+      if (entry.bytes === undefined && entry.stale) {
+        const changed = entry.invalidatedPaths ??= new Set<string>();
 
-    return getFileNameWithoutExtension(path, 'Unknown', /\.[^/.]+$/);
-  }
-
-  private subscribeToFileIndexedEvents(): void {
-    if (this.cacheInvalidationRef) return;
-
-    const api = this.getApi();
-
-    if (!api) return;
-
-    try {
-      this.cacheInvalidationRef = api.on('files-indexed', (event: FilesIndexedEvent) => {
-        this.notifyFileIndexed(event.paths, event.source ?? 'note');
-      });
-
-      return;
-    } catch (error) {
-      logger.debug('VaultQuery has no batched index event; using the per-path event', { error });
-    }
-
-    this.cacheInvalidationRef = api.on('file-indexed', (event: FileIndexedEvent) => {
-      this.notifyFileIndexed([event.path], event.source ?? 'note');
-    });
-  }
-
-  private notifyFileIndexed(paths: readonly string[], source: FileIndexedSource): void {
-    this.invalidateTables(source === 'note' ? undefined
-      : [...new Set(paths.flatMap(path => tablesForIndexedFile(source, path) ?? []))]);
-
-    for (const byPath of this.convertedRows.values()) {
-      for (const path of paths) byPath.delete(path);
-    }
-
-    for (const callback of this.fileIndexedCallbacks) {
-      try {
-        callback(paths, source);
-      } catch (error) {
-        logger.error('Error in file-indexed callback', error);
+        for (const path of paths) changed.add(path);
+      } else if (entry.reusable) {
+        for (const path of paths) entry.reusable.delete(path);
       }
     }
-  }
 
-  // Deletions mirror file-indexed: invalidate the query cache first, then notify: refresh callbacks re-query fresh data.
-  private subscribeToFileRemovedEvents(): void {
-    if (this.fileRemovedRef) return;
-
-    const api = this.getApi();
-
-    if (!api) return;
-
-    this.fileRemovedRef = api.on('file-removed', (event: FileRemovedEvent) => {
-      this.invalidateCache();
-
-      for (const callback of this.fileRemovedCallbacks) {
-        try {
-          callback(event.path);
-        } catch (error) {
-          logger.error('Error in file-removed callback', error);
-        }
-      }
-    });
-  }
-
-  private subscribeToVaultIndexedEvents(): void {
-    if (this.vaultIndexedRef) return;
-
-    const api = this.getApi();
-
-    if (!api) return;
-
-    this.vaultIndexedRef = api.on('vault-indexed', () => {
-      this.invalidateCache();
-
-      for (const callback of this.vaultIndexedCallbacks) {
-        try {
-          callback();
-        } catch (error) {
-          logger.error('Error in vault-indexed callback', error);
-        }
-      }
-    });
-  }
-
-  private subscribeToProviderTablesChangedEvents(): void {
-    if (this.providerTablesChangedRef) return;
-
-    const api = this.getApi();
-
-    if (!api) return;
-
-    this.providerTablesChangedRef = api.on('provider-tables-changed', (event: ProviderTablesChangedEvent) => {
-      this.invalidateTables(event.tables);
-
-      logger.debug('Provider tables changed', {
-        providerId: event.providerId,
-        definitionId: event.definitionId,
-        tables: event.tables,
-      });
-
-      for (const callback of this.providerTablesChangedCallbacks) {
-        try {
-          callback(event.tables ?? []);
-        } catch (error) {
-          logger.error('Error in provider-tables-changed callback', error);
-        }
-      }
-    });
+    this.refresh?.onFilesIndexed(paths, tables);
   }
 
   async resolveQueryRelations(query: string): Promise<{ relations: string[]; complete: boolean } | null> {
-    const api = this.getApi();
+    const existing = this.relationLookups.get(query);
 
-    if (!api || typeof api.getQueryRelations !== 'function') return null;
+    if (existing) return existing;
+    const lookup = this.lookupRelations(query);
 
+    this.relationLookups.set(query, lookup);
     try {
+      return await lookup;
+    } finally {
+      this.relationLookups.delete(query);
+    }
+  }
+
+  private async lookupRelations(query: string): Promise<{ relations: string[]; complete: boolean } | null> {
+    try {
+      if (!this.getApi()) await this.ensureReady();
+      const api = this.getApi();
+
+      if (!api) return null;
+
       return await api.getQueryRelations(query);
     } catch (error) {
       logger.debug('Could not resolve query relations', { error });
@@ -1036,52 +1110,11 @@ export class VaultQueryService extends VaultQueryServiceBase {
     }
   }
 
-  onFileIndexed(callback: (paths: readonly string[], source: FileIndexedSource) => void): () => void {
-    this.fileIndexedCallbacks.add(callback);
-
-    this.subscribeToFileIndexedEvents();
-
-    return () => {
-      this.fileIndexedCallbacks.delete(callback);
-    };
-  }
-
-  // Register a callback for file-removed events (a deleted note dropped from the index). Same cache-first ordering and pre-init queueing as onFileIndexed.
-  onFileRemoved(callback: (path: string) => void): () => void {
-    this.fileRemovedCallbacks.add(callback);
-    this.subscribeToFileRemovedEvents();
-
-    return () => {
-      this.fileRemovedCallbacks.delete(callback);
-    };
-  }
-
-  onVaultIndexed(callback: () => void): () => void {
-    this.vaultIndexedCallbacks.add(callback);
-    this.subscribeToVaultIndexedEvents();
-
-    return () => {
-      this.vaultIndexedCallbacks.delete(callback);
-    };
-  }
-
-  onProviderTablesChanged(callback: (tables: readonly string[]) => void): () => void {
-    this.providerTablesChangedCallbacks.add(callback);
-    this.subscribeToProviderTablesChangedEvents();
-
-    return () => {
-      this.providerTablesChangedCallbacks.delete(callback);
-    };
-  }
-
   override cleanup(): void {
     this.queriesDisposed = true;
-    this.onDatabaseLost();
-    this.fileIndexedCallbacks.clear();
-    this.fileRemovedCallbacks.clear();
-    this.vaultIndexedCallbacks.clear();
-    this.providerTablesChangedCallbacks.clear();
-    for (const entry of this.placeQueries.values()) entry.consumers.clear();
+    this.unsubscribeFromRefreshEvents();
+    this.refresh = undefined;
+    for (const entry of this.placeQueries.values()) entry.consumers.controller.abort();
     this.invalidateCache();
 
     super.cleanup();

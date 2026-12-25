@@ -1,15 +1,15 @@
-import { App, Notice, TFile } from "obsidian";
+import type { TFile } from "obsidian";
 import { getErrorMessage, renderErrorWithHelp, logger as rootLogger } from "places-shared/utils";
 import type { TrackData } from 'places-shared/geo';
+import { trackNoteFields } from 'places/core';
+import PlacesPlugin from "../main";
 import type { TrackDataService } from "../services/TrackDataService";
 
 const logger = rootLogger.scope("TrackActionBar");
 
 export interface TrackActionBarOptions {
-  app: App;
   container: HTMLElement;
   trackDataService: TrackDataService;
-  // Path of the note the block is rendered in - the export note is created alongside it.
   sourcePath: string;
   // Source track note to replace, or null when the track isn't a markdown note (replace disabled).
   targetFile: TFile | null;
@@ -24,9 +24,8 @@ export interface TrackActionBarOptions {
   exportName: string;
 }
 
-// Both actions produce identical data via TrackDataService (GeoJSON overlay frontmatter).
 export function renderTrackActionBar(options: TrackActionBarOptions): void {
-  const { app, container, trackDataService, sourcePath, targetFile, trackData } = options;
+  const { container, trackDataService, sourcePath, targetFile, trackData } = options;
   const actions = container.createDiv({ cls: "places-track-action-bar" });
   const status = container.createDiv({ cls: "places-track-action-status" });
 
@@ -54,21 +53,14 @@ export function renderTrackActionBar(options: TrackActionBarOptions): void {
   const exportButton = actions.createEl("button", { cls: "places-button", text: "Export to new note" });
 
   exportButton.addEventListener("click", () => {
-    void withBusy(exportButton, async () => {
-      status.empty();
-
-      try {
-        const file = await trackDataService.createTrackNote(trackData, { sourcePath, name: options.exportName });
-
-        setSuccess(status, `Created track note "${file.basename}".`);
-        new Notice(`Created track note: ${file.path}`);
-
-        await app.workspace.getLeaf().openFile(file);
-      } catch (error) {
-        logger.error("Track export failed", error);
-        renderErrorWithHelp(status, { icon: "⚠️", title: "Failed to export track", message: getErrorMessage(error) });
-      }
-    });
+    void withBusy(exportButton, () => PlacesPlugin.placeNoteHost.createNote({
+      kind: 'track',
+      name: options.exportName,
+      sourcePath,
+      source: { format: 'geojson', content: JSON.stringify(trackDataService.trackDataToGeoJson(trackData)) },
+      metrics: trackNoteFields(trackData),
+      waypointCount: trackData.waypoints.length,
+    }));
   });
 }
 

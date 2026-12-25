@@ -1,24 +1,14 @@
 import { sleep } from "places-shared/worker-safe";
 
-export interface LoopYieldControllerOptions {
-  batchSize: number;
-  maxIntervalMs?: number;
-}
-
 export class LoopYieldController {
   private lastYield = Date.now();
   private yieldCount = 0;
   private yieldMs = 0;
 
-  constructor(private readonly options: LoopYieldControllerOptions) {}
+  constructor(private readonly maxIntervalMs: number) {}
 
-  async yieldIfNeeded(iteration: number, now: number = Date.now()): Promise<void> {
-    const reachedBatch = iteration % this.options.batchSize === 0;
-    const reachedInterval = this.options.maxIntervalMs !== undefined && now - this.lastYield >= this.options.maxIntervalMs;
-
-    if (!reachedBatch && !reachedInterval) {
-      return;
-    }
+  async yieldIfNeeded(): Promise<void> {
+    if (Date.now() - this.lastYield < this.maxIntervalMs) return;
 
     const started = Date.now();
 

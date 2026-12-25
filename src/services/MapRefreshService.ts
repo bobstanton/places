@@ -1,9 +1,14 @@
 import { VaultQueryPreparingError } from "./VaultQueryServiceBase";
 import { logger } from "places-shared/utils";
-import { migrateQueryParameterSourcePath } from "./QueryParameterState";
+import { migrateSourcePathState } from "./SharedSelectionStore";
 import { resolveCurrentSourcePath } from "./SourcePathRenames";
-import { queryReadsTables, relationKeys, tablesForIndexedFile } from "./QueryTableScope";
-import type { FileIndexedSource } from "vaultquery/api";
+import { queryReadsTables, relationKeys } from "./QueryTableScope";
+
+export const SINGLE_EDIT_DELAY_MS = 40;
+
+export function mapIsHidden(container: HTMLElement): boolean {
+  return container.checkVisibility?.() === false;
+}
 
 export interface MapRefreshOptions {
   manual?: boolean;
@@ -20,24 +25,41 @@ export type QueryRelationResolver = (query: string) => Promise<{ relations: stri
 export interface MapRefreshRegistration {
   sourcePath: string;
   refresh: MapRefreshHandler;
+  optionQueries?: readonly string[];
+  refreshOptions?: (queries: ReadonlySet<string>) => Promise<void> | undefined;
   usesVaultQuery: boolean;
   query?: string;
+  calendarMonth?: () => number | undefined;
   usesDataview: boolean;
   usesSelfReferencingPlaceholders?: boolean;
   dependencyPaths?: Iterable<string>;
 }
 
+interface TrackedOptionQuery {
+  query: string;
+  resolvedTables?: ReadonlySet<string>;
+  dirty: boolean;
+}
+
 interface TrackedMap {
+  providerRetry?: number;
+  recentIndexing: number[];
+  indexChurnDebounceMs: number;
+  lastRefreshCostMs: number;
   container: HTMLElement;
   sourcePath: string;
   refresh: MapRefreshHandler;
   usesVaultQuery: boolean;
   query?: string;
   resolvedTables?: ReadonlySet<string>;
+  optionQueries: TrackedOptionQuery[];
+  refreshOptions?: MapRefreshRegistration['refreshOptions'];
+  calendarMonth?: () => number | undefined;
   usesDataview: boolean;
   usesSelfReferencingPlaceholders: boolean;
   dependencyPaths: Set<string>;
   needsRefreshOnReconnect: boolean;
+  deferredOptions?: MapRefreshOptions;
 }
 
 export interface RefreshableBlockEntry {
@@ -45,19 +67,16 @@ export interface RefreshableBlockEntry {
   autoRefresh?: boolean;
   shouldAutoRefresh?: (changedPath?: string) => boolean;
   sourcePath?: string;
-  usesParameters?: boolean;
   query?: string | null;
 }
 
 export interface BlockFileChange {
   path: string;
-  source?: FileIndexedSource;
+  tables?: readonly string[];
 }
 
 export interface RefreshAllBlocksOptions {
   force?: boolean;
-  changedPath?: string;
-  changedPaths?: string[];
   fileChanges?: BlockFileChange[];
 }
 
@@ -73,29 +92,28 @@ export class MapRefreshService {
   private static instance: MapRefreshService | null = null;
   private queryRelationResolver?: QueryRelationResolver;
   private trackedMaps: Map<HTMLElement, TrackedMap> = new Map();
-  private reconnectObservers = new Map<HTMLElement, IntersectionObserver>();
+  private reconnectObservers = new Map<HTMLElement, IntersectionObserver | ResizeObserver>();
   private trackedBlocks: Map<HTMLElement, RefreshableBlockEntry & { registration: RefreshableBlockRegistration; resolvedTables?: ReadonlySet<string> }> = new Map();
   private blockRefreshWork = new Map<HTMLElement, { pending: boolean; promise: Promise<void> }>();
   private containerRefreshWork = new Map<HTMLElement, MapRefreshWork>();
   private refreshDebounceTimer: number | null = null;
   private refreshWorkInFlight = false;
-  private pendingRefreshContainers: Set<HTMLElement> = new Set();
+  private readonly pendingRefreshContainers = new Map<HTMLElement, { since: number; due: number; indexedTables?: Set<string> }>();
+  private unmatchedIndexEvents = 0;
+  private unmatchedIndexFiles = 0;
+  private unmatchedLogTimer: number | null = null;
   private dataChangeListeners: Set<(change: MapDataChange) => void> = new Set();
   private static readonly DATA_REFRESH_DEBOUNCE_MS = 200;
   private static readonly INDEX_REFRESH_DEBOUNCE_MS = 750;
   private static readonly INDEX_CHURN_MAX_DEBOUNCE_MS = 60000;
   private static readonly CHURN_FAST_RETRY_MAX_MS = 1500;
   private static readonly CHURN_BACKOFF_COST_FACTOR = 2;
-  private indexChurnDebounceMs = 0;
   private static readonly BULK_INDEX_FILE_COUNT = 128;
   private static readonly BULK_INDEX_WINDOW_MS = 30000;
   private static readonly BULK_INDEX_REFRESH_DEBOUNCE_MS = 5000;
   private static readonly BULK_INDEX_REFRESH_COST_FACTOR = 9;
   private static readonly BULK_INDEX_MAX_DEBOUNCE_MS = 30000;
-  private lastRefreshCostMs = 0;
   private static readonly REFRESH_MAX_WAIT_MS = 15000;
-  private recentIndexing: Array<{ at: number; count: number }> = [];
-  private pendingSince: number | null = null;
   private static readonly SOURCE_MODIFIED_REFRESH_DEBOUNCE_MS = 600;
   private static readonly RECONNECT_REFRESH_DEBOUNCE_MS = 150;
 
@@ -114,9 +132,35 @@ export class MapRefreshService {
     if (resolver) this.resolveTrackedQueries();
   }
 
+  resolvedTablesFor(query: string): ReadonlySet<string> | undefined {
+    for (const tracked of this.trackedMaps.values()) {
+      if (tracked.query === query && tracked.resolvedTables) return tracked.resolvedTables;
+      const option = tracked.optionQueries.find(candidate => candidate.query === query && candidate.resolvedTables);
+
+      if (option) return option.resolvedTables;
+    }
+
+    return undefined;
+  }
+
+  trackPreparationQueries(queries: string[]): (tables: readonly string[]) => boolean {
+    const resolver = this.queryRelationResolver;
+    const tracked = [...new Set(queries)].map(query => ({ query, resolvedTables: this.resolvedTablesFor(query) }));
+
+    for (const entry of tracked) this.resolveTrackedQuery(entry);
+
+    return tables => tracked.some(entry => resolver !== this.queryRelationResolver
+      || queryReadsTables(tables, entry.resolvedTables ?? this.resolvedTablesFor(entry.query)));
+  }
+
   private resolveTrackedQueries(): void {
-    for (const tracked of this.trackedMaps.values()) this.resolveTrackedQuery(tracked);
+    for (const tracked of this.trackedMaps.values()) this.resolveMapQueries(tracked);
     for (const tracked of this.trackedBlocks.values()) this.resolveTrackedQuery(tracked);
+  }
+
+  private resolveMapQueries(tracked: TrackedMap): void {
+    this.resolveTrackedQuery(tracked);
+    for (const option of tracked.optionQueries) this.resolveTrackedQuery(option);
   }
 
   private resolveTrackedQuery(tracked: { query?: string | null; resolvedTables?: ReadonlySet<string> }): void {
@@ -127,14 +171,21 @@ export class MapRefreshService {
 
     void resolver(query)
       .then(resolved => {
-        if (!resolved?.complete || tracked.query !== query) return;
+        if (resolver !== this.queryRelationResolver || !resolved?.complete || tracked.query !== query) return;
         tracked.resolvedTables = relationKeys(resolved.relations);
       })
       .catch((error: unknown) => logger.debug('map query relations unresolved; refreshing on every index change', { error }));
   }
 
+  private clearProviderRetry(tracked?: TrackedMap): void {
+    if (tracked?.providerRetry === undefined) return;
+    window.clearTimeout(tracked.providerRetry);
+    tracked.providerRetry = undefined;
+  }
+
   registerMap(container: HTMLElement, registration: MapRefreshRegistration): void {
     this.stopReconnectWatch(container);
+    this.clearProviderRetry(this.trackedMaps.get(container));
     this.containerRefreshWork.get(container)?.cancelRetry?.();
     this.trackedMaps.set(container, {
       container,
@@ -142,13 +193,19 @@ export class MapRefreshService {
       refresh: registration.refresh,
       usesVaultQuery: registration.usesVaultQuery,
       query: registration.query,
+      optionQueries: (registration.optionQueries ?? []).map(query => ({ query, dirty: false })),
+      refreshOptions: registration.refreshOptions,
+      calendarMonth: registration.calendarMonth,
       usesDataview: registration.usesDataview,
       usesSelfReferencingPlaceholders: registration.usesSelfReferencingPlaceholders ?? false,
       dependencyPaths: new Set(registration.dependencyPaths ?? []),
+      recentIndexing: [],
+      indexChurnDebounceMs: 0,
+      lastRefreshCostMs: 0,
       needsRefreshOnReconnect: false
     });
 
-    this.resolveTrackedQuery(this.trackedMaps.get(container)!);
+    this.resolveMapQueries(this.trackedMaps.get(container)!);
   }
 
   updateMapDependencies(container: HTMLElement, dependencyPaths: Iterable<string>): void {
@@ -161,23 +218,25 @@ export class MapRefreshService {
     tracked.dependencyPaths = new Set(dependencyPaths);
   }
 
-  queueContainerRefresh(container: HTMLElement): void {
+  queueContainerRefresh(container: HTMLElement, refreshOptions = false): void {
     const tracked = this.trackedMaps.get(container);
 
     if (!tracked) return;
+    if (refreshOptions) for (const option of tracked.optionQueries) option.dirty = true;
 
-    if (!this.isContainerConnected(container)) {
+    if (!this.canRefresh(container)) {
       this.deferUntilReconnect(tracked);
 
       return;
     }
 
-    this.pendingRefreshContainers.add(container);
+    this.enqueue(container);
     this.schedulePendingWork();
   }
 
   unregisterMap(container: HTMLElement): void {
     this.stopReconnectWatch(container);
+    this.clearProviderRetry(this.trackedMaps.get(container));
     this.containerRefreshWork.get(container)?.cancelRetry?.();
     this.containerRefreshWork.delete(container);
     this.trackedMaps.delete(container);
@@ -209,30 +268,9 @@ export class MapRefreshService {
     }
   }
 
-  refreshParameterConsumers(sourcePath: string): void {
-    sourcePath = resolveCurrentSourcePath(sourcePath);
-    this.queueRefreshes(tracked => resolveCurrentSourcePath(tracked.sourcePath) === sourcePath, 'note-parameters-changed');
-
-    for (const [container, entry] of Array.from(this.trackedBlocks.entries())) {
-      if (!container.isConnected) {
-        this.trackedBlocks.delete(container);
-        continue;
-      }
-
-      if (!entry.sourcePath || resolveCurrentSourcePath(entry.sourcePath) !== sourcePath || !entry.usesParameters) {
-        continue;
-      }
-
-      void this.runBlockRefresh(container).catch(error => logger.error('Parameter consumer refresh failed', error));
-    }
-  }
-
   async refreshAllBlocks(options: RefreshAllBlocksOptions = {}): Promise<void> {
     const promises: Promise<void>[] = [];
-    const changes: BlockFileChange[] = [
-      ...(options.fileChanges ?? []),
-      ...(options.changedPaths ?? (options.changedPath ? [options.changedPath] : [])).map(path => ({ path })),
-    ];
+    const changes = options.fileChanges ?? [];
 
     for (const [container, entry] of Array.from(this.trackedBlocks.entries())) {
       if (!container.isConnected) {
@@ -247,14 +285,12 @@ export class MapRefreshService {
       if (!options.force) {
         const shouldRefresh = changes.length === 0
           ? entry.shouldAutoRefresh?.() ?? true
-          : changes.some(({ path, source }) => {
+          : changes.some(({ path, tables }) => {
             if (entry.shouldAutoRefresh && !entry.shouldAutoRefresh(path)) return false;
-            const tables = source ? tablesForIndexedFile(source, path) : null;
-
             if (!tables || entry.query === undefined) return true;
             if (entry.sourcePath && path === resolveCurrentSourcePath(entry.sourcePath)) return true;
 
-            return entry.query !== null && queryReadsTables(entry.query, tables, entry.resolvedTables);
+            return entry.query !== null && queryReadsTables(tables, entry.resolvedTables);
           });
 
         if (!shouldRefresh) {
@@ -361,9 +397,14 @@ export class MapRefreshService {
   }
 
   async refreshContainerNow(container: HTMLElement, options: MapRefreshOptions = { manual: true }): Promise<boolean> {
-    this.notifyDataChanged();
+    if (!options.parameters || options.manual) this.notifyDataChanged();
 
-    if (!this.trackedMaps.has(container) || !this.isContainerConnected(container)) {
+    const tracked = this.trackedMaps.get(container);
+
+    if (!tracked) return false;
+    if (!this.canRefresh(container)) {
+      this.deferUntilReconnect(tracked, options);
+
       return false;
     }
 
@@ -390,29 +431,47 @@ export class MapRefreshService {
       let retries = 0;
 
       try {
-        while (next && this.isContainerConnected(container) && this.containerRefreshWork.get(container) === work) {
+        while (next && this.canRefresh(container) && this.containerRefreshWork.get(container) === work) {
           const current: MapRefreshOptions = next;
 
           work.pending = null;
           const tracked = this.trackedMaps.get(container);
 
           if (!tracked) break;
+          this.clearProviderRetry(tracked);
           const attemptStarted = performance.now();
 
           try {
+            const dirty = tracked.optionQueries.filter(option => current.manual || (!current.parameters && option.dirty));
+
+            if (dirty.length && tracked.refreshOptions) {
+              for (const option of dirty) option.dirty = false;
+              await tracked.refreshOptions(new Set(dirty.map(option => option.query)));
+              if (this.trackedMaps.get(container) !== tracked) break;
+            }
+
             await tracked.refresh(tracked.sourcePath, current);
             refreshed = true;
             retries = 0;
-            this.indexChurnDebounceMs = 0;
+            tracked.indexChurnDebounceMs = 0;
           } catch (error) {
             const attemptMs = performance.now() - attemptStarted;
 
-            if (error instanceof VaultQueryPreparingError && retries < 2 && attemptMs < MapRefreshService.CHURN_FAST_RETRY_MAX_MS) {
-              const timerWindow = activeWindow;
+            if (this.trackedMaps.get(container) !== tracked) break;
+            if (error instanceof VaultQueryPreparingError && error.providerWait) {
+              tracked.providerRetry = window.setTimeout(() => {
+                tracked.providerRetry = undefined;
+                this.queueContainerRefresh(container, true);
+              }, error.providerWait.timeoutMs);
+              refreshed = false;
+              next = work.pending;
+              continue;
+            }
 
+            if (error instanceof VaultQueryPreparingError && retries < 2 && attemptMs < MapRefreshService.CHURN_FAST_RETRY_MAX_MS) {
               await new Promise<void>(resolve => {
-                const finish = (): void => { timerWindow.clearTimeout(timer); work.cancelRetry = undefined; resolve(); };
-                const timer = timerWindow.setTimeout(finish, 500 * ++retries);
+                const finish = (): void => { window.clearTimeout(timer); work.cancelRetry = undefined; resolve(); };
+                const timer = window.setTimeout(finish, 500 * ++retries);
 
                 work.cancelRetry = finish;
               });
@@ -427,11 +486,11 @@ export class MapRefreshService {
             }
 
             if (error instanceof VaultQueryPreparingError) {
-              this.indexChurnDebounceMs = Math.min(MapRefreshService.INDEX_CHURN_MAX_DEBOUNCE_MS,
-                Math.max(MapRefreshService.INDEX_REFRESH_DEBOUNCE_MS * 2, this.indexChurnDebounceMs * 2,
+              tracked.indexChurnDebounceMs = Math.min(MapRefreshService.INDEX_CHURN_MAX_DEBOUNCE_MS,
+                Math.max(MapRefreshService.INDEX_REFRESH_DEBOUNCE_MS * 2, tracked.indexChurnDebounceMs * 2,
                   attemptMs * MapRefreshService.CHURN_BACKOFF_COST_FACTOR));
               logger.warn('map refresh outpaced by the index; waiting longer',
-                { nextDebounceMs: this.indexChurnDebounceMs, attemptMs: Math.round(attemptMs), sourcePath: tracked.sourcePath });
+                { nextDebounceMs: tracked.indexChurnDebounceMs, attemptMs: Math.round(attemptMs), sourcePath: tracked.sourcePath });
             } else {
               logger.error(`Error refreshing map:`, error);
             }
@@ -455,52 +514,96 @@ export class MapRefreshService {
   onSourceFileModified(modifiedPath: string): void {
     logger.debug('map refresh source file modified', { modifiedPath });
     this.queueRefreshes(tracked =>
-      tracked.sourcePath === modifiedPath
-      && !tracked.usesVaultQuery
+      (tracked.sourcePath === modifiedPath && !tracked.usesVaultQuery)
+      || (!modifiedPath.toLowerCase().endsWith('.md') && tracked.dependencyPaths.has(modifiedPath))
     , 'source-file-modified', MapRefreshService.SOURCE_MODIFIED_REFRESH_DEBOUNCE_MS, false);
   }
 
+  private blockRefreshTimer: number | null = null;
+  private pendingBlockRefreshChanges = new Map<string, BlockFileChange>();
+
+  private scheduleDataBlockRefresh(paths: string | readonly string[], tables?: BlockFileChange['tables']): void {
+    if (!paths.length || !this.trackedBlocks.size) return;
+    for (const path of typeof paths === 'string' ? [paths] : paths) {
+      const previous = this.pendingBlockRefreshChanges.get(path);
+
+      if (!previous || !tables) this.pendingBlockRefreshChanges.set(path, { path, tables });
+      else if (previous.tables) previous.tables = [...new Set([...previous.tables, ...tables])];
+    }
+
+    if (this.blockRefreshTimer !== null) {
+      window.clearTimeout(this.blockRefreshTimer);
+    }
+
+    this.blockRefreshTimer = window.setTimeout(() => {
+      const fileChanges = Array.from(this.pendingBlockRefreshChanges.values());
+
+      this.pendingBlockRefreshChanges.clear();
+      this.blockRefreshTimer = null;
+      void this.refreshAllBlocks({ fileChanges });
+    }, 200);
+  }
+
   onSourceContextChanged(path: string): void {
-    this.queueRefreshes(tracked => tracked.sourcePath === path && tracked.usesSelfReferencingPlaceholders,
+    this.scheduleDataBlockRefresh(path);
+    this.queueRefreshes(tracked => (tracked.sourcePath === path && tracked.usesSelfReferencingPlaceholders)
+      || tracked.dependencyPaths.has(path),
       'source-context-changed', MapRefreshService.SOURCE_MODIFIED_REFRESH_DEBOUNCE_MS, false);
   }
 
-  onFileIndexed(indexedPath: string, source: FileIndexedSource = 'note'): void {
-    this.onFilesIndexed([indexedPath], source);
+  onFileIndexed(indexedPath: string, tables?: readonly string[]): void {
+    this.onFilesIndexed([indexedPath], tables);
   }
 
-  onFilesIndexed(indexedPaths: readonly string[], source: FileIndexedSource = 'note'): void {
+  onFilesIndexed(indexedPaths: readonly string[], tables?: readonly string[]): void {
     if (!indexedPaths.length) return;
-    const tables = source === 'note' ? null
-      : [...new Set(indexedPaths.flatMap(path => tablesForIndexedFile(source, path) ?? []))];
+    this.scheduleDataBlockRefresh(indexedPaths, tables);
 
-    logger.debug('map refresh files indexed', { files: indexedPaths.length, first: indexedPaths[0], source, tables });
-    this.queueRefreshes(tracked =>
-      (
-        tracked.usesVaultQuery
-        && (!tables || queryReadsTables(tracked.query, tables, tracked.resolvedTables))
-        && (indexedPaths.some(path => tracked.sourcePath !== path) || tracked.usesSelfReferencingPlaceholders)
-      )
-      || (
-        !tracked.usesVaultQuery
-        && indexedPaths.includes(tracked.sourcePath)
-      )
-      || indexedPaths.some(path => tracked.dependencyPaths.has(path))
-    , 'file-indexed', this.indexRefreshDelay(indexedPaths.length), tables ? { tables } : 'all');
+    this.queueRefreshes(tracked => {
+      const queryMatch = tracked.usesVaultQuery && (!tables || queryReadsTables(tables, tracked.resolvedTables));
+      if (queryMatch && tracked.usesSelfReferencingPlaceholders) return indexedPaths.length;
+      if (!queryMatch && !tracked.dependencyPaths.size) {
+        return !tracked.usesVaultQuery && indexedPaths.includes(tracked.sourcePath) ? 1 : 0;
+      }
+      let count = 0;
+
+      for (const path of indexedPaths) {
+        if ((queryMatch && tracked.sourcePath !== path)
+          || (!tracked.usesVaultQuery && path === tracked.sourcePath)
+          || tracked.dependencyPaths.has(path)) count++;
+        if (count === MapRefreshService.BULK_INDEX_FILE_COUNT) break;
+      }
+
+      return count;
+    }, 'file-indexed', undefined, tables ? { tables } : 'all', tables ?? [], indexedPaths.length);
+  }
+
+  onIndexSweepComplete(table: string): void {
+    const now = Date.now();
+    let changed = false;
+
+    for (const pending of this.pendingRefreshContainers.values()) {
+      if (!pending.indexedTables?.delete(table)) continue;
+      pending.due = now;
+      changed = true;
+    }
+    if (changed) this.schedulePendingWork();
   }
 
   onFileRemoved(removedPath: string): void {
+    this.scheduleDataBlockRefresh(removedPath);
     logger.debug('map refresh file removed', { removedPath });
     this.queueRefreshes(
       tracked => tracked.usesVaultQuery || tracked.dependencyPaths.delete(removedPath),
       'file-removed',
-      MapRefreshService.INDEX_REFRESH_DEBOUNCE_MS,
+      MapRefreshService.INDEX_REFRESH_DEBOUNCE_MS, 'all', [],
     );
   }
 
   onFileRenamed(oldPath: string, newPath: string): void {
     logger.debug('map refresh file renamed', { oldPath, newPath });
-    migrateQueryParameterSourcePath(oldPath, newPath);
+    migrateSourcePathState(oldPath, newPath);
+    this.scheduleDataBlockRefresh(newPath);
 
     for (const entry of this.trackedBlocks.values()) {
       if (entry.sourcePath === oldPath) entry.sourcePath = newPath;
@@ -525,16 +628,18 @@ export class MapRefreshService {
 
   onVaultIndexed(): void {
     logger.debug('map refresh vault indexed');
-    this.indexChurnDebounceMs = 0;
-    this.recentIndexing = [];
+    for (const tracked of this.trackedMaps.values()) {
+      tracked.indexChurnDebounceMs = 0;
+      tracked.recentIndexing.length = 0;
+    }
     this.resolveTrackedQueries();
-    this.queueRefreshes(tracked => tracked.usesVaultQuery, 'vault-indexed');
+    this.queueRefreshes(tracked => tracked.usesVaultQuery, 'vault-indexed', undefined, 'all', []);
   }
 
   onProviderTablesChanged(tables: readonly string[] = []): void {
     logger.debug('map refresh provider tables changed', { tables });
-    this.queueRefreshes(tracked => tracked.usesVaultQuery && queryReadsTables(tracked.query, tables, tracked.resolvedTables),
-      'provider-tables-changed', undefined, tables.length ? { tables } : 'all');
+    this.queueRefreshes(tracked => tracked.usesVaultQuery && queryReadsTables(tables, tracked.resolvedTables),
+      'provider-tables-changed', undefined, tables.length ? { tables } : 'all', tables);
   }
 
   onDataviewIndexChanged(): void {
@@ -542,8 +647,13 @@ export class MapRefreshService {
     this.queueRefreshes(tracked => tracked.usesDataview, 'dataview-index-changed', undefined, 'dataview');
   }
 
-  private queueRefreshes(shouldRefresh: (tracked: TrackedMap) => boolean, reason: string, delayMs?: number, change: MapDataChange | false = 'all'): void {
+  onSettingsChanged(): void {
+    this.queueRefreshes(() => true, 'settings-changed');
+  }
+
+  private queueRefreshes(shouldRefresh: (tracked: TrackedMap) => boolean | number, reason: string, delayMs?: number, change: MapDataChange | false = 'all', optionTables?: readonly string[], indexedCount = 0): void {
     let matched = 0;
+    let queued = 0;
     const matchedMaps: Array<{
       sourcePath: string;
       usesVaultQuery: boolean;
@@ -553,12 +663,25 @@ export class MapRefreshService {
     }> = [];
 
     for (const [container, tracked] of this.trackedMaps) {
-      if (!shouldRefresh(tracked)) {
+      let optionsChanged = false;
+
+      if (optionTables) {
+        for (const option of tracked.optionQueries) {
+          if (queryReadsTables(optionTables, option.resolvedTables)) {
+            option.dirty = true;
+            optionsChanged = true;
+          }
+        }
+      }
+
+      const match = optionsChanged || shouldRefresh(tracked);
+
+      if (!match) {
         continue;
       }
 
       matched++;
-      const connected = this.isContainerConnected(container);
+      const connected = this.canRefresh(container);
 
       matchedMaps.push({
         sourcePath: tracked.sourcePath,
@@ -580,10 +703,29 @@ export class MapRefreshService {
         continue;
       }
 
-      this.pendingRefreshContainers.add(container);
+      const count = typeof match === 'number' ? match : indexedCount;
+
+      this.enqueue(container, count ? this.indexRefreshDelay(tracked, count) : delayMs, indexedCount ? optionTables : undefined);
+      queued++;
     }
 
     if (matched || change) this.notifyDataChanged(change || 'all');
+    if (!matched && indexedCount) {
+      this.unmatchedIndexEvents++;
+      this.unmatchedIndexFiles += indexedCount;
+      if (this.unmatchedLogTimer === null) {
+        this.unmatchedLogTimer = window.setTimeout(() => {
+          logger.debug('map refresh skipped unrelated index events', {
+            events: this.unmatchedIndexEvents, files: this.unmatchedIndexFiles,
+          });
+          this.unmatchedIndexEvents = this.unmatchedIndexFiles = 0;
+          this.unmatchedLogTimer = null;
+        }, 10000);
+      }
+
+      return;
+    }
+    if (!queued) return;
     logger.debug('map refresh queued', {
       reason,
       matched,
@@ -591,93 +733,97 @@ export class MapRefreshService {
       matchedMaps,
     });
 
-    if (this.pendingRefreshContainers.size === 0) {
-      return;
-    }
-
-    this.schedulePendingWork(delayMs);
+    this.schedulePendingWork();
   }
 
-  private indexRefreshDelay(indexedCount: number): number {
+  private indexRefreshDelay(tracked: TrackedMap, indexedCount: number): number {
     const now = Date.now();
+    const recent = tracked.recentIndexing;
+    const limit = MapRefreshService.BULK_INDEX_FILE_COUNT;
 
-    this.recentIndexing.push({ at: now, count: indexedCount });
-    const windowStart = now - MapRefreshService.BULK_INDEX_WINDOW_MS;
+    const isolated = indexedCount === 1 && (!recent.length || now - recent[recent.length - 1] >= MapRefreshService.INDEX_REFRESH_DEBOUNCE_MS);
 
-    while (this.recentIndexing.length > 0 && this.recentIndexing[0].at < windowStart) this.recentIndexing.shift();
-
-    const recentFiles = this.recentIndexing.reduce((total, entry) => total + entry.count, 0);
-    const bulk = recentFiles >= MapRefreshService.BULK_INDEX_FILE_COUNT
+    for (let i = 0; i < Math.min(indexedCount, limit); i++) recent.push(now);
+    if (recent.length > limit) recent.splice(0, recent.length - limit);
+    const bulk = recent.length === limit && recent[0] >= now - MapRefreshService.BULK_INDEX_WINDOW_MS
       ? Math.min(MapRefreshService.BULK_INDEX_MAX_DEBOUNCE_MS, Math.max(
         MapRefreshService.BULK_INDEX_REFRESH_DEBOUNCE_MS,
-        this.lastRefreshCostMs * MapRefreshService.BULK_INDEX_REFRESH_COST_FACTOR))
+        tracked.lastRefreshCostMs * MapRefreshService.BULK_INDEX_REFRESH_COST_FACTOR))
       : 0;
 
-    return Math.max(MapRefreshService.INDEX_REFRESH_DEBOUNCE_MS, this.indexChurnDebounceMs, bulk);
+    return Math.max(isolated ? SINGLE_EDIT_DELAY_MS : MapRefreshService.INDEX_REFRESH_DEBOUNCE_MS, tracked.indexChurnDebounceMs, bulk);
   }
 
-  private schedulePendingWork(delayMs = MapRefreshService.DATA_REFRESH_DEBOUNCE_MS): void {
-    if (this.refreshDebounceTimer !== null) {
-      window.clearTimeout(this.refreshDebounceTimer);
-    }
-
+  private enqueue(container: HTMLElement, delayMs = MapRefreshService.DATA_REFRESH_DEBOUNCE_MS, tables?: readonly string[]): void {
     const now = Date.now();
-
-    this.pendingSince ??= now;
-    const waited = now - this.pendingSince;
+    const pending = this.pendingRefreshContainers.get(container) ?? { since: now, due: now };
     const maxWait = Math.max(MapRefreshService.REFRESH_MAX_WAIT_MS, delayMs);
-    const capped = Math.max(0, Math.min(delayMs, maxWait - waited));
 
-    logger.debug('map refresh scheduled', { delayMs: Math.round(delayMs), cappedMs: Math.round(capped), waitedMs: waited, lastRefreshCostMs: Math.round(this.lastRefreshCostMs) });
+    pending.due = Math.min(now + delayMs, pending.since + maxWait);
+    if (tables?.length) {
+      pending.indexedTables ??= new Set();
+      for (const table of tables) pending.indexedTables.add(table);
+    }
+    this.pendingRefreshContainers.set(container, pending);
+  }
 
-    this.refreshDebounceTimer = window.setTimeout(() => {
-      void this.executePendingWork();
-    }, capped);
+  private schedulePendingWork(): void {
+    if (this.refreshWorkInFlight || !this.pendingRefreshContainers.size) return;
+    if (this.refreshDebounceTimer !== null) window.clearTimeout(this.refreshDebounceTimer);
+    let earliest = Infinity;
+
+    for (const { due } of this.pendingRefreshContainers.values()) earliest = Math.min(earliest, due);
+    const delay = Math.max(0, Math.ceil(earliest - Date.now()));
+
+    this.refreshDebounceTimer = window.setTimeout(() => { void this.executePendingWork(); }, delay);
   }
 
   private async executePendingWork(): Promise<void> {
     this.refreshDebounceTimer = null;
 
-    if (this.refreshWorkInFlight) {
-      logger.debug('map refresh execution coalesced with active work', {
-        pendingRefreshCount: this.pendingRefreshContainers.size,
-      });
+    const now = Date.now();
+    const containersToRefresh: HTMLElement[] = [];
+
+    for (const [container, { due }] of this.pendingRefreshContainers) {
+      if (due > now) continue;
+      containersToRefresh.push(container);
+      this.pendingRefreshContainers.delete(container);
+    }
+    if (!containersToRefresh.length) {
+      this.schedulePendingWork();
 
       return;
     }
-
-    const containersToRefresh = Array.from(this.pendingRefreshContainers);
-
-    this.pendingRefreshContainers.clear();
-    this.pendingSince = null;
-    if (containersToRefresh.length === 0) return;
 
     this.refreshWorkInFlight = true;
     logger.debug('map refresh executing pending work', {
       refreshCount: containersToRefresh.length,
     });
-    const started = performance.now();
-
     try {
       for (const container of containersToRefresh) {
         const tracked = this.trackedMaps.get(container);
 
         if (!tracked) continue;
 
-        if (!this.isContainerConnected(container)) {
+        if (!this.canRefresh(container)) {
           this.deferUntilReconnect(tracked);
           continue;
         }
 
-        const refreshed = await this.runContainerRefresh(container, {});
+        const started = performance.now();
+        const options = tracked.deferredOptions ?? {};
 
-        if (!refreshed && this.trackedMaps.get(container) === tracked && !this.isContainerConnected(container)) {
+        tracked.deferredOptions = undefined;
+        const refreshed = await this.runContainerRefresh(container, options);
+
+        tracked.lastRefreshCostMs = performance.now() - started;
+
+        if (!refreshed && this.trackedMaps.get(container) === tracked && !this.canRefresh(container)) {
           this.deferUntilReconnect(tracked);
         }
       }
     } finally {
       this.refreshWorkInFlight = false;
-      this.lastRefreshCostMs = performance.now() - started;
 
       if (this.pendingRefreshContainers.size > 0 && this.refreshDebounceTimer === null) {
         this.schedulePendingWork();
@@ -685,12 +831,29 @@ export class MapRefreshService {
     }
   }
 
-  private deferUntilReconnect(tracked: TrackedMap): void {
+  private deferUntilReconnect(tracked: TrackedMap, options: MapRefreshOptions = {}): void {
+    tracked.deferredOptions = {
+      manual: Boolean(options.manual || tracked.deferredOptions?.manual),
+      parameters: Boolean(options.parameters && (!tracked.deferredOptions || tracked.deferredOptions.parameters)),
+    };
     tracked.needsRefreshOnReconnect = true;
     const container = tracked.container;
-    const Observer = container.ownerDocument?.defaultView?.IntersectionObserver;
+    const host = container.ownerDocument?.defaultView;
 
-    if (!Observer || this.reconnectObservers.has(container)) return;
+    if (this.reconnectObservers.has(container)) return;
+    if (host?.ResizeObserver && (container.isConnected || !host.IntersectionObserver)) {
+      const observer = new host.ResizeObserver(() => {
+        if (this.trackedMaps.get(container) === tracked && this.canRefresh(container)) this.checkAndRestoreMaps();
+      });
+
+      this.reconnectObservers.set(container, observer);
+      observer.observe(container);
+
+      return;
+    }
+    const Observer = host?.IntersectionObserver;
+
+    if (!Observer) return;
 
     const observer = new Observer(records => {
       if (this.trackedMaps.get(container) === tracked && records.some(record => record.isIntersecting)) {
@@ -709,30 +872,31 @@ export class MapRefreshService {
 
   checkAndRestoreMaps(): void {
     let restored = false;
+    const month = new Date().getMonth() + 1;
 
     for (const [container, tracked] of this.trackedMaps) {
-      if (!this.isContainerConnected(container)) {
+      if (!this.canRefresh(container)) {
         continue;
       }
 
-      if (tracked.needsRefreshOnReconnect) {
+      const renderedMonth = tracked.calendarMonth?.();
+
+      if (tracked.needsRefreshOnReconnect || (renderedMonth !== undefined && renderedMonth !== month && !this.containerRefreshWork.has(container))) {
         this.stopReconnectWatch(container);
         tracked.needsRefreshOnReconnect = false;
-        this.pendingRefreshContainers.add(container);
+        this.enqueue(container, MapRefreshService.RECONNECT_REFRESH_DEBOUNCE_MS);
         restored = true;
-        logger.debug('map refresh restored after reconnect', { sourcePath: tracked.sourcePath, query: tracked.query });
+        logger.debug('scheduled refresh for stale map', { sourcePath: tracked.sourcePath, query: tracked.query });
       }
     }
 
     if (!restored) return;
 
-    this.schedulePendingWork(MapRefreshService.RECONNECT_REFRESH_DEBOUNCE_MS);
+    this.schedulePendingWork();
   }
 
-  // Maps in background tabs are still refreshed when they become visible again:
-  // only connection is checked, not visibility.
-  private isContainerConnected(container: HTMLElement): boolean {
-    return container.isConnected;
+  private canRefresh(container: HTMLElement): boolean {
+    return container.isConnected && !mapIsHidden(container);
   }
 
   // Called when the active leaf changes (workspace navigation).
@@ -743,12 +907,16 @@ export class MapRefreshService {
   }
 
   cleanup(): void {
+    if (this.blockRefreshTimer !== null) window.clearTimeout(this.blockRefreshTimer);
+    this.blockRefreshTimer = null;
+    this.pendingBlockRefreshChanges.clear();
     if (this.refreshDebounceTimer !== null) {
       window.clearTimeout(this.refreshDebounceTimer);
       this.refreshDebounceTimer = null;
     }
 
     for (const container of this.reconnectObservers.keys()) this.stopReconnectWatch(container);
+    for (const tracked of this.trackedMaps.values()) this.clearProviderRetry(tracked);
     this.trackedMaps.clear();
     this.trackedBlocks.clear();
     this.blockRefreshWork.clear();
@@ -756,8 +924,8 @@ export class MapRefreshService {
     this.containerRefreshWork.clear();
     this.refreshWorkInFlight = false;
     this.pendingRefreshContainers.clear();
-    this.pendingSince = null;
-    this.recentIndexing = [];
+    if (this.unmatchedLogTimer !== null) window.clearTimeout(this.unmatchedLogTimer);
+    this.unmatchedLogTimer = null;
     this.dataChangeListeners.clear();
 
     MapRefreshService.instance = null;

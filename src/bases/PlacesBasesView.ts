@@ -1,35 +1,52 @@
-import { logger as rootLogger, createPerformanceMonitor, renderMapSurfaceError, getErrorMessage, hashString36, scalarToString, sleep } from "places-shared/utils";
-import { BasesView, debounce, Menu, QueryController, type BasesPropertyId } from "obsidian";
-type ViewOption = { displayName: string; type: string; key?: string; default?: string | boolean; placeholder?: string; items?: ViewOption[] };
+import { SINGLE_EDIT_DELAY_MS } from '../services/MapRefreshService';
+import { tilePreparedMarkers } from '../services/MarkerCollection';
+import { logger as rootLogger, createPerformanceMonitor, renderError, renderMapSurfaceError, getErrorMessage, hashString36, normalizeStableValue, isRecord } from "places-shared/utils";
+import { BasesView, debounce, Menu, QueryController } from "obsidian";
+import type { BasesAllOptions, BasesPropertyId, TFile } from "obsidian";
 import { MapPlace, Overlay } from "places-shared/overlay";
+import { TRACK_COLOR_BY_MODES, resolveTrackVisibility } from "places-shared/track";
 import { PlacesBoundingBox } from "places-shared/geo";
 import { MapLoadingProgress } from "../ui/MapLoadingProgress";
-import { createMapRenderPlan, resolveCameraIntent, type MapCameraIntent, type MapRenderPlan, type CreateMapRenderPlanOptions as MapRenderPlanOptions } from "places-shared/render";
-import { CODED_MAP_DEFAULTS, DEFAULT_MAP_HEIGHT, mapConfigPaths, parseMapConfigPatch, type MapBlockSettings, type MetricWindow } from "places-shared/settings";
+import { buildLoadingMapPlan, buildMapSurfacePlan, dataCamera } from "../services/MapSurfacePlan";
+import { type MapCameraIntent, type MapRenderPlan } from "places-shared/render";
+import { MAP_CONTROLS, DEFAULT_MAP_HEIGHT, DEFAULT_SETTINGS, MARKER_RENDERERS, mapConfigPaths } from "places-shared/settings";
 import { IMapBlockProcessor } from "places-shared/services";
-import { BasesDataAdapter } from "./BasesDataAdapter";
-import { TrackInspectionService } from "../services/TrackInspectionService";
+import * as BasesDataAdapter from "./BasesDataAdapter";
+import { BasesPreparedRows } from "./BasesDataAdapter";
+import { BASES_TEMPLATE_KEYS, BasesMapParameters } from './BasesMapParameters';
+import type { VaultQueryService } from '../services/VaultQueryService';
 import PlacesPlugin from "../main";
 import { OverlayService } from "../services/OverlayService";
 import { getMapSurfaceController } from "../services/MapSurfaceControllers";
 import { cleanupMapContainer } from "../services/MapSurfaceCleanup";
-import { resolveMapSettings, type ResolvedMapSettings } from "../services/MapSettingsResolver";
+import { configurationErrors, resolveMapInput, resolveMapSettings, preparationSettings, withPlaceCount, type ResolvedMapSettings } from "../services/MapSettingsResolver";
 import { renderMapSurface } from "../services/MapSurfaceRenderer";
 import type { MapSurfaceController } from "../services/MapSurfaceController";
-import { MarkerStyleService } from "places-shared/map";
+import { ensureMapSurfaceLifecycle } from "places-shared/map";
 import type { PlaceLabelOutcome } from "../services/LabelTemplateService";
-import { postProcessPlaces, summarizeLabelOutcomes } from "../services/PlacesRenderPreparer";
+import { usesCalendarRules, preparePlaceRows, parseDebugModes } from "../services/PlacesRenderPreparer";
+import { summarizeLabelOutcomes } from '../services/PlaceBatch';
 import { PlaceLabelCaches } from '../services/LabelResultCache';
-import { createOverlayLoadProgress, handleSearchResultAction, renderMapContentErrors, type MapContentError } from "../services/MapSurfaceChrome";
+import { loadSurfaceOverlays, OVERLAY_ERRORS_CLASS } from "../services/MapSurfaceOverlays";
+import { handleSearchResultAction, renderMapContentErrors, type MapContentError } from "../services/MapSurfaceChrome";
+import { applyBlockTemplates, TemplateNotFoundError } from '../services/BlockTemplateResolver';
+import { providerStyle, readMapOption, viewControls, type ViewConfig, type ViewProviders } from './BasesViewOptions';
+import { collectTemplateNames, type ParsedCodeBlock } from 'places/core';
 
 const logger = rootLogger.scope('Places Bases');
 
 const PlacesMapViewType = 'places-map';
 
-const DEFAULT_MAP_PROVIDER = '';
+const inheritedProviders = new WeakMap<ViewConfig, string>();
+function selectedProvider(config: ViewConfig): string {
+  const name = config.get('mapProvider');
+
+  return typeof name === 'string' && name ? name.toLowerCase()
+    : inheritedProviders.get(config) ?? PlacesPlugin.resolveMapProvider();
+}
+
 const BASES_RENDER_DEBOUNCE_MS = 150;
 const CONFIG_ERRORS_CLASS = 'places-bases-config-error';
-const OVERLAY_ERRORS_CLASS = 'places-bases-overlay-error';
 
 export interface PropertyMappings {
   location: string;
@@ -41,13 +58,15 @@ export interface PropertyMappings {
 }
 
 interface BasesPlanInput {
-  dataState?: MapRenderPlan['dataState'];
+  presetRequests?: import('places-shared/overlay').OverlayPresetRequest[];
   places: MapPlace[];
   overlays: Overlay[];
   resolved: ResolvedMapSettings;
   camera: MapCameraIntent;
   mapSource: { path: string; lineStart: number };
 }
+
+const basesMapPaths = mapConfigPaths().filter(path => path !== 'css');
 
 export class PlacesBasesView extends BasesView {
   type = PlacesMapViewType;
@@ -57,7 +76,9 @@ export class PlacesBasesView extends BasesView {
 
   private mapProvider = '';
   private mapHeight: string = DEFAULT_MAP_HEIGHT;
-  private overlays = '';
+  private stopWatchingTemplate?: () => void;
+  private templateWarnings: ResolvedMapSettings['warnings'] = [];
+  private templateError?: HTMLElement;
   private propertyMappings: PropertyMappings = {
     location: "Location",
     icon: "icon",
@@ -70,17 +91,53 @@ export class PlacesBasesView extends BasesView {
   private currentMapProcessor: IMapBlockProcessor | null = null;
   private needsFullRender = false;
   private overlayService: OverlayService;
-  private lastUpdateSignature: string | null = null;
-  private lastDataSignature: string | null = null;
+  private readonly rowPaths: string[] = [];
+  private readonly rowTimes: number[] = [];
   private lastConfigSignature: string | null = null;
   private pendingRenderReason = 'initial';
+  private progress?: MapLoadingProgress;
   private renderGeneration = 0;
   private renderTimer: number | null = null;
   private hasRenderedMap = false;
+  private preparedRows?: BasesPreparedRows;
+  private sourceFiles = new WeakSet<TFile>();
+  private metadataTimer?: number;
+  private earlyViewportAttempted = false;
+  private openingViewport?: Promise<boolean>;
+  private readonly parameters: BasesMapParameters;
   private readonly viewId = PlacesBasesView.nextViewId();
   private readonly perf = createPerformanceMonitor('bases-view', { viewId: this.viewId }, { enabled: PlacesPlugin.settings.developerMode });
+  private calendarMonth?: number;
   private static activeViews = new Set<PlacesBasesView>();
   private static viewSequence = 0;
+
+  static metadataChanged(file: TFile): void {
+    for (const view of PlacesBasesView.activeViews) {
+      if (!view.sourceFiles.has(file)) continue;
+      view.preparedRows?.entries.delete(file.path);
+      const delay = view.metadataTimer === undefined ? SINGLE_EDIT_DELAY_MS : BASES_RENDER_DEBOUNCE_MS;
+      window.clearTimeout(view.metadataTimer);
+      view.metadataTimer = window.setTimeout(() => {
+        view.metadataTimer = undefined;
+        if (view.renderTimer === null) view.scheduleMapUpdate({ force: true, reason: 'data', alreadyDebounced: true });
+      }, delay);
+    }
+  }
+
+  static refreshCalendar(): void {
+    const month = new Date().getMonth() + 1;
+
+    for (const view of PlacesBasesView.activeViews) {
+      if (view.calendarMonth !== undefined && view.calendarMonth !== month) {
+        view.calendarMonth = month;
+        view.scheduleMapUpdate({ force: true, reason: 'calendar month changed' });
+      }
+    }
+  }
+
+  static async refreshAll(): Promise<void> {
+    await Promise.all([...PlacesBasesView.activeViews].map(view => view.updateMapNow('settings changed')));
+  }
 
   private static nextViewId(): number {
     PlacesBasesView.viewSequence += 1;
@@ -88,25 +145,28 @@ export class PlacesBasesView extends BasesView {
     return PlacesBasesView.viewSequence;
   }
 
-  constructor(private readonly queryController: QueryController, scrollEl: HTMLElement, private readonly labelCaches = new PlaceLabelCaches()) {
+  constructor(private readonly queryController: QueryController, scrollEl: HTMLElement, parameterScopes: Pick<VaultQueryService, 'openParameterScope'>, private readonly labelCaches = new PlaceLabelCaches()) {
     super(queryController);
+    this.parameters = new BasesMapParameters(request => parameterScopes.openParameterScope(request), this);
     this.scrollEl = scrollEl;
     this.containerEl = scrollEl.createDiv({ cls: 'places-bases-container is-loading', attr: { tabIndex: '0' } });
     this.mapContainerEl = this.containerEl.createDiv({ cls: 'places-bases-map', attr: { tabIndex: '0' } });
     this.overlayService = new OverlayService(this.app, id => PlacesPlugin.getOverlayPreset(id));
   }
 
-  onload(): void {
+  override onload(): void {
+    this.progress = this.addChild(new MapLoadingProgress(this.containerEl));
     PlacesBasesView.activeViews.add(this);
     this.logDebug('view loaded', { activeViews: PlacesBasesView.activeViews.size });
 
-    const handleInteractionStart = (evt: Event) => {
-      evt.stopPropagation();
-      this.mapContainerEl.focus();
-    };
-
-    this.registerDomEvent(this.mapContainerEl, 'mousedown', handleInteractionStart);
-    this.registerDomEvent(this.mapContainerEl, 'touchstart', handleInteractionStart, { passive: true });
+    this.tryStartEarlyViewport();
+    if (!this.earlyViewportAttempted) {
+      const win = this.mapContainerEl.ownerDocument.defaultView;
+      if (win) {
+        const frame = win.requestAnimationFrame(() => this.tryStartEarlyViewport());
+        this.register(() => win.cancelAnimationFrame(frame));
+      }
+    }
 
     this.registerDomEvent(this.containerEl, 'contextmenu', (evt) => {
       evt.preventDefault();
@@ -114,8 +174,15 @@ export class PlacesBasesView extends BasesView {
     });
   }
 
-  onunload(): void {
+  override onunload(): void {
+    MapLoadingProgress.clear(this.containerEl);
+    this.progress = undefined;
+    this.preparedRows = undefined;
+    window.clearTimeout(this.metadataTimer);
     this.renderGeneration++;
+    this.templateError?.remove();
+    this.parameters.clear();
+    this.stopWatchingTemplate?.();
     PlacesBasesView.activeViews.delete(this);
     this.logDebug('view unloaded', { activeViews: PlacesBasesView.activeViews.size });
 
@@ -137,7 +204,17 @@ export class PlacesBasesView extends BasesView {
     true
   );
 
+  private tryStartEarlyViewport(): void {
+    if (this.earlyViewportAttempted || this.renderGeneration !== 0 || !PlacesBasesView.activeViews.has(this)) return;
+    const el = this.mapContainerEl;
+    if (!this.config || !el.isConnected || !el.clientWidth || !el.clientHeight || !this.getBasesFilePath()) return;
+
+    this.earlyViewportAttempted = true;
+    void this.renderMapGuarded(true);
+  }
+
   onResize(): void {
+    this.tryStartEarlyViewport();
     this.onResizeDebounce();
   }
 
@@ -145,49 +222,75 @@ export class PlacesBasesView extends BasesView {
     this.containerEl.focus({ preventScroll: true });
   }
 
-  private computeDataSignature(): string {
+  private captureRowChanges(): number {
     const entries = this.data?.data ?? [];
+    let changed = Math.max(0, this.rowPaths.length - entries.length);
 
-    return entries
-      .map((e, index) => `${index}:${e.file.path}:${e.file.stat.mtime}`)
-      .join('|');
-  }
+    for (let i = 0; i < entries.length; i++) {
+      const { path, stat } = entries[i].file;
 
-  private createTrackInspector(speedWindow: MetricWindow | undefined, sourcePath: string | undefined): MapRenderPlanOptions['inspectTrack'] {
-    const service = new TrackInspectionService(() => PlacesPlugin.settings, speedWindow);
+      if (this.rowPaths[i] === path && this.rowTimes[i] === stat.mtime) continue;
+      this.rowPaths[i] = path;
+      this.rowTimes[i] = stat.mtime;
+      changed++;
+    }
 
-    return (place, coordinate, signal) => service.inspect(place, coordinate, sourcePath ?? '', signal);
+    this.rowPaths.length = this.rowTimes.length = entries.length;
+
+    return changed;
   }
 
   private collectRawSettings(): Record<string, unknown> {
     const raw: Record<string, unknown> = {};
 
-    for (const path of mapConfigPaths()) {
-      const value = coerceViewOptionValue(path, this.config.get(path));
+    for (const path of basesMapPaths) {
+      const segments = path.split('.');
+      const configured = readMapOption(this.config, path);
+      const value = coerceViewOptionValue(path, configured);
 
       if (value === undefined || value === null || value === '') continue;
 
-      const segments = path.split('.');
       let node = raw;
 
       for (const segment of segments.slice(0, -1)) {
-        node = (node[segment] as Record<string, unknown> | undefined) ?? (node[segment] = {});
+        const child = node[segment];
+
+        if (isRecord(child)) {
+          node = child;
+        } else {
+          const created: Record<string, unknown> = {};
+
+          node[segment] = created;
+          node = created;
+        }
       }
 
       node[segments[segments.length - 1]] = value;
     }
 
-    raw.mapProvider = this.mapProvider;
+    for (const key of BASES_TEMPLATE_KEYS) {
+      const value = this.readConfigValue(key);
+
+      if (value !== undefined && value !== null && value !== '') raw[key] = value;
+    }
+
     raw.width = '100%';
 
     return raw;
   }
 
+  private readConfigValue(key: string): unknown {
+    if (key === 'style') return providerStyle(this.config, selectedProvider(this.config)) ?? this.config.get(key);
+    const value = readMapOption(this.config, key);
+
+    return key === 'fromTemplate' ? collectTemplateNames({ fromTemplate: value }, { ignoreIncompleteWikiLinks: true }) : value;
+  }
+
   private computeConfigSignature(): string {
-    const configKeys = [...mapConfigPaths(), 'overlays',
+    const configKeys = [...basesMapPaths, ...new Set(basesMapPaths.map(path => path.split('.')[0])), ...BASES_TEMPLATE_KEYS,
       'locationProperty', 'titleProperty', 'iconProperty'];
 
-    return configKeys.map(k => scalarToString(this.config.get(k))).join(',');
+    return JSON.stringify(normalizeStableValue(configKeys.map(key => this.readConfigValue(key))));
   }
 
   public onDataUpdated(): void {
@@ -196,30 +299,29 @@ export class PlacesBasesView extends BasesView {
     this.scheduleMapUpdate();
   }
 
-  private scheduleMapUpdate(options: { force?: boolean; reason?: string } = {}): void {
-    const dataSignature = this.computeDataSignature();
+  private scheduleMapUpdate(options: { force?: boolean; reason?: string; alreadyDebounced?: boolean } = {}): void {
+    const changedRows = options.force ? 0 : this.captureRowChanges();
     const configSignature = this.computeConfigSignature();
-    const sig = `${dataSignature}||${configSignature}`;
 
-    if (!options.force && sig === this.lastUpdateSignature) {
+    const formula = ['locationProperty', 'titleProperty', 'iconProperty']
+      .some(key => this.config.getAsPropertyId(key)?.startsWith('formula.'));
+    if (!options.force && !formula && changedRows === 0 && configSignature === this.lastConfigSignature) {
       this.logDebug('onDataUpdated skipped', {
         reason: 'signature unchanged',
         entries: this.data?.data?.length ?? 0,
-        dataHash: hashString36(dataSignature),
+        changedRows,
         configHash: hashString36(configSignature)
       });
 
       return;
     }
 
-    const dataChanged = this.lastDataSignature !== null && this.lastDataSignature !== dataSignature;
+    const dataChanged = changedRows > 0;
     const configChanged = this.lastConfigSignature !== null && this.lastConfigSignature !== configSignature;
-    const reason = options.reason ?? (this.lastUpdateSignature === null
+    const reason = options.reason ?? (this.lastConfigSignature === null
       ? 'initial'
       : [dataChanged ? 'data' : '', configChanged ? 'config' : ''].filter(Boolean).join('+') || 'manual');
 
-    this.lastUpdateSignature = sig;
-    this.lastDataSignature = dataSignature;
     this.lastConfigSignature = configSignature;
     this.pendingRenderReason = reason;
     this.renderGeneration++;
@@ -229,50 +331,84 @@ export class PlacesBasesView extends BasesView {
       this.logDebug('render timer coalesced', { reason });
     }
 
-    const renderDelay = this.hasRenderedMap ? BASES_RENDER_DEBOUNCE_MS : 0;
+    const isolatedEdit = reason === 'data' && changedRows === 1 && this.renderTimer === null;
+    const renderDelay = !this.hasRenderedMap || reason === 'initial' || options.alreadyDebounced
+      ? 0 : isolatedEdit ? SINGLE_EDIT_DELAY_MS : BASES_RENDER_DEBOUNCE_MS;
 
     this.logDebug('render scheduled', {
       reason,
       delayMs: renderDelay,
       entries: this.data?.data?.length ?? 0,
-      dataHash: hashString36(dataSignature),
+      changedRows,
       configHash: hashString36(configSignature)
     });
 
     this.renderTimer = window.setTimeout(() => {
       this.renderTimer = null;
+      window.clearTimeout(this.metadataTimer);
+      this.metadataTimer = undefined;
       this.loadConfig();
       void this.renderMapGuarded();
     }, renderDelay);
   }
 
   private reportRenderError(error: unknown): void {
-    this.lastUpdateSignature = null;
+    this.templateError?.remove();
+
+    if (error instanceof TemplateNotFoundError) {
+      this.templateError = renderError(this.containerEl, { title: 'Template not found', message: error.message });
+      this.mapContainerEl.before(this.templateError);
+
+      return;
+    }
+
+    this.lastConfigSignature = null;
     logger.error('Error rendering map', error);
+    this.cleanupMap();
     renderMapSurfaceError(this.mapContainerEl, {
       icon: '⚠️',
       title: 'Error rendering map',
       message: getErrorMessage(error)
     });
+    this.mountParameters();
   }
 
-  private async renderMapGuarded(): Promise<void> {
+  private async renderMapGuarded(previewOnly = false): Promise<void> {
     const generation = this.renderGeneration;
 
     try {
-      await this.renderMap();
+      if (!previewOnly && this.openingViewport) {
+        await this.openingViewport.catch(() => false);
+        if (generation !== this.renderGeneration) return;
+      }
+      await this.renderMap(previewOnly);
     } catch (error) {
       if (generation === this.renderGeneration) this.reportRenderError(error);
     }
   }
 
+  private async renderMap(previewOnly = false): Promise<void> {
+    const progress = this.progress ?? this.addChild(new MapLoadingProgress(this.containerEl));
+
+    if (!previewOnly) this.progress = undefined;
+    let keepForData = false;
+
+    try {
+      await this.renderMapContent(previewOnly, progress);
+      keepForData = previewOnly && this.progress === progress;
+    } finally {
+      if (!keepForData) {
+        if (this.progress === progress) this.progress = undefined;
+        progress.remove();
+        this.removeChild(progress);
+      }
+    }
+  }
+
   private async updateMapNow(reason: string): Promise<void> {
     this.labelCaches.clear();
-    const dataSignature = this.computeDataSignature();
     const configSignature = this.computeConfigSignature();
 
-    this.lastUpdateSignature = `${dataSignature}||${configSignature}`;
-    this.lastDataSignature = dataSignature;
     this.lastConfigSignature = configSignature;
     this.pendingRenderReason = reason;
 
@@ -287,15 +423,7 @@ export class PlacesBasesView extends BasesView {
     await this.renderMapGuarded();
   }
 
-  private readText(key: string): string {
-    const value = this.config.get(key);
-
-    return typeof value === 'string' && value.trim() ? value : '';
-  }
-
   private loadConfig(): void {
-    this.mapProvider = PlacesPlugin.resolveMapProvider(this.readText('mapProvider') || undefined);
-    this.overlays = this.readText('overlays');
     this.propertyMappings = {
       location: "Location",
       icon: "icon",
@@ -306,47 +434,131 @@ export class PlacesBasesView extends BasesView {
     };
   }
 
-  private buildPlan(input: BasesPlanInput): { plan: MapRenderPlan; errors: MapContentError[] } {
-    const terrain = PlacesPlugin.resolveTerrainRuntime(input.resolved.config);
-    const plan = createMapRenderPlan({
-      perf: this.perf,
-      surfaceKind: 'bases-view',
-      dataState: input.dataState,
-      places: input.places,
-      overlays: input.overlays,
-      config: input.resolved.config,
-      clusteringEnabled: input.resolved.clusteringEnabled,
-      source: input.mapSource,
-      camera: input.camera,
-      placeNoteHost: PlacesPlugin.placeNoteHost,
-      reverseGeocodeHost: PlacesPlugin.reverseGeocodeHost,
-      onPlaceAction: (place, actionId) => handleSearchResultAction(place, actionId, input.mapSource.path),
-      inspectTrack: this.createTrackInspector(input.resolved.config.trackSpeedWindow, input.mapSource.path),
-      trackLoader: PlacesPlugin.getTrackDataService(),
-      popupRenderers: PlacesPlugin.getPopupRenderers(),
-      terrainDem: terrain.terrainDem,
-      reliefDem: terrain.reliefDem,
+  private async resolveViewSettings(previewOnly = false): Promise<ParsedCodeBlock> {
+    const generation = this.renderGeneration;
+    const block = { settings: this.collectRawSettings() };
+    const sourcePath = this.getBasesFilePath() ?? '';
+    const defaultTemplate = PlacesPlugin.settings.defaultTemplate;
+
+    this.stopWatchingTemplate = PlacesPlugin.templateNotes?.watch(this, block.settings, sourcePath, defaultTemplate, () => {
+      this.labelCaches.clear();
+      this.scheduleMapUpdate({ force: true, reason: 'template changed' });
+    });
+    const warnings = await applyBlockTemplates(block, sourcePath, PlacesPlugin.templateNotes, defaultTemplate).catch(error => {
+      if (generation === this.renderGeneration) this.parameters.clear();
+
+      throw error;
     });
 
+    if (generation !== this.renderGeneration) return block;
+    let settings = block.settings;
+
+    const provider = PlacesPlugin.resolveMapProvider(typeof settings.mapProvider === 'string' ? settings.mapProvider : undefined);
+
+    if (!this.config.get('mapProvider')) inheritedProviders.set(this.config, provider);
+    const style = providerStyle(this.config, provider);
+
+    if (style === '') delete settings.style;
+    else if (typeof style === 'string') settings.style = style;
+
+    if (settings.queryParameters) {
+      if (previewOnly) return block;
+      settings = await this.parameters.apply(settings, this.getBasesFilePath() ?? this.getViewportStateSourcePath(), () => { void this.updateMapNow('parameter changed'); });
+    } else {
+      this.parameters.clear();
+    }
+
+    const debug = parseDebugModes(settings.debug);
+
+    if (debug.settings) for (const warning of warnings) logger.debug('template setting', warning);
+    if (settings.debug !== undefined) settings.debug = debug.overlay;
+
+    this.templateWarnings = warnings;
+    return { ...block, settings };
+  }
+
+  private runtime(mapSource: BasesPlanInput['mapSource']) {
     return {
-      plan,
-      errors: [
-        ...terrain.errors.map(e => ({ ...e, type: 'Terrain' })),
-        ...plan.errors.map(e => ({ ...e, type: 'Overlay' })),
-      ],
+      perf: this.perf, surfaceKind: 'bases-view' as const, source: mapSource,
+      onPlaceAction: (place: MapPlace, actionId: string) => handleSearchResultAction(place, actionId, mapSource.path),
     };
   }
 
-  private async renderMap(): Promise<void> {
+  private buildPlan({ mapSource, presetRequests, ...input }: BasesPlanInput) {
+    return buildMapSurfacePlan({ ...this.runtime(mapSource), ...input, overlayPresetRequests: presetRequests });
+  }
+
+  private async openPreview(provider: IMapBlockProcessor | null, resolved: ResolvedMapSettings, camera: MapCameraIntent,
+    mapSource: BasesPlanInput['mapSource'], generation: number, bounds?: PlacesBoundingBox): Promise<boolean> {
+    const preview = buildLoadingMapPlan({ ...this.runtime(mapSource), resolved, camera, initialBounds: bounds?.getLngLatBounds() });
+    const surface = await this.applyPlan(provider, preview, generation);
+
+    if (generation !== this.renderGeneration || !surface) return false;
+    this.mountParameters();
+    return true;
+  }
+
+  private async renderMapContent(previewOnly: boolean, progress: MapLoadingProgress): Promise<void> {
     const myGeneration = this.renderGeneration;
 
-    if (!this.data) {
+    if (!previewOnly && !this.data) {
       logger.warn('No data available for map rendering');
 
       return;
     }
 
-    const places = await this.perf.measureAsync('convert-entries', () => BasesDataAdapter.convertToMapPlaces(this.data.data ?? [], this.app, this.propertyMappings, {
+    const block = await this.resolveViewSettings(previewOnly);
+    const rawSettings = block.settings;
+
+    if (myGeneration !== this.renderGeneration || (previewOnly && rawSettings.queryParameters)) return;
+    this.templateError?.remove();
+    this.templateError = undefined;
+    const { blockPatch, providerName } = resolveMapInput(block);
+
+    this.mapProvider = providerName;
+
+    const entries = previewOnly ? [] : this.data.data ?? [];
+    if (!previewOnly) this.sourceFiles = new WeakSet(entries.map(entry => entry.file));
+    const provider = PlacesPlugin.getMapProvider(this.mapProvider) ?? null;
+    const mapSource = { path: this.getViewportStateSourcePath(), lineStart: 0 };
+    const settingsOptions = { providerName: this.mapProvider, rawBlockSettings: rawSettings, blockPatch, warnings: [...this.templateWarnings] };
+    let initial = resolveMapSettings({ ...settingsOptions, placeCount: entries.length });
+    const blockSettings = preparationSettings(initial, blockPatch);
+    const camera = dataCamera(initial.config, mapSource);
+    this.mapHeight = initial.config.height;
+    this.mapContainerEl.setCssProps({ '--places-map-height': this.mapHeight });
+
+    const needsPreview = !blockSettings.heatmapLayer &&
+      (this.needsFullRender || this.currentMapProcessor !== provider || !getMapSurfaceController(this.mapContainerEl));
+    const fixedCamera = camera.kind === 'explicit' && camera.center !== undefined && camera.zoom !== undefined;
+    if (previewOnly) {
+      if (needsPreview && fixedCamera && provider) {
+        this.openingViewport = this.openPreview(provider, initial, camera, mapSource, myGeneration);
+        try {
+          await this.openingViewport;
+        } finally {
+          this.openingViewport = undefined;
+        }
+      }
+      return;
+    }
+
+    const previewBounds = needsPreview && !fixedCamera ? new PlacesBoundingBox() : undefined;
+    if (needsPreview && fixedCamera && entries.length > 0) {
+      if (!await this.openPreview(provider, initial, camera, mapSource, myGeneration)) return;
+    }
+
+    const month = new Date().getMonth() + 1;
+    const canReuse = !blockSettings.heatmapLayer && !blockSettings.labelTemplate
+      && !blockSettings.iconImage && !blockSettings.iconRotation;
+    const next = canReuse ? new BasesPreparedRows(JSON.stringify([rawSettings, this.mapProvider, month,
+      initial.config.markerIconRules, initial.config.waypointIconMappings, PlacesPlugin.settings.defaultMarkerIcon, PlacesPlugin.settings.defaultIconStyles, PlacesPlugin.settings.defaultLabelStyles, PlacesPlugin.settings.waypointLabelTemplate])) : undefined;
+    const previous = next && this.pendingRenderReason === 'data' && this.preparedRows?.settingsKey === next.settingsKey
+      ? this.preparedRows : undefined;
+    progress.setPhase({ kind: 'reading-entries' });
+    const changed: MapPlace[] = [];
+    const places = await this.perf.measureAsync('convert-entries', () => BasesDataAdapter.convertToMapPlaces(entries, this.app, this.propertyMappings, {
+      previewBounds, previous, next, fresh: previous ? changed : undefined,
       isCanceled: () => myGeneration !== this.renderGeneration,
       onTiming: timing => this.perf.mark('conversion-profile', timing),
     }));
@@ -361,110 +573,73 @@ export class PlacesBasesView extends BasesView {
       provider: this.mapProvider
     });
 
-    if (places.length === 0) {
-      this.logDebug('full cleanup', { reason: 'no places' });
-      this.cleanupMap();
-      this.showNoPlacesMessage();
+    if (places.length !== entries.length) initial = withPlaceCount(initial, places.length);
+    const pending = previous ? changed : places;
 
-      return;
+    this.calendarMonth = usesCalendarRules(blockSettings, places) ? month : undefined;
+    const preparePlaces = places.length > 0 && !blockSettings.heatmapLayer;
+    const useTiles = preparePlaces && initial.config.markerRenderer === 'tiled';
+
+    if (preparePlaces && previewBounds) {
+      const visibility = resolveTrackVisibility({ places, settings: initial.config, clusteringEnabled: initial.clusteringEnabled });
+
+      for (const { place, showOnLoad } of visibility.placeStates) {
+        if (showOnLoad && place.overlay) previewBounds.extend(PlacesBoundingBox.fromImmutableGeoJSON(place.overlay.geojson));
+      }
     }
 
-    const provider = PlacesPlugin.getMapProvider(this.mapProvider) ?? null;
-
-    const rawSettings = this.collectRawSettings();
-    const blockPatch = parseMapConfigPatch(rawSettings);
-    const blockSettings: MapBlockSettings = { ...CODED_MAP_DEFAULTS, ...blockPatch };
-    const mapSource = { path: this.getViewportStateSourcePath(), lineStart: 0 };
-
-    const initial = resolveMapSettings({ providerName: this.mapProvider, rawBlockSettings: rawSettings, blockPatch, placeCount: places.length });
-
-    this.mapHeight = initial.config.height;
-    this.mapContainerEl.setCssProps({ '--places-map-height': this.mapHeight });
-    const camera = resolveCameraIntent(initial.config, mapSource, { rememberedFit: 'ignore' });
-
-    if (!blockSettings.heatmapLayer && (this.needsFullRender || this.currentMapProcessor !== provider || !getMapSurfaceController(this.mapContainerEl))) {
-      const bounds = PlacesBoundingBox.fromPlaces(places);
-
-      for (const place of places) {
-        if (place.overlay?.geojson) bounds.extend(PlacesBoundingBox.fromImmutableGeoJSON(place.overlay.geojson));
-      }
-
-      const anchors: MapPlace[] = bounds.getLatLngBounds().map(([latitude, longitude]) => ({
-        latitude, longitude, name: '', icon: '', metadata: { boundsAnchor: true },
-        iconStyle: { inlineCss: 'display: none', classes: [], opacity: 0 },
-      }));
-      const preview = this.buildPlan({ places: anchors, overlays: [], resolved: initial, camera, mapSource, dataState: 'loading' });
-
-      if (!await this.applyPlan(provider, preview.plan, myGeneration) || myGeneration !== this.renderGeneration) return;
+    if (preparePlaces && previewBounds?.isValid()) {
+      if (!await this.openPreview(provider, initial, camera, mapSource, myGeneration, previewBounds)) return;
     }
 
     let resolved = initial;
     let labelErrors: MapContentError[] = [];
 
-    if (!blockSettings.heatmapLayer) {
+    if (preparePlaces) {
       const perf = createPerformanceMonitor('bases-prepare', { places: places.length, provider: this.mapProvider }, { enabled: PlacesPlugin.settings.developerMode });
-      const progress = this.addChild(new MapLoadingProgress(this.mapContainerEl, () => undefined));
+      progress.setPhase({ kind: 'building', progress: { current: 0, total: places.length } });
+      const labelOutcomes = new WeakMap<MapPlace, PlaceLabelOutcome>();
+      const lifecycle = ensureMapSurfaceLifecycle(this.mapContainerEl);
+      const prepared = await preparePlaceRows(places, pending, { ...blockSettings }, {
+        ...settingsOptions, month, labelCaches: this.labelCaches, labelOutcomes, batchSettings: initial,
+        tiled: useTiles, selfNoteMap: false, perf, summaryMonitor: this.perf,
+        isCanceled: () => myGeneration !== this.renderGeneration,
+        mapLoaded: () => lifecycle.getState().phase === 'loaded',
+        onProgress: (current, total) => progress.setPhase({ kind: 'building', progress: { current, total } }),
+      });
 
-      try {
-        const labelOutcomes = new WeakMap<MapPlace, PlaceLabelOutcome>();
-        const baseCss = blockSettings.css;
-        let batchSize = 64;
-        let batchCount = 0;
-        const preparationStarted = performance.now();
-
-        for (let offset = 0; offset < places.length;) {
-          const started = performance.now();
-          const end = Math.min(places.length, offset + batchSize);
-          const settings = { ...blockSettings, css: baseCss };
-          const fresh = places.slice(offset, end);
-
-          await postProcessPlaces(fresh, settings, {
-            labelCaches: this.labelCaches, labelOutcomes,
-            providerName: this.mapProvider, rawBlockSettings: rawSettings, blockPatch,
-            placeCount: places.length, selfNoteMap: false, perf,
-          });
-          if (myGeneration !== this.renderGeneration) return;
-          const prepareMs = performance.now() - started;
-
-          batchCount++;
-          perf.mark('prepared-batch', { batch: batchCount, added: end - offset, places: end, totalPlaces: places.length, prepareMs });
-          offset = end;
-          progress.setPhase(`Loading places (${end} ready)`);
-
-          if (end < places.length) {
-            await sleep(0);
-            if (myGeneration !== this.renderGeneration) return;
-          }
-
-          batchSize = Math.max(8, Math.min(256, Math.round(batchSize * 50 / Math.max(1, prepareMs))));
-        }
-
-        const badgeCss = MarkerStyleService.buildBadgeCss(places);
-        const css = [baseCss, badgeCss].filter(Boolean).join('\n');
-
-        resolved = resolveMapSettings({
-          providerName: this.mapProvider, rawBlockSettings: rawSettings, blockPatch,
-          blockOverrides: css !== (baseCss ?? '') ? { css } : undefined,
-          placeCount: places.length,
-        });
-        perf.mark('preparation-complete', { batches: batchCount, places: places.length, durationMs: performance.now() - preparationStarted });
-        labelErrors = (summarizeLabelOutcomes(places, blockSettings, labelOutcomes)?.errors ?? []).map(e => ({ path: e.filePath || e.placeName, error: e.message, type: 'Label Template' }));
-      } finally {
-        progress.remove();
-        this.removeChild(progress);
-      }
+      if (!prepared || myGeneration !== this.renderGeneration) return;
+      resolved = prepared.resolvedSettings;
+      labelErrors = (summarizeLabelOutcomes(places, blockSettings, labelOutcomes)?.errors ?? []).map(e => ({ path: e.filePath || e.placeName, error: e.message, type: 'Label Template' }));
     }
 
+    progress.setPhase({ kind: 'map' });
     const planPerf = createPerformanceMonitor('bases-plan', { places: places.length, provider: this.mapProvider }, { enabled: PlacesPlugin.settings.developerMode });
-    const built = planPerf.measure('build-plan', () => this.buildPlan({ places, overlays: [], resolved, camera, mapSource }));
+    const points = useTiles
+      ? tilePreparedMarkers(places, resolved.config, this.labelCaches) : { places, overlays: [] };
+    const built = planPerf.measure('build-plan', () => this.buildPlan({ ...points, resolved, camera, mapSource }));
 
-    built.errors.push(...labelErrors);
-    if (!await this.applyPlan(provider, built.plan, myGeneration) || myGeneration !== this.renderGeneration) return;
+    built.errors.push(...configurationErrors(resolved), ...labelErrors);
+    const surface = await this.applyPlan(provider, built.plan, myGeneration);
+
+    if (myGeneration !== this.renderGeneration) return;
+    this.mountParameters();
+    if (!surface) return;
+    this.preparedRows = next;
     renderMapContentErrors(this.containerEl, built.errors, CONFIG_ERRORS_CLASS);
 
-    if (this.overlays) {
-      this.attachAsyncOverlayLoad({ places, resolved, camera, mapSource }, myGeneration);
+    if (rawSettings.overlays) {
+      void loadSurfaceOverlays({
+        host: this.containerEl, container: this.mapContainerEl, service: this.overlayService,
+        overlays: rawSettings.overlays, waypointLabelTemplate: resolved.config.waypointLabelTemplate, waypointIconMappings: resolved.config.waypointIconMappings,
+        isStale: () => myGeneration !== this.renderGeneration,
+        buildPlan: ({ overlays, presetRequests }) => this.buildPlan({ places: points.places, resolved, camera, mapSource, overlays: [...points.overlays, ...overlays], presetRequests }).plan,
+      });
     }
+  }
+
+  private mountParameters(): void {
+    this.parameters.mount(this.containerEl, this.mapContainerEl, this.currentMapProcessor);
   }
 
   private async applyPlan(provider: IMapBlockProcessor | null, plan: MapRenderPlan, myGeneration: number): Promise<MapSurfaceController | null> {
@@ -478,8 +653,11 @@ export class PlacesBasesView extends BasesView {
         configHash: hashString36(configSignature),
         planHash: hashString36(plan.signature),
       });
-      existing.setPlan(plan, { source: 'bases-update' });
+      const runtime = { ...plan.runtime, isStale: () => myGeneration !== this.renderGeneration };
+
+      existing.setPlan({ ...plan, runtime }, { source: 'bases-update' });
       await existing.reconcile();
+      if (myGeneration === this.renderGeneration) this.hasRenderedMap = true;
 
       return existing;
     }
@@ -488,7 +666,6 @@ export class PlacesBasesView extends BasesView {
       reason: this.pendingRenderReason,
       provider: this.mapProvider,
       places: plan.places.length,
-      clusteringEnabled: plan.clusteringEnabled,
       configHash: hashString36(configSignature),
       planHash: hashString36(plan.signature),
     });
@@ -500,12 +677,8 @@ export class PlacesBasesView extends BasesView {
     const surface = await renderMapSurface({
       host: this.containerEl,
       mapContainer: this.mapContainerEl,
-      places: plan.places,
       providerName: this.mapProvider,
-      config: plan.config,
-      clusteringEnabled: plan.clusteringEnabled,
       height: plan.config.height,
-      focusOnInteraction: false,
       registerCleanup: false,
       renderPlan: plan,
       onRerenderRequested: reason => {
@@ -518,7 +691,7 @@ export class PlacesBasesView extends BasesView {
     });
 
     if (!surface.rendered || !surface.controller) {
-      this.lastUpdateSignature = null;
+      this.lastConfigSignature = null;
 
       return null;
     }
@@ -535,78 +708,12 @@ export class PlacesBasesView extends BasesView {
     return surface.controller;
   }
 
-  private attachAsyncOverlayLoad(options: Omit<BasesPlanInput, 'overlays'>, generation: number): void {
-    const progress = createOverlayLoadProgress(this.containerEl);
-
-    void this.overlayService.loadOverlays(this.overlays)
-      .then(async overlayResult => {
-        progress.remove();
-        if (generation !== this.renderGeneration) return;
-        const errors: MapContentError[] = overlayResult.errors.map(e => ({ ...e, type: 'Overlay' }));
-
-        if (overlayResult.overlays.length > 0) {
-          const next = this.buildPlan({ ...options, overlays: overlayResult.overlays });
-
-          errors.push(...next.plan.errors.map(e => ({ ...e, type: 'Overlay' })));
-          const controller = getMapSurfaceController(this.mapContainerEl);
-
-          if (controller) {
-            controller.setPlan(next.plan, { source: 'async-overlays' });
-
-            await controller.reconcile();
-          }
-        }
-
-        if (generation === this.renderGeneration) renderMapContentErrors(this.containerEl, errors, OVERLAY_ERRORS_CLASS);
-      })
-      .catch(error => {
-        progress.remove();
-        if (generation !== this.renderGeneration) return;
-        logger.error('Async overlay loading failed', error);
-        renderMapContentErrors(this.containerEl, [{
-          path: 'overlays',
-          error: getErrorMessage(error),
-          type: 'Overlay'
-        }], OVERLAY_ERRORS_CLASS);
-      });
-  }
-
   private logDebug(message: string, details?: Record<string, unknown>): void {
     logger.debug(`${message}`, {
       viewId: this.viewId,
       activeViews: PlacesBasesView.activeViews.size,
       ...(details ?? {}),
     });
-  }
-
-  private showNoPlacesMessage(): void {
-    const messageDiv = this.mapContainerEl.createDiv({ cls: 'places-instructions' });
-
-    messageDiv.createEl('h3', { text: 'No places found to display' });
-
-    messageDiv.createEl('p', { text: 'The Bases query returned no notes with location data.' });
-
-    const methodsDiv = messageDiv.createDiv({ cls: 'places-method' });
-
-    methodsDiv.createEl('h4', { text: 'Add location information to notes:' });
-    const pre = methodsDiv.createEl('pre');
-
-    pre.createEl('code', {
-      text: '---\nLocation: 40.748333, -73.985556\nicon: 🏢\n---'
-    });
-
-    const { locationId, iconId, titleId } = this.propertyMappings;
-
-    if (locationId || iconId || titleId) {
-      const mappingsDiv = messageDiv.createDiv({ cls: 'places-method' });
-
-      mappingsDiv.createEl('h4', { text: 'Current property mappings:' });
-      const mappingsList = mappingsDiv.createEl('ul');
-
-      if (locationId) mappingsList.createEl('li', { text: `Location property: ${this.config.getDisplayName(locationId)}` });
-      if (iconId) mappingsList.createEl('li', { text: `Icon property: ${this.config.getDisplayName(iconId)}` });
-      if (titleId) mappingsList.createEl('li', { text: `Title property: ${this.config.getDisplayName(titleId)}` });
-    }
   }
 
   private cleanupMap(): void {
@@ -628,13 +735,11 @@ export class PlacesBasesView extends BasesView {
   }
 
   private getBasesFilePath(): string | null {
-    const controller = this.queryController as unknown as Record<string, unknown>;
+    const controller = this.queryController;
+    const query = 'query' in controller && isRecord(controller.query) ? controller.query : undefined;
     const candidates = [
-      this.readPath(controller.file),
-      this.readPath(controller.baseFile),
-      this.readString(controller.sourcePath),
-      this.readString(controller.filePath),
-      this.readString(controller.path),
+      this.readPath(query?.file),
+      this.readString('sourcePath' in controller ? controller.sourcePath : undefined),
       this.app.workspace.getActiveFile()?.path ?? null,
       this.scrollEl.closest('[data-path]')?.getAttribute('data-path') ?? null
     ];
@@ -668,87 +773,44 @@ export class PlacesBasesView extends BasesView {
     Menu.forEvent(evt);
   }
 
-  static getViewOptions(): ViewOption[] {
-    const availableProviders = PlacesPlugin.getAllMapProviders();
+  static getViewOptions(config: ViewConfig, providers: ViewProviders): BasesAllOptions[] {
+    const { text, dropdown, style, withCustom } = viewControls(config);
+    const selected = () => selectedProvider(config);
+    const maps = new Set([...providers.maps, selected(), PlacesPlugin.resolveMapProvider()]);
+    const styles = [...maps].flatMap(provider => style(provider, providers.styles(provider), selected));
 
     return [
       {
         displayName: 'Map',
         type: 'group',
         items: [
+          text('From template', 'fromTemplate'),
           {
-            displayName: 'Map provider',
-            type: 'text',
-            key: 'mapProvider',
-            default: DEFAULT_MAP_PROVIDER,
-            placeholder: availableProviders.join(', '),
+            displayName: 'Use default template',
+            type: 'toggle',
+            key: 'useDefaultTemplate',
+            default: true,
           },
-          {
-            displayName: 'Style',
-            type: 'text',
-            key: 'style',
-            placeholder: 'streets, satellite, outdoors, terrain',
-          },
-          {
-            displayName: 'Height',
-            type: 'text',
-            key: 'height',
-            default: DEFAULT_MAP_HEIGHT,
-            placeholder: 'calc(100vh - 200px), 500px, 100vh',
-          },
-          {
-            displayName: 'Initial zoom',
-            type: 'text',
-            key: 'initialZoom',
-            placeholder: '12, 14.5',
-          },
-          {
-            displayName: 'Initial center',
-            type: 'text',
-            key: 'initialCenter',
-            placeholder: '41.408, -75.662',
-          },
-          {
-            displayName: 'Minimum zoom',
-            type: 'text',
-            key: 'minZoom',
-            placeholder: '3',
-          },
+          dropdown('Map provider', 'mapProvider', providers.maps),
+          ...styles,
+          text('Height', 'height', DEFAULT_MAP_HEIGHT),
+          text('Initial zoom', 'initialZoom'),
+          text('Initial center', 'initialCenter'),
+          text('Minimum zoom', 'minZoom'),
           {
             displayName: 'Show labels',
             type: 'toggle',
             key: 'showLabels',
             default: true,
           },
-          {
-            displayName: 'Show current device position',
-            type: 'toggle',
-            key: 'showCurrentDevicePosition',
-            default: PlacesPlugin.settings.showCurrentDevicePosition,
-          },
-          {
-            displayName: 'Marker renderer',
-            type: 'text',
-            key: 'markerRenderer',
-            placeholder: 'native, html',
-          },
-          {
-            displayName: 'Cluster threshold',
-            type: 'text',
-            key: 'clusterThreshold',
-            placeholder: 'Number of places before clustering starts',
-          },
+          dropdown('Marker renderer', 'markerRenderer', MARKER_RENDERERS),
+          text('Cluster threshold', 'clusterThreshold'),
           {
             displayName: 'Cluster GeoJSON overlays',
             type: 'toggle',
             key: 'clusterGeoJsonOverlays',
           },
-          {
-            displayName: 'Cluster appearance',
-            type: 'text',
-            key: 'clusterStyle',
-            placeholder: 'circles or heatmap',
-          },
+          dropdown('Cluster appearance', 'clusterStyle', ['circles', 'heatmap']),
           {
             displayName: 'POI discovery',
             type: 'toggle',
@@ -762,10 +824,11 @@ export class PlacesBasesView extends BasesView {
             default: false,
           },
           {
-            displayName: 'Debug overlay',
-            type: 'toggle',
+            displayName: 'Map diagnostics',
+            type: 'dropdown',
             key: 'debug',
-            default: false,
+            default: 'false',
+            options: { false: 'Off', context: 'Context menu', true: 'Live overlay' },
           },
           {
             displayName: 'Heatmap layer',
@@ -773,152 +836,66 @@ export class PlacesBasesView extends BasesView {
             key: 'heatmapLayer',
             default: false,
           },
-          {
-            displayName: 'Heatmap color scheme',
-            type: 'text',
-            key: 'heatmapColorScheme',
-            placeholder: 'plasma, pastel, viridis, inferno, magma, or #ffffcc,#e31a1c',
-          },
+          text('Heatmap color scheme', 'heatmapColorScheme'),
         ]
+      },
+      {
+        displayName: 'Map controls',
+        type: 'group',
+        items: MAP_CONTROLS.map(({ label, name }) => ({
+          displayName: label, type: 'dropdown' as const, key: `mapControls.${name}`,
+          default: '', options: { '': 'Inherit', true: 'Show', false: 'Hide' },
+        })),
       },
       {
         displayName: 'Terrain',
         type: 'group',
         items: [
-          {
-            displayName: 'Terrain provider',
-            type: 'text',
-            key: 'terrain.provider',
-            placeholder: [...PlacesPlugin.getTerrainProviderNames(), 'aws'].join(', '),
-          },
-          {
-            displayName: 'Exaggeration',
-            type: 'text',
-            key: 'terrain.exaggeration',
-            placeholder: '1.4, 2, 1 @z6, 2.5 @z13',
-          },
-          {
-            displayName: 'Color relief opacity',
-            type: 'text',
-            key: 'terrain.colorRelief.opacity',
-            placeholder: '0.4, 0, 0.7',
-          },
+          ...withCustom(dropdown('Terrain provider', 'terrain.provider', providers.terrain), 'Terrain tile URL', 'customTerrainUrl'),
+          text('Exaggeration', 'terrain.exaggeration'),
+          text('Color relief opacity', 'terrain.colorRelief.opacity'),
         ]
       },
       {
         displayName: 'Tracks',
         type: 'group',
         items: [
-          {
-            displayName: 'Color tracks by',
-            type: 'text',
-            key: 'track.colorBy',
-            placeholder: 'none, elevation, grade, speed, pace',
-          },
-          {
-            displayName: 'Direction arrows',
-            type: 'text',
-            key: 'track.directionArrows',
-            placeholder: '1, 0, 0.5, 2',
-          },
-          {
-            displayName: 'Default track visibility',
-            type: 'text',
-            key: 'track.defaultVisibility',
-            placeholder: 'hidden, visible',
-          },
-          {
-            displayName: 'Grade window',
-            type: 'text',
-            key: 'track.gradeWindow',
-            default: '100ft',
-            placeholder: '100ft, 50m, 0.1mi',
-          },
+          dropdown('Color tracks by', 'track.colorBy', TRACK_COLOR_BY_MODES),
+          text('Direction arrows', 'track.directionArrows'),
+          dropdown('Default track visibility', 'track.defaultVisibility', ['hidden', 'visible']),
+          text('Grade window', 'track.gradeWindow', DEFAULT_SETTINGS.gradeWindow),
           {
             displayName: 'Track outline',
             type: 'toggle',
             key: 'track.outline',
             default: false,
           },
-          {
-            displayName: 'Color legend',
-            type: 'text',
-            key: 'legend',
-            default: 'hidden',
-            placeholder: 'hidden, top, bottom',
-          },
-          {
-            displayName: 'Track labels',
-            type: 'text',
-            key: 'track.labels.visibility',
-            placeholder: 'all, none, start, midpoint, end',
-          },
-          {
-            displayName: 'Track start label',
-            type: 'text',
-            key: 'track.labels.start',
-            placeholder: '{this.title}',
-          },
-          {
-            displayName: 'Track midpoint label',
-            type: 'text',
-            key: 'track.labels.midpoint',
-            placeholder: "{h.round(this.Distance)}",
-          },
-          {
-            displayName: 'Track end label',
-            type: 'text',
-            key: 'track.labels.end',
-            placeholder: 'Finish',
-          },
+          dropdown('Color legend', 'legend', ['hidden', 'top', 'bottom']),
+          dropdown('Track labels', 'track.labels.visibility', ['all', 'none', 'start', 'midpoint', 'end', 'start, midpoint', 'start, end', 'midpoint, end']),
+          text('Track start label', 'track.labels.start'),
+          text('Track midpoint label', 'track.labels.midpoint'),
+          text('Track end label', 'track.labels.end'),
         ]
       },
       {
         displayName: 'Overlays',
         type: 'group',
         items: [
-          {
-            displayName: 'Overlays',
-            type: 'text',
-            key: 'overlays',
-            placeholder: '- path: file.gpx\n  labelTemplate: "{this.name}"',
-          },
+          text('Overlays', 'overlays'),
         ]
       },
       {
         displayName: 'Styling',
         type: 'group',
         items: [
-          {
-            displayName: 'Custom CSS',
-            type: 'text',
-            key: 'css',
-            placeholder: '.places-marker { opacity: 0.8; }',
-          },
-          {
-            displayName: 'Icon styles',
-            type: 'text',
-            key: 'iconStyles',
-            placeholder: 'tag:hiking: opacity: 0.5',
-          },
-          {
-            displayName: 'Label styles',
-            type: 'text',
-            key: 'labelStyles',
-            placeholder: 'tag:favorite: color: gold',
-          },
-          {
-            displayName: 'Label template',
-            type: 'text',
-            key: 'labelTemplate',
-            placeholder: '{this.name.split(",")[0]}',
-          },
-          {
-            displayName: 'Icon rotation',
-            type: 'text',
-            key: 'iconRotation',
-            placeholder: '{this.bearing}',
-          },
+          text('Marker icon rules', 'markerIconRules'),
+          text('Waypoint icons', 'waypointIconMappings'),
+          text('POI filter patterns', 'poiFilterPatterns'),
+          text('Vector map label renames', 'vectorLabelRenames'),
+          text('Icon styles', 'iconStyles'),
+          text('Label styles', 'labelStyles'),
+          text('Label template', 'labelTemplate'),
+          text('Icon rotation', 'iconRotation'),
         ]
       },
       {
@@ -930,21 +907,18 @@ export class PlacesBasesView extends BasesView {
             type: 'property',
             key: 'locationProperty',
             default: 'Location',
-            placeholder: 'Location',
           },
           {
             displayName: 'Title property',
             type: 'property',
             key: 'titleProperty',
             default: '',
-            placeholder: 'title (empty = filename)',
           },
           {
             displayName: 'Icon property',
             type: 'property',
             key: 'iconProperty',
             default: 'icon',
-            placeholder: 'icon',
           },
         ]
       },

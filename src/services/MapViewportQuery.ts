@@ -1,8 +1,46 @@
+import { viewportBounds, wrapLongitude } from 'places-shared/geo';
 import type { MapControlHandle, MapViewState } from "places-shared/services";
 
-const VIEWPORT_PLACEHOLDER = /\{map\.(south|west|north|east|ready|zoom|center\.latitude|center\.longitude|bearing|pitch|width|height)\}/g;
+const VIEWPORT_PLACEHOLDER = /\{map\.((?:buffer\.)?(?:south|west|north|east)|ready|zoom|center\.latitude|center\.longitude|bearing|pitch|width|height)\}/g;
 
-export type MapViewportQueryContext = Pick<MapViewState, 'bounds'> & Partial<Omit<MapViewState, 'bounds'>>;
+type Area = ReturnType<typeof viewportBounds>;
+export type MapViewportQueryContext = Pick<MapViewState, 'bounds'> & Partial<Omit<MapViewState, 'bounds'>> & { buffer?: Area };
+
+function longitudeSpan(area: Area): number {
+  return area.east - area.west + (area.east < area.west ? 360 : 0);
+}
+
+function containsView(buffer: Area, view: Area): boolean {
+  if (view.south < buffer.south || view.north > buffer.north) return false;
+  const span = longitudeSpan(buffer);
+  const offset = view.west - buffer.west;
+
+  return span === 360 || (offset < 0 ? offset + 360 : offset) + longitudeSpan(view) <= span;
+}
+
+export class MapViewportBuffer {
+  private previous?: { area: Area; width: number; height: number };
+
+  read(handle: MapControlHandle | null | undefined): MapViewportQueryContext | undefined {
+    const view = readMapViewport(handle);
+    const area = validArea(view);
+
+    if (!view || !area) return view;
+    const width = longitudeSpan(area);
+    const height = area.north - area.south;
+    const previous = this.previous;
+
+    if (previous && width * 2 > previous.width && height * 2 > previous.height && containsView(previous.area, area)) {
+      return { ...view, buffer: previous.area };
+    }
+    const buffer = viewportBounds(area.west - width / 4, area.south - height / 4,
+      area.west + width * 1.25, area.north + height / 4);
+
+    this.previous = { area: buffer, width, height };
+
+    return { ...view, buffer };
+  }
+}
 
 export function readMapViewport(handle: MapControlHandle | null | undefined): MapViewportQueryContext | undefined {
   if (handle?.getViewState) return handle.getViewState();
@@ -15,42 +53,57 @@ export function queryUsesMapViewport(sql: string | undefined): boolean {
   return (sql ?? '').match(VIEWPORT_PLACEHOLDER) !== null;
 }
 
-export function resolveMapViewportQuery(sql: string, view?: MapViewportQueryContext): string {
+function validArea(view?: MapViewportQueryContext): Area | undefined {
   const bounds = view?.bounds;
   const valid = bounds && [bounds.minLat, bounds.minLng, bounds.maxLat, bounds.maxLng].every(Number.isFinite);
-  const wrap = (longitude: number): number => longitude >= -180 && longitude < 180
-    ? longitude : ((longitude + 180) % 360 + 360) % 360 - 180;
-  const numeric = (value: number | undefined, normalize?: (value: number) => number): number | 'NULL' =>
-    typeof value === 'number' && Number.isFinite(value) ? (normalize ? normalize(value) : value) : 'NULL';
-  const wholeWorld = !valid || bounds.maxLng - bounds.minLng >= 360;
-  const values = {
-    south: valid ? Math.max(-90, bounds.minLat) : -90,
-    north: valid ? Math.min(90, bounds.maxLat) : 90,
-    west: wholeWorld ? -180 : wrap(bounds.minLng),
-    east: wholeWorld ? 180 : wrap(bounds.maxLng),
-    ready: valid ? 1 : 0,
+  return valid ? viewportBounds(bounds.minLng, bounds.minLat, bounds.maxLng, bounds.maxLat) : undefined;
+}
+
+function mapViewportValues(view?: MapViewportQueryContext) {
+  const area = validArea(view);
+  const numeric = (value: number | undefined, normalize?: (value: number) => number): number | null =>
+    typeof value === 'number' && Number.isFinite(value) ? (normalize ? normalize(value) : value) : null;
+  return {
+    ...(area ?? { west: -180, south: -90, east: 180, north: 90 }),
+    ready: area ? 1 : 0,
+    'buffer.south': view?.buffer?.south ?? null,
+    'buffer.west': view?.buffer?.west ?? null,
+    'buffer.north': view?.buffer?.north ?? null,
+    'buffer.east': view?.buffer?.east ?? null,
     zoom: numeric(view?.zoom),
     'center.latitude': numeric(view?.center?.latitude),
-    'center.longitude': numeric(view?.center?.longitude, wrap),
+    'center.longitude': numeric(view?.center?.longitude, wrapLongitude),
     bearing: numeric(view?.bearing, degrees => degrees >= 0 && degrees < 360 ? degrees : ((degrees % 360) + 360) % 360),
     pitch: numeric(view?.pitch),
     width: numeric(view?.width),
     height: numeric(view?.height),
   };
-
-  return sql.replace(VIEWPORT_PLACEHOLDER, (_, key: keyof typeof values) => String(values[key]));
 }
 
-export function subscribeMapViewportQuery(source: string, handle: MapControlHandle, listener: () => void): () => void {
+export function resolveMapViewportQuery(sql: string, view?: MapViewportQueryContext): string {
+  const values: Record<string, number | null> = mapViewportValues(view);
+
+  return sql.replace(VIEWPORT_PLACEHOLDER, (_, key: string) => String(values[key] ?? 'NULL'));
+}
+
+export function mapViewportBindings(view?: MapViewportQueryContext): Record<string, unknown> {
+  const { 'center.latitude': latitude, 'center.longitude': longitude,
+    'buffer.south': south, 'buffer.west': west, 'buffer.north': north, 'buffer.east': east, ...values } = mapViewportValues(view);
+
+  return { ...values, center: { latitude, longitude }, buffer: { south, west, north, east } };
+}
+
+export function subscribeMapViewportQuery(source: string, handle: MapControlHandle, listener: (view: MapViewportQueryContext | undefined) => void, buffer = new MapViewportBuffer()): () => void {
   const tokens = [...new Set(source.match(VIEWPORT_PLACEHOLDER) ?? [])].join(',');
-  let previous = resolveMapViewportQuery(tokens, readMapViewport(handle));
+  let previous = resolveMapViewportQuery(tokens, buffer.read(handle));
 
   return handle.onBoundsChanged?.(() => {
-    const next = resolveMapViewportQuery(tokens, readMapViewport(handle));
+    const view = buffer.read(handle);
+    const next = resolveMapViewportQuery(tokens, view);
 
     if (previous === next) return;
     previous = next;
-    listener();
+    listener(view);
   }) ?? (() => {});
 }
 
@@ -68,22 +121,16 @@ export function viewportParameterNames(baseName: string): ViewportParameterNames
   return { north: suffixed('North'), south: suffixed('South'), east: suffixed('East'), west: suffixed('West'), zoom: suffixed('Zoom') };
 }
 
-export function viewportParameterDeclarations(names: ViewportParameterNames): Array<Record<string, unknown>> {
-  const published: string[] = [names.north, names.south, names.east, names.west, names.zoom];
-
-  return published.map(name => ({ name, type: 'float', control: 'number', default: 0 }));
-}
-
 export function viewportParameterValues(names: ViewportParameterNames, view: MapViewportQueryContext | undefined): Record<string, number> | undefined {
-  const bounds = view?.bounds;
+  const values = mapViewportValues(view);
 
-  if (!bounds || ![bounds.minLat, bounds.minLng, bounds.maxLat, bounds.maxLng].every(Number.isFinite)) return undefined;
+  if (!values.ready) return undefined;
 
   return {
-    [names.north]: Math.min(90, bounds.maxLat),
-    [names.south]: Math.max(-90, bounds.minLat),
-    [names.east]: bounds.maxLng,
-    [names.west]: bounds.minLng,
-    [names.zoom]: typeof view?.zoom === 'number' && Number.isFinite(view.zoom) ? view.zoom : 0,
+    [names.north]: values.north,
+    [names.south]: values.south,
+    [names.east]: values.east,
+    [names.west]: values.west,
+    [names.zoom]: values.zoom ?? 0,
   };
 }

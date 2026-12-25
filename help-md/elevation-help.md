@@ -3,31 +3,30 @@ id: elevation-help
 title: Places Elevation Help
 ---
 
-# Places Elevation Help
+# Places elevation help
 
-Replace or add elevation data for a track and compare with the current elevation profile if present.
+Add or replace track elevation data and compare profiles when the track already has elevations.
 
 {{dynamic:elevationProviders}}
 
-## Basic Usage
+## Basic usage
 
 ~~~places-elevation
-track: [[Pretzel Day Walk]]
+track: [[Lake Scranton Weekend Run]]
 ~~~
 
 ## Settings
 
-| Setting         | Description                                                                                                                                                                            | Examples                                  |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| track           | Track note or file to populate. Defaults to the current note.                                                                                                                          | `[[Pretzel Day Walk]]`                    |
-| provider        | Elevation service to use. Defaults to the first available elevation provider.                                                                                                          | autocomplete suggests installed providers |
-| height          | Preview chart height                                                                                                                                                                   | **320px**, 400px                          |
-| width           | Width of everything the block renders, its legend and info included. A percentage measures the note's width, vw the window's                                                           | **100%**, 800px                           |
-| title           | Chart title                                                                                                                                                                            | "Elevation Replacement Preview"           |
-| showGrid        | Display chart grid lines                                                                                                                                                               | **true**, false                           |
-| showPoints      | Show individual data points                                                                                                                                                            | **false**, true                           |
-| smoothing       | Smooth chart lines                                                                                                                                                                     | **true**, false                           |
-| fillArea        | Shade the area under chart lines                                                                                                                                                       | **false**, true                           |
-| autorefresh     | Re-render when the vault index changes                                                                                                                                                 | **true**, false                           |
-| queryParameters | UI controls that adjust the block without editing it; `queryParametersPosition`, `queryParametersLayout`, and `queryParametersCollapsed` place them. See `places-queryparameters-help` | `- name: limit`                           |
-
+| Setting         | Description                                                                           | Examples                                                                                      |
+| --------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| track           | Track note or file to populate                                                        | `[[Lake Scranton Weekend Run]]`<br>Omitted - the current note                                 |
+| provider        | Elevation service to use                                                              | autocomplete suggests installed providers<br>Omitted - the first available elevation provider |
+| height          | Preview chart height                                                                  | **320px**                                                                                     |
+| width           | Total block width including the legend and information panel                          | **100%** - full note width<br>`100vw` - full window width                                     |
+| title           | Chart title                                                                           | "Elevation Replacement Preview"                                                               |
+| showGrid        | Display chart grid lines                                                              | **true**                                                                                      |
+| showPoints      | Show individual data points                                                           | **false**                                                                                     |
+| smoothing       | Smooth chart lines                                                                    | **true**                                                                                      |
+| fillArea        | Shade the area under chart lines                                                      | **false**                                                                                     |
+| autorefresh     | Re-render when the vault index changes                                                | **true**                                                                                      |
+| queryParameters | Interactive block settings. See `places-queryparameters-help` for controls and layout | `queryParameters:`<br>`  - name: limit`<br>`    type: int`<br>`    default: 10`               |

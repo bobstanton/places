@@ -1,20 +1,20 @@
 ### How to include places in a map
 
-### 1. Use `query:` with [VaultQuery](https://community.obsidian.md/plugins/vaultquery) to find notes
+### Query notes with [VaultQuery](https://community.obsidian.md/plugins/vaultquery)
 
 ~~~places
 query: SELECT * FROM places WHERE path LIKE '%Scranton%'
 ~~~
 
-Dataview is also supported with `dataview` instead of `query`.
+For Dataview queries, use `dataview`.
 
-### 2. Use `places:` with links or details
+### List notes or coordinates
 
 ~~~places
 places:
   - [[Alfredos Pizza Cafe]]
   - [[Poor Richards]]
-  - location: 41.408333, -75.662500
+  - location: 41.408, -75.662
     name: Dunder Mifflin Scranton
     icon: 🏢
   - location: 41.573000, -75.501000
@@ -22,16 +22,16 @@ places:
     icon: 🚜
 ~~~
 
-### 3. Add location information to this note's frontmatter
+### Use the current note's location
 
-```yaml
+~~~yaml
 ---
-Location: 41.408333, -75.662500
+Location: 41.408, -75.662
 icon: 🏢
 ---
-```
+~~~
 
-Then use a `places` code block without other sources:
+Set `Location` in frontmatter and omit other sources from the map block.
 
 ~~~places
 

@@ -1,8 +1,9 @@
+import { readOverlayFields } from 'places-shared/services';
 import { App, Notice } from "obsidian";
 import { StringCompressor, getErrorMessage, logger as rootLogger, scalarToString } from "places-shared/utils";
 
 const logger = rootLogger.scope("OverlayRecompression");
-const OVERLAY_FIELDS = ["Overlay Source", "Overlay Cache"] as const;
+
 
 export function recompressOverlayValue(value: string, level?: number): string {
   const decoded = StringCompressor.decodeAndDecompress(value);
@@ -45,7 +46,9 @@ export class OverlayRecompressor {
         let fileBytesBefore = 0;
         let fileBytesAfter = 0;
 
-        for (const field of OVERLAY_FIELDS) {
+        const { source, cache } = readOverlayFields(frontmatter);
+
+        for (const field of [source.key, cache.key]) {
           const value = scalarToString(frontmatter[field]);
 
           if (!value) continue;

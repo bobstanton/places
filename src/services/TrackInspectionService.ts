@@ -2,7 +2,7 @@ import type { MapPlace } from "places-shared/place";
 import { formatMetricWindow, type TrackInspection, type IPlacesPluginSettings, type MetricWindow } from "places-shared/settings";
 import { getSpeedWindow, inspectTrackData } from 'places/core';
 export { inspectTrackData } from 'places/core';
-import type { TrackData } from 'places-shared/geo';
+import type { Coordinate, TrackData } from 'places-shared/geo';
 import { createPerformanceMonitor } from "places-shared/utils";
 import { trackPreparation } from './TrackPreparationWorker';
 import type { FeatureCollection } from 'geojson';
@@ -24,7 +24,7 @@ export class TrackInspectionService {
   private readonly maxBytes = 32 * 1024 * 1024;
   constructor(private settings: () => IPlacesPluginSettings, private speedWindow?: MetricWindow) {}
 
-  async inspect(place: MapPlace, coordinate: { latitude: number; longitude: number }, sourcePath: string, signal?: AbortSignal): Promise<TrackInspection | null> {
+  async inspect(place: MapPlace, coordinate: Coordinate, sourcePath: string, signal?: AbortSignal): Promise<TrackInspection | null> {
     const path = place.filePath;
     const geometry = place.overlay?.geojson;
 

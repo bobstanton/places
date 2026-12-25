@@ -1,4 +1,5 @@
-import { positionFloatingPanel } from "./FloatingPanelPosition";
+import { createSearchPanel, SearchClasses, stopSearchEvent } from '../ui/MapSearchPanel';
+import { positionFloatingPanel } from "places-shared/ui";
 import { MapPlace } from "places-shared/place";
 import { renderSearchResult } from "places-shared/map";
 import { getPlaceId } from "places-shared/track";
@@ -11,22 +12,16 @@ export interface SearchResult {
 export interface MapSearchCallbacks {
   centerOnPlace: (place: MapPlace) => void;
   highlightPlace: (place: MapPlace) => void;
+  setSearchMatches?: (ids: readonly string[]) => void;
   clearHighlight?: () => void;
   onClose?: () => void;
   renderIcon?: (iconContainer: HTMLElement, iconName: string) => void;
 }
 
-export const SearchClasses = {
-  container: 'places-geocoding-search',
-  input: 'places-geocoding-input',
-  results: 'places-geocoding-results',
-  resultItem: 'places-geocoding-result-item',
-  closeButton: 'places-geocoding-close',
-  hidden: 'places-search-hidden',
-  selectedResult: 'places-marker-search-selected',
-} as const;
+export { SearchClasses } from './MapSearchPanel';
 
 export class MapSearchComponent {
+  private markerObserver?: MutationObserver;
   private container: HTMLElement;
   private input!: HTMLInputElement;
   private resultsEl!: HTMLElement;
@@ -34,8 +29,11 @@ export class MapSearchComponent {
   private places: MapPlace[] = [];
   private results: SearchResult[] = [];
   private currentIndex = 0;
+  private firstResult = 0;
   private callbacks: MapSearchCallbacks;
   private isVisible = false;
+  private loading = false;
+  private awaitingMatch = false;
   private destroyed = false;
   private disposePosition: (() => void) | null = null;
   private disposeDocumentKeys: (() => void) | null = null;
@@ -45,12 +43,17 @@ export class MapSearchComponent {
     this.container = this.createSearchBar(parentContainer);
   }
 
+  setLoading(loading: boolean): void {
+    this.loading = loading;
+  }
+
   setPlaces(places: MapPlace[]): void {
     if (this.destroyed) return;
     this.places = places;
 
     if (this.input.value) {
-      this.performSearch(this.input.value, true);
+      this.performSearch(this.input.value, !this.awaitingMatch);
+      this.awaitingMatch = false;
     }
   }
 
@@ -59,7 +62,7 @@ export class MapSearchComponent {
     this.container.removeClass(SearchClasses.hidden);
     this.isVisible = true;
     this.disposePosition?.();
-    this.disposePosition = positionFloatingPanel(this.parentContainer, this.container);
+    this.disposePosition = positionFloatingPanel(this.parentContainer, this.container, 'map');
     this.input.focus();
   }
 
@@ -70,10 +73,11 @@ export class MapSearchComponent {
     this.disposePosition?.();
     this.disposePosition = null;
     this.input.value = '';
+    this.awaitingMatch = false;
     this.results = [];
     this.currentIndex = 0;
     this.resultsEl.empty();
-    this.callbacks.clearHighlight?.();
+    this.clearHighlight();
     this.callbacks.onClose?.();
   }
 
@@ -90,55 +94,23 @@ export class MapSearchComponent {
   }
 
   private createSearchBar(parent: HTMLElement): HTMLElement {
-    const container = parent.createDiv();
+    const { container, input, results } = createSearchPanel(parent, 'Search markers and waypoints...', () => this.hide());
 
-    container.className = `${SearchClasses.container} ${SearchClasses.hidden}`;
-    parent.insertBefore(container, parent.firstChild);
-
-    this.input = container.createEl('input', {
-      cls: SearchClasses.input,
-      attr: {
-        type: 'text',
-        placeholder: 'Search markers...',
-        spellcheck: 'false'
-      }
+    this.input = input;
+    this.resultsEl = results;
+    results.addEventListener('scroll', () => {
+      if (results.scrollTop + results.clientHeight >= results.scrollHeight - 100) this.appendResults();
     });
-
-    const closeBtn = container.createDiv({ cls: SearchClasses.closeButton, text: '×' });
-
-    closeBtn.setAttribute('aria-label', 'Close search');
-
-    this.resultsEl = container.createDiv({ cls: SearchClasses.results });
-
-    this.resultsEl.addEventListener('wheel', (e) => {
-      const canScrollUp = this.resultsEl.scrollTop > 0;
-      const canScrollDown = this.resultsEl.scrollTop < this.resultsEl.scrollHeight - this.resultsEl.clientHeight;
-
-      if ((e.deltaY < 0 && canScrollUp) || (e.deltaY > 0 && canScrollDown)) {
-        e.stopPropagation();
-      } else if (this.resultsEl.scrollHeight > this.resultsEl.clientHeight) {
-        e.stopPropagation();
-      }
-    }, { passive: true });
-
-    this.resultsEl.addEventListener('touchmove', (e) => {
-      e.stopPropagation();
-    }, { passive: true });
-
-    const stopEvent = (e: Event) => {
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-    };
-
     this.input.dataset.placesSearchInput = 'true';
 
     this.input.addEventListener('input', (e) => {
-      stopEvent(e);
+      stopSearchEvent(e);
       this.performSearch(this.input.value);
+      this.awaitingMatch = this.loading && !this.results.length;
     });
 
     const handleKeydown = (e: KeyboardEvent) => {
-      stopEvent(e);
+      stopSearchEvent(e);
 
       if (e.key === 'Enter') {
         if (this.results.length > 0) {
@@ -159,19 +131,6 @@ export class MapSearchComponent {
     };
 
     this.input.addEventListener('keydown', handleKeydown);
-
-    this.input.addEventListener('keyup', stopEvent);
-    this.input.addEventListener('keypress', stopEvent);
-
-    closeBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      stopEvent(e);
-      this.hide();
-    });
-
-    container.addEventListener('keydown', stopEvent);
-    container.addEventListener('keyup', stopEvent);
-    container.addEventListener('keypress', stopEvent);
 
     const documentKeyHandler = (e: KeyboardEvent) => {
       if (e.target === this.input) {
@@ -205,7 +164,7 @@ export class MapSearchComponent {
       this.results = [];
       this.currentIndex = 0;
       this.resultsEl.empty();
-      this.callbacks.clearHighlight?.();
+      this.clearHighlight();
 
       return;
     }
@@ -214,6 +173,7 @@ export class MapSearchComponent {
       .map((place, index) => ({ place, index }))
       .filter(({ place }) =>
         place.name.toLowerCase().includes(normalizedQuery)
+        || (place.metadata?.isWaypoint && place.originalName?.toLowerCase().includes(normalizedQuery))
       )
       .sort((a, b) => {
         const aStarts = a.place.name.toLowerCase().startsWith(normalizedQuery);
@@ -229,32 +189,76 @@ export class MapSearchComponent {
     this.currentIndex = Math.max(0, selectedIndex);
     this.renderResults();
 
-    if (preserveSelection) {
-      this.resultsEl.scrollTop = scrollTop;
-      if (selectedId !== undefined && selectedIndex < 0) this.callbacks.clearHighlight?.();
+    if (preserveSelection) this.resultsEl.scrollTop = scrollTop;
+    if (!this.results.length) {
+      this.clearHighlight();
 
       return;
     }
 
-    if (this.results.length > 0) {
-      this.navigateToResult(0);
-    } else {
-      this.callbacks.clearHighlight?.();
+    if (selectedId !== undefined && selectedIndex < 0) this.clearHighlight();
+    const ids = new Set<string>();
+
+    for (const { place } of this.results) {
+      const owner = place.metadata?.waypointOwner;
+
+      ids.add(typeof owner === 'string' ? owner : getPlaceId(place));
     }
+    this.callbacks.setSearchMatches?.([...ids]);
+    this.markMatches(ids);
+    if (!preserveSelection) this.navigateToResult(0);
+  }
+
+  private markMatches(ids: Set<string>): void {
+    this.markerObserver?.disconnect();
+    const map = this.parentContainer.querySelector<HTMLElement>('.places-map-container');
+
+    if (!map) return;
+    const selector = '.places-marker[data-place-id]';
+    const mark = (marker: Element) => marker.classList.toggle('places-marker-matched', ids.has(marker.getAttribute('data-place-id') ?? ''));
+
+    map.querySelectorAll<HTMLElement>(selector).forEach(mark);
+    this.markerObserver = new MutationObserver(records => {
+      for (const record of records) {
+        record.addedNodes.forEach(node => {
+          const win = node.ownerDocument?.defaultView;
+
+          if (!win || !(node instanceof win.Element)) return;
+          if (node.matches(selector)) mark(node);
+          node.querySelectorAll(selector).forEach(mark);
+        });
+      }
+    });
+    this.markerObserver.observe(map, { childList: true, subtree: true });
+  }
+
+  private clearHighlight(): void {
+    this.markerObserver?.disconnect();
+    this.markerObserver = undefined;
+    this.parentContainer.querySelectorAll('.places-marker-matched').forEach(marker => marker.classList.remove('places-marker-matched'));
+    this.callbacks.clearHighlight?.();
   }
 
   private renderResults(): void {
     this.resultsEl.empty();
 
     if (this.results.length === 0) {
-      if (this.input.value.trim()) {
-        this.resultsEl.createDiv({ cls: 'places-geocoding-no-results', text: 'No markers found' });
+      if (this.input.value.trim() && !this.loading) {
+        this.resultsEl.createDiv({ cls: 'places-geocoding-no-results', text: 'No markers or waypoints found' });
       }
 
       return;
     }
 
-    this.results.forEach((result, displayIndex) => {
+    this.firstResult = Math.max(0, this.currentIndex - 99);
+    this.appendResults();
+  }
+
+  private appendResults(): void {
+    const start = this.firstResult + this.resultsEl.childElementCount;
+
+    this.results.slice(start, start + 100).forEach((result, offset) => {
+      const displayIndex = start + offset;
       const item = this.resultsEl.createDiv({ cls: SearchClasses.resultItem });
 
       item.setAttribute('data-index', String(displayIndex));
@@ -267,7 +271,7 @@ export class MapSearchComponent {
         name: result.place.name,
         latitude: result.place.latitude,
         longitude: result.place.longitude,
-        address: '',
+        address: result.place.metadata?.isWaypoint ? result.place.subtitle ?? '' : '',
         city: '',
         state: '',
         postalCode: '',
@@ -301,6 +305,10 @@ export class MapSearchComponent {
   }
 
   private updateSelectedResult(): void {
+    const end = this.firstResult + this.resultsEl.childElementCount;
+
+    if (this.currentIndex < this.firstResult || this.currentIndex > end) this.renderResults();
+    else if (this.currentIndex === end) this.appendResults();
     this.resultsEl.querySelectorAll(`.${SearchClasses.resultItem}`).forEach(item => {
       item.removeClass(SearchClasses.selectedResult);
     });

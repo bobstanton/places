@@ -1,3 +1,4 @@
+import { getErrorMessage } from 'places-shared/worker-safe';
 import { GpxParser, parseTrackContent } from 'places/core';
 import type { TrackPreparationRequest, TrackPreparationResponse } from './TrackPreparationProtocol';
 import { packTrackData } from './PackedTrackData';
@@ -11,7 +12,7 @@ self.onmessage = (event: MessageEvent<TrackPreparationRequest>) => {
       ? GpxParser.fromModel(input.model, speedWindow)
       : parseTrackContent(input, speedWindow)) };
   } catch (error) {
-    response = { error: error instanceof Error ? error.message : String(error) };
+    response = { error: getErrorMessage(error) };
   }
 
   self.postMessage(response, { transfer: 'track' in response ? [response.track.values.buffer, response.track.present.buffer] : [] });

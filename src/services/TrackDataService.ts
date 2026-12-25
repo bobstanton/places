@@ -1,29 +1,27 @@
-import { PolylineCodec } from "places-shared/track";
-import { parseTrackContent, type TrackContent } from 'places/core';
+import { markOverlayChanged, overlayRevision } from './OverlayRevision';
+import { parseTrackContent, trackNoteFields, type TrackContent } from 'places/core';
 import { trackPreparation, TrackPreparationWorkerError } from './TrackPreparationWorker';
 import { TFile, App, normalizePath } from "obsidian";
 import { Coordinate, parseCoordinate } from "places-shared/geo";
 import { detectOverlayFormat } from 'places/core';
 import { resolveCurrentSourcePath } from "./SourcePathRenames";
 import { formatMetricWindow, type IPlacesPluginSettings, type MetricWindow } from "places-shared/settings";
-import { IElevationService, buildTrackNoteFrontmatter, type TrackNoteFrontmatterInput, assignFrontmatter } from "places-shared/services";
-import { createOverlayNote } from "./OverlayNoteCreator";
+import { IElevationService, buildTrackNoteFrontmatter, readOverlayFields, replaceOverlayFields, updateTrackStatistics } from "places-shared/services";
 import { getErrorMessage, StringCompressor, scalarToString } from "places-shared/utils";
 import { isTrackFileFormat } from 'places/core';
-import { TrackMetricsCalculator } from 'places/core';
 import { readTrackFileContent } from "./TrackFileReader";
 import { OverlayImportService } from 'places/core';
-import { km } from "places-shared/units";
-import { TrackPoint, TrackData } from 'places-shared/geo';
+import { TrackData } from 'places-shared/geo';
 import { TrackPointProcessor, getSpeedWindow } from 'places/core';
 
 export interface TrackLoadOptions {
   skipCache?: boolean;
+  preserveGpx?: boolean;
   signal?: AbortSignal;
   speedWindow?: MetricWindow;
 }
 import type * as GeoJSON from "geojson";
-import { gpxWaypointToFeature } from 'places/core';
+import { convertTrackDocumentToGeoJson } from 'places/core';
 
 function normalizeTrackPathSetting(pathSetting: string): string {
   let trackPath = pathSetting.trim();
@@ -62,7 +60,9 @@ export class TrackDataService {
     const extension = file.extension.toLowerCase();
 
     const window = options?.speedWindow ?? getSpeedWindow();
-    const prepare = (input: TrackContent) => trackPreparation.prepare(input, window, options?.signal);
+    const prepare = (input: TrackContent) => trackPreparation.prepare(
+      input.format === 'gpx' && options?.preserveGpx ? { ...input, preserveGpx: true } : input, window, options?.signal,
+    );
 
     if (extension === 'md') {
       const steps = this.noteTrackSteps(file, options);
@@ -140,22 +140,10 @@ export class TrackDataService {
     const frontmatterFields = this.buildOverlayFrontmatter(trackData, geojson, "geojson");
 
     await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-      assignFrontmatter(frontmatter, frontmatterFields);
+      replaceOverlayFields(frontmatter, frontmatterFields);
+      updateTrackStatistics(frontmatter, frontmatterFields);
     });
-  }
-
-  // Create a new markdown track note from track data (used by the snap/elevation "Export to new
-  // note" action). The note carries the same GeoJSON `Overlay Source` + metrics frontmatter that
-  // {@link writeOverlayToFile} writes, and an exported note is identical data to an in-place replace,
-  // plus a `places` map block. The note is created next to `sourcePath`; the caller opens it.
-  async createTrackNote(trackData: TrackData, options: { sourcePath?: string; name?: string }): Promise<TFile> {
-    const geojson = JSON.stringify(this.trackDataToGeoJson(trackData));
-
-    return createOverlayNote(this.app, {
-      name: options.name ?? trackData.metadata.name ?? "Places track",
-      sourcePath: options.sourcePath,
-      frontmatter: this.buildOverlayFrontmatter(trackData, geojson, "geojson"),
-    });
+    markOverlayChanged(file);
   }
 
   createFromCoordinates(coordinates: Coordinate[], metadata?: { name?: string; description?: string }): TrackData {
@@ -178,50 +166,16 @@ export class TrackDataService {
   }
 
   buildOverlayFrontmatter(trackData: TrackData, originalContent: string, sourceFormat: 'gpx' | 'geojson' | 'csv' | 'polyline'): Record<string, unknown> {
-    const settings = this.requireSettings();
-    const units = settings.units;
-    const precomputeCache = settings.precomputeOverlayCache;
+    const precomputeCache = this.requireSettings().precomputeOverlayCache;
 
     return {
-      ...buildTrackNoteFrontmatter(this.toFrontmatterInput(trackData), units),
+      ...this.buildTrackStatistics(trackData),
       ...OverlayImportService.buildOverlayFields(originalContent, sourceFormat, precomputeCache)
     };
   }
 
-  // Called by the recalculation commands, which hold the compressed source already.
-  buildOverlayFrontmatterPreservingSource(trackData: TrackData, originalCompressedSource: string): Record<string, unknown> {
-    const units = this.requireSettings().units;
-
-    return {
-      ...buildTrackNoteFrontmatter(this.toFrontmatterInput(trackData), units),
-      "Overlay Source": originalCompressedSource
-    };
-  }
-
-  // A parsed track as the shared frontmatter schema's inputs, in storage units.
-  private toFrontmatterInput(trackData: TrackData): TrackNoteFrontmatterInput {
-    const { metrics, metadata, points } = trackData;
-
-    return {
-      distanceKm: metrics.distance,
-      startCoordinate: points[0],
-      totalPoints: points.length,
-      // Recalculating has to restate this: a stale count left behind from import
-      // is the one number that would still disagree with the recomputed rest.
-      featureCount: trackData.segments?.length,
-      name: metadata.name,
-      description: metadata.description,
-      durationSeconds: metrics.duration !== undefined ? metrics.duration * 3600 : undefined,
-      movingTimeSeconds: metrics.movingTime !== undefined ? metrics.movingTime * 3600 : undefined,
-      averageSpeedKph: metrics.averageSpeed,
-      maxSpeedKph: metrics.maxSpeed,
-      averagePaceMinPerKm: metrics.averagePace,
-      bestPaceMinPerKm: metrics.bestPace,
-      elevationGainMeters: metrics.elevationGain,
-      elevationLossMeters: metrics.elevationLoss,
-      minElevationMeters: metrics.minElevation,
-      maxElevationMeters: metrics.maxElevation,
-    };
+  buildTrackStatistics(trackData: TrackData): Record<string, unknown> {
+    return buildTrackNoteFrontmatter(trackNoteFields(trackData), this.requireSettings().units);
   }
 
   // Parsed tracks keyed by path + data-source variant, valid while the file's
@@ -233,7 +187,7 @@ export class TrackDataService {
   private static readonly NOTE_TRACK_CACHE_MAX = 200;
 
   extractTrackFromNote(file: TFile, options?: TrackLoadOptions): TrackData {
-    const cacheKey = `${file.path}|${options?.skipCache ? 'source' : 'cache'}|${formatMetricWindow(options?.speedWindow ?? getSpeedWindow())}`;
+    const cacheKey = `${file.path}|${overlayRevision(file)}|${options?.skipCache ? 'source' : 'cache'}|${formatMetricWindow(options?.speedWindow ?? getSpeedWindow())}`;
     const cached = TrackDataService.noteTrackCache.get(cacheKey);
 
     if (cached && cached.mtime === file.stat.mtime && cached.size === file.stat.size) {
@@ -248,11 +202,10 @@ export class TrackDataService {
 
     while (!step.done) {
       try {
- step = steps.next(parseTrackContent(step.value, options?.speedWindow)); 
-}
-      catch (error) {
- step = steps.throw(error); 
-}
+        step = steps.next(parseTrackContent(step.value, options?.speedWindow));
+      } catch (error) {
+        step = steps.throw(error);
+      }
     }
 
     const track = step.value;
@@ -278,7 +231,8 @@ export class TrackDataService {
 
     const failures: string[] = [];
 
-    const overlayCache = scalarToString(frontmatter["Overlay Cache"]);
+    const fields = readOverlayFields(frontmatter);
+    const overlayCache = scalarToString(fields.cache.value);
 
     if (!options?.skipCache && overlayCache) {
       try {
@@ -290,7 +244,7 @@ export class TrackDataService {
       }
     }
 
-    const overlaySource = scalarToString(frontmatter["Overlay Source"]);
+    const overlaySource = scalarToString(fields.source.value);
 
     if (overlaySource) {
       try {
@@ -303,7 +257,7 @@ export class TrackDataService {
       }
     }
 
-    const location = scalarToString(frontmatter["Location"]);
+    const location = fields.location.value;
 
     if (location) {
       const coordinate = parseCoordinate(location);
@@ -328,15 +282,7 @@ export class TrackDataService {
     );
   }
 
-  async populateWithElevation(trackData: TrackData, elevationService: IElevationService, options?: { replaceExisting?: boolean }): Promise<TrackData> {
-    if (!elevationService) {
-      throw new Error("Elevation service is not available");
-    }
-
-    if (!options?.replaceExisting && this.hasElevationData(trackData)) {
-      return trackData; // Already has elevation data
-    }
-
+  async populateWithElevation(trackData: TrackData, elevationService: IElevationService): Promise<TrackData> {
     if (trackData.points.length === 0) {
       throw new Error("No track points to populate");
     }
@@ -347,76 +293,41 @@ export class TrackDataService {
       throw new Error(`Elevation service returned ${elevationProfile.points.length} points for ${trackData.points.length} track points`);
     }
 
-    const populatedPoints: TrackPoint[] = elevationProfile.points.map((elevPoint, index) => {
-      const trackPoint = trackData.points[index];
+    let index = 0;
+    const runs = (trackData.segments ?? [trackData.points]).map(segment => segment.map(point => ({
+      ...point, elevationMeters: elevationProfile.points[index++].elevation,
+    })));
+    const processed = TrackPointProcessor.processSegmentedTrackData(runs);
 
-      return {
-        ...trackPoint,
-        latitude: elevPoint.latitude,
-        longitude: elevPoint.longitude,
-        distanceKm: km(elevPoint.distance / 1000), // Convert meters to km
-        elevationMeters: elevPoint.elevation,
-      };
+    return { ...trackData, segments: undefined, ...processed };
+  }
+
+  trackDataToGeoJson(trackData: TrackData): GeoJSON.FeatureCollection {
+    const { metadata, points, waypoints } = trackData;
+    let start = 0;
+    const segments = trackData.segments?.map(segment => {
+      const end = start + segment.length;
+      const updated = points.slice(start, end);
+
+      start = end;
+
+      return updated;
     });
 
-    const populatedMetrics = TrackMetricsCalculator.calculate(populatedPoints);
+    const runs = segments && start === points.length ? segments : [points];
+    const counts = metadata.featureSegmentCounts;
+    const groups = counts && counts.reduce((sum, count) => sum + count, 0) === runs.length ? counts : [runs.length];
+    let offset = 0;
 
-    const populatedTrackData: TrackData = {
-      ...trackData,
-      points: populatedPoints,
-      metrics: populatedMetrics
-    };
+    return convertTrackDocumentToGeoJson({
+      metadata, routes: [], waypoints,
+      tracks: groups.map((count, index) => {
+        const group = runs.slice(offset, offset + count);
 
-    return populatedTrackData;
-  }
-  decodePolylineToCoordinates(encodedPolyline: string): Coordinate[] {
-    return PolylineCodec.decode(encodedPolyline);
-  }
+        offset += count;
 
-  trackDataToGeoJson(trackData: TrackData, options?: { strokeColor?: string; strokeWidth?: number }): GeoJSON.FeatureCollection {
-    const features: GeoJSON.Feature[] = [];
-
-    if (trackData.points.length > 0) {
-      const coordinates = trackData.points.map(point => {
-        const coord: number[] = [point.longitude, point.latitude];
-
-        if (point.elevationMeters !== undefined) {
-          coord.push(point.elevationMeters);
-        }
-
-        return coord;
-      });
-
-      // Only stamp simplestyle when a caller supplies an intentional style. A track carries no
-      // baked default, and a renderer's own default (or an explicit overlay style) applies instead
-      // of a hardcoded stroke masquerading as a per-feature choice.
-      const properties: Record<string, unknown> = {
-        name: trackData.metadata?.name,
-        description: trackData.metadata?.description,
-      };
-
-      if (options?.strokeColor !== undefined) properties.stroke = options.strokeColor;
-      if (options?.strokeWidth !== undefined) properties['stroke-width'] = options.strokeWidth;
-
-      features.push({
-        type: 'Feature',
-        properties,
-        geometry: {
-          type: 'LineString',
-          coordinates
-        }
-      });
-    }
-
-    if (trackData.waypoints && trackData.waypoints.length > 0) {
-      for (const waypoint of trackData.waypoints) {
-        features.push(gpxWaypointToFeature(waypoint, { markerSymbol: "marker" }));
-      }
-    }
-
-    return {
-      type: 'FeatureCollection',
-      features
-    };
+        return { name: index === 0 ? metadata.name : undefined, description: index === 0 ? metadata.description : undefined, segments: group };
+      }),
+    }, { deferTrackData: true }).geojson;
   }
 }

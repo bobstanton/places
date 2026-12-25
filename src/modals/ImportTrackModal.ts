@@ -1,15 +1,17 @@
 import { App, Modal, Platform, Setting } from "obsidian";
-import { OverlayImportResult } from 'places/core';
+import { MULTI_TRACK_MODES, OverlayImportResult } from 'places/core';
+import type { MultiTrackMode } from 'places/core';
 import { OverlayImportService } from 'places/core';
 import { overlayFormatFromContent } from 'places/core';
-import { bytesToBase64 } from "places-shared/utils";
+import { bytesToBase64, isOneOf } from "places-shared/utils";
 
-type ImportMode = "current" | "new";
+const IMPORT_MODES = ["current", "new"] as const;
+
+type ImportMode = typeof IMPORT_MODES[number];
 type FileType = "gpx" | "fit" | "geojson" | "csv" | "unknown";
-type MultiTrackMode = "combined" | "separate";
 
 export class ImportTrackModal extends Modal {
-  onSubmit: (results: OverlayImportResult[], importMode: ImportMode, targetFolder?: string, sourceFilename?: string) => void;
+  onSubmit: (results: OverlayImportResult[], importMode: ImportMode, sourceFilename: string | undefined, waypointsNote: boolean) => void;
   input!: string;
   validationDiv!: HTMLDivElement;
   private overlayImportService: OverlayImportService;
@@ -24,7 +26,7 @@ export class ImportTrackModal extends Modal {
 
   constructor(
     app: App,
-    onSubmit: (results: OverlayImportResult[], importMode: ImportMode, targetFolder?: string, sourceFilename?: string) => void,
+    onSubmit: (results: OverlayImportResult[], importMode: ImportMode, sourceFilename: string | undefined, waypointsNote: boolean) => void,
     hasActiveFile: boolean = false,
     initialGpxImportMode: MultiTrackMode = "combined",
     initialGeoJsonImportMode: MultiTrackMode = "combined",
@@ -38,7 +40,7 @@ export class ImportTrackModal extends Modal {
     this.geoJsonImportMode = initialGeoJsonImportMode;
   }
 
-  onOpen() {
+  override onOpen() {
     const { contentEl } = this;
 
     contentEl.createEl("h1", { text: "Import track data" });
@@ -49,8 +51,8 @@ export class ImportTrackModal extends Modal {
      
     const textarea = textareaContainer.createEl("textarea", { attr: { spellcheck: "false", placeholder: "Paste GPX, GeoJSON, or CSV content here or select a file from below" } });
 
-    textarea.addEventListener("input", (e) => {
-      this.input = (e.target as HTMLTextAreaElement).value;
+    textarea.addEventListener("input", () => {
+      this.input = textarea.value;
 
       if (this.input) {
         this.fileType = this.detectFileType(this.input);
@@ -77,9 +79,9 @@ export class ImportTrackModal extends Modal {
               input.accept = ".gpx,.fit,.geojson,.json,.csv,application/gpx+xml,application/vnd.ant.fit,application/geo+json,application/json,text/csv,text/xml,application/xml";
             }
 
-            input.onchange = (e) => {
+            input.onchange = () => {
               void (async () => {
-                const file = (e.target as HTMLInputElement).files?.[0];
+                const file = input.files?.[0];
 
                 if (file) {
                   const content = file.name.toLowerCase().endsWith('.fit')
@@ -137,7 +139,7 @@ export class ImportTrackModal extends Modal {
 
             if (!result) return;
 
-            this.onSubmit(result, this.importMode, undefined, this.sourceFilename);
+            this.onSubmit(result, this.importMode, this.sourceFilename, this.fileType === "gpx" && this.gpxImportMode === "separate");
             this.close();
           }));
   }
@@ -180,7 +182,8 @@ export class ImportTrackModal extends Modal {
             .addOption("separate", "Import as separate notes")
             .setValue(currentMode)
             .onChange((value: string) => {
-              const mode = value as MultiTrackMode;
+              if (!isOneOf(MULTI_TRACK_MODES, value)) return;
+              const mode = value;
 
               if (isGeoJson) {
                 this.geoJsonImportMode = mode;
@@ -212,13 +215,13 @@ export class ImportTrackModal extends Modal {
 
         dropdown.setValue(this.importMode);
         dropdown.onChange((value: string) => {
-          this.importMode = value as ImportMode;
+          if (isOneOf(IMPORT_MODES, value)) this.importMode = value;
         });
       })
       .settingEl;
   }
 
-  onClose() {
+  override onClose() {
     const { contentEl } = this;
 
     contentEl.empty();
@@ -241,8 +244,7 @@ export class ImportTrackModal extends Modal {
         return this.parseGeoJson(input);
       case "csv":
         return this.parseCsv(input);
-      default:
-         
+      case "unknown":
         this.validationDiv.textContent = "Unrecognized content. Expected GPX, FIT, GeoJSON, or CSV.";
         this.validationDiv.classList.add("places-validation-error");
 

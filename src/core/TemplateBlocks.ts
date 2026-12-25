@@ -1,3 +1,4 @@
+import { scanMarkdownFences, fenceBody, type MarkdownFence } from './MarkdownFences';
 export const TEMPLATE_BLOCK_LANGUAGE = "places-template";
 
 export interface TemplateReference {
@@ -21,53 +22,28 @@ export function parseTemplateReference(raw: string): TemplateReference | undefin
   return linkpath ? { linkpath, heading: heading || undefined } : undefined;
 }
 
-const FENCE_PATTERN = /^(\s*)(`{3,}|~{3,})\s*([A-Za-z][\w-]*)?\s*/u;
-
 export function extractTemplateBlock(markdown: string, heading?: string): string | undefined {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  const [start, end] = heading ? headingRange(lines, heading) : [0, lines.length];
+  const lines = markdown.split(/\r?\n/);
+  const fences = scanMarkdownFences(lines);
+  const [start, end] = heading ? headingRange(lines, heading, fences) : [0, lines.length];
 
   if (start < 0) return undefined;
+  const block = fences.find(fence => fence.language === TEMPLATE_BLOCK_LANGUAGE && fence.start >= start && fence.start < end);
 
-  for (let index = start; index < end; index++) {
-    const opening = lines[index].match(FENCE_PATTERN);
-
-    if (!opening || opening[3] !== TEMPLATE_BLOCK_LANGUAGE) continue;
-
-    const [, indent, fence] = opening;
-    const closing = new RegExp(`^\\s*${fence[0] === "~" ? "~" : "`"}{${fence.length},}\\s*$`, "u");
-    const body: string[] = [];
-
-    for (let line = index + 1; line < end; line++) {
-      if (closing.test(lines[line])) return body.join("\n");
-      body.push(indent && lines[line].startsWith(indent) ? lines[line].slice(indent.length) : lines[line]);
-    }
-
-    return body.join("\n");
-  }
-
-  return undefined;
+  return block && fenceBody(lines, block);
 }
 
-function headingRange(lines: string[], heading: string): [number, number] {
+function headingRange(lines: string[], heading: string, fences: MarkdownFence[]): [number, number] {
   const wanted = heading.trim().toLowerCase();
   let level = 0;
   let start = -1;
-  let fence: string | undefined;
+  let next = 0;
 
   for (let index = 0; index < lines.length; index++) {
-    const fenceMatch = lines[index].match(FENCE_PATTERN);
-
-    if (fenceMatch) {
-      const marker = fenceMatch[2];
-
-      if (fence === undefined) fence = marker;
-      else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined;
-
+    if (index === fences[next]?.start) {
+      index = fences[next++].end;
       continue;
     }
-
-    if (fence !== undefined) continue;
 
     const match = lines[index].match(/^(#{1,6})\s+(.*?)\s*$/u);
 

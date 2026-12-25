@@ -1,12 +1,19 @@
+import { isElementNode } from "places/core";
 import { type IPlacesPluginSettings } from "places-shared/settings";
 import { bytesToBase64, getErrorMessage, logger } from "places-shared/utils";
 import { App, Notice, Platform, TFile, normalizePath } from "obsidian";
 import { OverlayImportService } from 'places/core';
 import { OverlayImportResult } from 'places/core';
-import { ImportErrorHandler } from "./services/ImportErrorHandler";
-import { ensureVaultFolder, getAvailableVaultPath, resolveNewNoteFolder } from "places-shared/obsidian/utils";
-import { serializeTrackDocumentToGpx, type TrackDocumentModel } from 'places/core';
-import { assignFrontmatter } from "places-shared/services";
+import * as ImportErrorHandler from "./services/ImportErrorHandler";
+import type { TrackImportController } from "./controllers/TrackImportController";
+
+function isFileEntry(entry: FileSystemEntry): entry is FileSystemFileEntry {
+  return entry.isFile;
+}
+
+function isDirectoryEntry(entry: FileSystemEntry): entry is FileSystemDirectoryEntry {
+  return entry.isDirectory;
+}
 
 interface FileWithPath {
   file: File;
@@ -17,12 +24,14 @@ interface FileWithPath {
 export class DragDropHandler {
   private app: App;
   private overlayImportService: OverlayImportService;
+  private tracks: TrackImportController;
   private getSettings: () => IPlacesPluginSettings;
   private dragLeaveCleanupTimeout?: number;
 
-  constructor(app: App, overlayImportService: OverlayImportService, getSettings: () => IPlacesPluginSettings) {
+  constructor(app: App, overlayImportService: OverlayImportService, tracks: TrackImportController, getSettings: () => IPlacesPluginSettings) {
     this.app = app;
     this.overlayImportService = overlayImportService;
+    this.tracks = tracks;
     this.getSettings = getSettings;
   }
 
@@ -43,7 +52,7 @@ export class DragDropHandler {
 
     let targetFolder: string | undefined;
     let targetFile: TFile | undefined;
-    const target = evt.target as HTMLElement;
+    const target = isElementNode(evt.targetNode) ? evt.targetNode : null;
 
     const navFile = this.getNavFileFromTarget(target);
 
@@ -54,7 +63,7 @@ export class DragDropHandler {
     if (this.getSettings().importDropOnNote === 'update') {
       // Editor drops: capture-phase handler runs before Obsidian's editor-drop event,
       // and handleEditorDrop() never fires for track files. Detect editor area here.
-      if (!targetFile && (target.closest('.cm-editor') || target.closest('.markdown-source-view'))) {
+      if (!targetFile && (target?.closest('.cm-editor') || target?.closest('.markdown-source-view'))) {
         const activeFile = this.app.workspace.getActiveFile();
 
         if (activeFile) {
@@ -65,13 +74,13 @@ export class DragDropHandler {
     }
 
     if (!targetFolder) {
-      const folderEl = target.closest('.nav-folder');
+      const folderEl = target?.closest('.nav-folder');
 
       if (folderEl) {
         const folderTitle = folderEl.querySelector('.nav-folder-title');
 
         if (folderTitle) {
-          const folderPath = (folderTitle as HTMLElement).dataset?.path || folderTitle.getAttribute('data-path');
+          const folderPath = folderTitle.getAttribute('data-path');
 
           if (folderPath) {
             targetFolder = folderPath;
@@ -127,8 +136,8 @@ export class DragDropHandler {
       });
   }
 
-  private getNavFileFromTarget(target: HTMLElement): TFile | undefined {
-    const fileEl = target.closest('.nav-file');
+  private getNavFileFromTarget(target: Element | null): TFile | undefined {
+    const fileEl = target?.closest('.nav-file');
 
     if (!fileEl) {
       return undefined;
@@ -140,7 +149,7 @@ export class DragDropHandler {
       return undefined;
     }
 
-    const filePath = (fileTitle as HTMLElement).dataset?.path || fileTitle.getAttribute('data-path');
+    const filePath = fileTitle.getAttribute('data-path');
 
     if (!filePath?.endsWith('.md')) {
       return undefined;
@@ -291,11 +300,9 @@ export class DragDropHandler {
 
   // basePath is the path from the dropped folder root to this entry's parent.
   private async readEntry(entry: FileSystemEntry, basePath: string): Promise<FileWithPath[]> {
-    if (entry.isFile) {
-      const fileEntry = entry as FileSystemFileEntry;
-
+    if (isFileEntry(entry)) {
       return new Promise((resolve) => {
-        fileEntry.file(
+        entry.file(
           (file) => {
             if (this.isTrackFile(file.name)) {
               const relativePath = basePath ? `${basePath}/${file.name}` : file.name;
@@ -308,9 +315,8 @@ export class DragDropHandler {
           () => resolve([]) // Error reading file
         );
       });
-    } else if (entry.isDirectory) {
-      const dirEntry = entry as FileSystemDirectoryEntry;
-      const reader = dirEntry.createReader();
+    } else if (isDirectoryEntry(entry)) {
+      const reader = entry.createReader();
       const newBasePath = basePath ? `${basePath}/${entry.name}` : entry.name;
 
       return new Promise((resolve) => {
@@ -373,21 +379,6 @@ export class DragDropHandler {
             continue;
           } else if (gpxImportMode === "one-per-track") {
             results = this.overlayImportService.parseGpxTracksAsSeparate(content);
-
-            if (results && results.length > 0) {
-              const allWaypoints = results.flatMap(r => r.waypoints ?? []);
-              const parsedDocument = results[0].parsedDocument;
-
-              if (allWaypoints.length > 0 && parsedDocument) {
-                await this.createWaypointsNote(file.name, targetFolder, parsedDocument, relativeFolder);
-                successCount++;
-
-                results.forEach(result => {
-                  result.waypoints = [];
-                });
-              }
-            }
-
             errorMessage = "No tracks or routes found";
           } else {
             results = this.overlayImportService.parseGpxForImport(content);
@@ -420,18 +411,15 @@ export class DragDropHandler {
         }
 
         if (results.length > 0) {
-          for (let i = 0; i < results.length; i++) {
-            if (i === 0 && targetFile) {
-              await this.updateExistingNote(targetFile, results[i]);
-            } else {
-              const folder = targetFile ? targetFile.parent?.path : targetFolder;
+          const outcome = await this.tracks.importTracks(results, {
+            filename: file.name,
+            target: targetFile,
+            folder: targetFolder,
+            subfolder: relativeFolder,
+            waypointsNote: fileName.endsWith(".gpx") && gpxImportMode === "one-per-track",
+          });
 
-              await this.createNoteFromImport(results[i], file.name, folder, relativeFolder);
-            }
-
-            successCount++;
-          }
-
+          successCount += outcome.created.length + outcome.updated.length;
           targetFile = undefined;
         } else {
           failCount++;
@@ -444,90 +432,5 @@ export class DragDropHandler {
     }
 
     ImportErrorHandler.handleBatchImportResult(successCount, failCount, errors);
-  }
-
-  private async updateExistingNote(targetFile: TFile, result: OverlayImportResult): Promise<void> {
-    const generatedFrontmatter = this.overlayImportService.buildImportFrontmatter(result, {
-      name: targetFile.basename,
-      path: targetFile.path,
-    });
-
-    await this.app.fileManager.processFrontMatter(targetFile, (frontmatter: Record<string, unknown>) => {
-      const existingIcon = typeof frontmatter.icon === 'string' && frontmatter.icon.trim() !== ''
-        ? frontmatter.icon
-        : undefined;
-
-      assignFrontmatter(frontmatter, generatedFrontmatter);
-      if (existingIcon !== undefined) frontmatter.icon = existingIcon;
-    });
-  }
-
-  private async createNoteFromImport(result: OverlayImportResult, filename: string, targetFolder?: string, relativeFolder?: string): Promise<void> {
-    const noteName = this.overlayImportService.formatOverlayNoteName(result, filename);
-    const baseFolder = this.resolveTargetFolder(targetFolder);
-    const folderPath = relativeFolder
-      ? (baseFolder ? `${baseFolder}/${relativeFolder}` : relativeFolder)
-      : baseFolder;
-    const notePath = folderPath ? `${folderPath}/${noteName}.md` : `${noteName}.md`;
-    const finalPath = await this.getUniqueNotePath(notePath);
-
-    const noteContent = "";
-
-    try {
-      const newFile = await this.app.vault.create(normalizePath(finalPath), noteContent);
-
-      const generatedFrontmatter = this.overlayImportService.buildImportFrontmatter(result, {
-        name: noteName,
-        path: finalPath,
-      });
-
-      await this.app.fileManager.processFrontMatter(newFile, (frontmatter: Record<string, unknown>) => {
-        assignFrontmatter(frontmatter, generatedFrontmatter);
-      });
-    } catch (error) {
-      logger.error(error);
-
-      throw error;
-    }
-  }
-
-  private async createWaypointsNote(filename: string, targetFolder: string | undefined, parsedDocument: TrackDocumentModel, relativeFolder?: string): Promise<void> {
-    const baseName = filename.replace(/\.gpx$/i, '');
-    const waypointsNoteName = `${baseName} - Waypoints`;
-    const baseFolder = this.resolveTargetFolder(targetFolder);
-    const folderPath = relativeFolder
-      ? (baseFolder ? `${baseFolder}/${relativeFolder}` : relativeFolder)
-      : baseFolder;
-    const notePath = folderPath ? `${folderPath}/${waypointsNoteName}.md` : `${waypointsNoteName}.md`;
-    const finalPath = await this.getUniqueNotePath(notePath);
-
-    try {
-      const newFile = await this.app.vault.create(normalizePath(finalPath), "");
-
-      const waypointsOnly: TrackDocumentModel = { ...parsedDocument, tracks: [], routes: [] };
-      const waypointsOnlyGpx = serializeTrackDocumentToGpx(waypointsOnly);
-
-      const precomputeCache = this.getSettings().precomputeOverlayCache;
-      const overlayFields = OverlayImportService.buildOverlayFields(waypointsOnlyGpx, 'gpx', precomputeCache, waypointsOnly);
-
-      await this.app.fileManager.processFrontMatter(newFile, (frontmatter: Record<string, unknown>) => {
-        assignFrontmatter(frontmatter, overlayFields);
-      });
-    } catch (error) {
-      logger.error(error);
-
-      throw error;
-    }
-  }
-
-  // An explicit drop target wins; otherwise the shared new-note folder policy.
-  private resolveTargetFolder(targetFolder?: string): string {
-    return targetFolder ?? resolveNewNoteFolder(this.app);
-  }
-
-  private async getUniqueNotePath(notePath: string): Promise<string> {
-    await ensureVaultFolder(this.app, notePath);
-
-    return getAvailableVaultPath(this.app, notePath);
   }
 }

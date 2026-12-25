@@ -1,34 +1,20 @@
+import { isWorkerConstructor } from "places/core";
 import { logger as rootLogger } from "places-shared/utils";
 
 import { Platform } from "obsidian";
-import { Meters } from "places-shared/units";
 
 // @ts-expect-error esbuild-plugin-inline-worker transforms this import into a Worker constructor.
 import FrequencyWorker from "../workers/frequency-analysis.worker";
 
-import { FrequencyTrackData, FrequencyAnalysisResult, StrategyOptions } from 'places/core/strategies';
+import { FrequencyTrackData, FrequencyAnalysisResult, StrategyOptions, type FrequencyStrategyName } from 'places/core/strategies';
+
+import { packFrequencyTracks, restoreFrequencyResult, type FrequencyRequest, type FrequencyResult, type FrequencyResponse } from '../workers/FrequencyProtocol';
 
 const logger = rootLogger.scope('FrequencyWorkerManager');
-const FrequencyWorkerConstructor = FrequencyWorker as unknown as new () => Worker;
-
-interface WorkerRequest {
-  type: 'analyze';
-  id: string;
-  strategy: string;
-  tracks: FrequencyTrackData[];
-  options: Omit<StrategyOptions, 'onProgress' | 'gridSize'> & { gridSize?: number };
-}
-
-interface WorkerResponse {
-  type: 'result' | 'progress' | 'error';
-  id: string;
-  result?: FrequencyAnalysisResult;
-  message?: string;
-  error?: string;
-}
+const FrequencyWorkerConstructor: unknown = FrequencyWorker;
 
 interface PendingRequest {
-  resolve: (result: FrequencyAnalysisResult) => void;
+  resolve: (result: FrequencyResult) => void;
   reject: (error: Error) => void;
   onProgress?: (message: string) => void;
 }
@@ -44,7 +30,7 @@ class FrequencyWorkerManager {
   }
 
   private ensureWorker(): Worker {
-    if (!this.isSupported) {
+    if (!this.isSupported || !isWorkerConstructor(FrequencyWorkerConstructor)) {
       throw new Error('Web Workers are not supported in this environment');
     }
 
@@ -53,7 +39,7 @@ class FrequencyWorkerManager {
 
       this.worker = worker;
 
-      worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      worker.onmessage = (event: MessageEvent<FrequencyResponse>) => {
         this.handleWorkerMessage(event.data);
       };
 
@@ -70,7 +56,7 @@ class FrequencyWorkerManager {
     return this.worker;
   }
 
-  private handleWorkerMessage(response: WorkerResponse): void {
+  private handleWorkerMessage(response: FrequencyResponse): void {
     const pending = this.pendingRequests.get(response.id);
 
     if (!pending) {
@@ -81,12 +67,7 @@ class FrequencyWorkerManager {
 
     switch (response.type) {
       case 'result':
-        if (response.result) {
-          pending.resolve(response.result);
-        } else {
-          pending.reject(new Error('Worker returned no result'));
-        }
-
+        pending.resolve(response.result);
         this.pendingRequests.delete(response.id);
         break;
 
@@ -104,36 +85,27 @@ class FrequencyWorkerManager {
     }
   }
 
-  // @param strategy - Strategy name ('density-cloud', 'opacity-stacking', 'track-corridor')
-  async analyze(
-    strategy: string,
-    tracks: FrequencyTrackData[],
-    options: {
-      gridSize?: Meters;
-      minFrequency: number;
-      maxSegments: number;
-      onProgress?: (message: string) => void;
-      minOpacity?: number;
-      maxOpacity?: number;
-    }
-  ): Promise<FrequencyAnalysisResult> {
+  async analyze(strategy: FrequencyStrategyName, tracks: FrequencyTrackData[], options: Omit<StrategyOptions, 'isMobile'>): Promise<FrequencyAnalysisResult> {
     const worker = this.ensureWorker();
     const id = `request-${++this.requestCounter}`;
 
-    return new Promise((resolve, reject) => {
+    const packed = await packFrequencyTracks(tracks);
+
+    if (worker !== this.worker) throw new Error('Worker terminated');
+
+    const result = await new Promise<FrequencyResult>((resolve, reject) => {
       this.pendingRequests.set(id, {
         resolve,
         reject,
         onProgress: options.onProgress
       });
 
-      const request: WorkerRequest = {
-        type: 'analyze',
+      const request: FrequencyRequest = {
         id,
         strategy,
-        tracks,
+        tracks: packed,
         options: {
-          gridSize: options.gridSize ? Number(options.gridSize) : undefined,
+          gridSize: options.gridSize,
           minFrequency: options.minFrequency,
           maxSegments: options.maxSegments,
           minOpacity: options.minOpacity,
@@ -142,8 +114,15 @@ class FrequencyWorkerManager {
         }
       };
 
-      worker.postMessage(request);
+      try {
+        worker.postMessage(request, [packed.values.buffer]);
+      } catch (error) {
+        this.pendingRequests.delete(id);
+        throw error;
+      }
     });
+
+    return restoreFrequencyResult(result, tracks);
   }
 
   terminate(): void {
@@ -156,10 +135,6 @@ class FrequencyWorkerManager {
       this.worker.terminate();
       this.worker = null;
     }
-  }
-
-  hasPendingRequests(): boolean {
-    return this.pendingRequests.size > 0;
   }
 }
 

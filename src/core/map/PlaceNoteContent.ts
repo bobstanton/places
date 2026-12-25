@@ -36,7 +36,7 @@ export function resolvePlaceNoteIcon(request: PlaceNoteRequest, preparedTags = r
       return matchMarkerIconRule([], note?.name ?? placeNoteName(request), note?.path) || undefined;
     case 'track':
     case 'route-overlay':
-      return undefined;
+      return matchMarkerIconRule([], note?.name ?? request.name, note?.path) || undefined;
   }
 }
 
@@ -61,6 +61,7 @@ export function buildPlaceNoteContent(request: PoiPlaceNoteRequest | LocationPla
   if (request.kind === 'place') {
     if (request.address?.trim()) frontmatter['Address'] = request.address;
     if (request.website?.trim()) frontmatter['Website'] = request.website;
+    if (request.sourceId) frontmatter['Source ID'] = request.sourceId;
     if (tags.length > 0) frontmatter['tags'] = tags;
   }
 
@@ -144,7 +145,7 @@ const POI_CLASS_ICONS: Record<string, string> = {
   shop: '🛒', store: '🛒',
   supermarket: '🏪', grocery: '🏪',
   mall: '🏬',
-  museum: '🏛️',
+  museum: '🏛️', landmark: '🏛️',
   theatre: '🎭', theater: '🎭',
   cinema: '🎬',
   library: '📚',

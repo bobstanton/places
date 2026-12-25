@@ -1,38 +1,45 @@
-import { Component, MarkdownRenderer, loadPrism } from 'obsidian';
+import type { ExtensionBlockInput } from 'places-shared/settings';
+import { normalizeExtensionSettings } from './settings/ExtensionSettingsValues';
 import { formatMetersInSystem, meters } from "places-shared/units";
 import { trackPreparation } from './services/TrackPreparationWorker';
-import { logger as rootLogger, clamp } from "places-shared/utils";
+import { logger as rootLogger, clamp, isRecord, loggedRequestUrl, createPerformanceMonitor } from "places-shared/utils";
+import { applyExtensionDefaults, extensionOverrides, loadSettings, mergePendingSettingsChanges, settingsJson, settingsOverrides } from './settings/SyncedSettings';
+import { isSettingKey, LINE_LIST_KEYS } from './settings/SettingKeys';
 import { installPlacesGlobalErrorCapture } from "./services/GlobalErrorCapture";
-import { CodeBlockReader, DEFAULT_SPEED_WINDOW, parseMetricWindow } from "places-shared/settings";
-import { applyBlockWidth } from "places-shared/obsidian/ui";
+import { checkForRelease } from "obsidian-update-notice";
+import { CodeBlockReader, DEFAULT_SPEED_WINDOW, parseInitialZoom, parseMetricWindow } from "places-shared/settings";
+import { applyBlockWidth, previewCallers } from "places-shared/obsidian/ui";
 import { setSpeedWindow } from 'places/core';
 import { normalizeConsoleLogLevel } from 'obsidian-debug-logger';
-import { App, DataAdapter, Editor, Events, MarkdownPostProcessorContext, Notice, Plugin, addIcon, Platform, requestUrl, setIcon, stringifyYaml } from "obsidian";
+import { App, Editor, Events, MarkdownView, MarkdownPostProcessorContext, Notice, Plugin, addIcon, Platform, requestUrl, setIcon } from "obsidian";
 import { createPlacesCompletionExtension } from "./editor/PlacesCompletionExtension";
 import { placesHighlightPlugin } from "./editor/PlacesHighlightExtension";
-import { getVaultQueryAPI, VAULTQUERY_API_READY_EVENT, type SqlSyntax } from 'vaultquery/api';
+import { getVaultQueryAPI, VAULTQUERY_API_READY_EVENT } from 'vaultquery/api';
+import type { IVaultQueryAPI } from 'vaultquery/api';
 import { placesIndentExtension } from "./editor/PlacesIndentExtension";
 import { AggregatorApiService } from "./places-services/AggregatorApiService";
 import { configureOverlayDecodeCache } from "./services/OverlayDecodeCache";
-import { CURRENT_MARKER_ICON_RULES_REVISION, CURRENT_WAYPOINT_ICON_MAPPINGS_REVISION, configureMarkerIconRules, configureWaypointIconMappings, resolveTerrainDemSpec, resolveTerrainRuntime, upgradeMarkerIconRules, upgradeWaypointIconMappings, type PopupRenderer, type TerrainDemResolution, type TerrainRuntime } from "places-shared/map";
+import { configureMarkerIconRules, configureWaypointIconMappings, resolveTerrainRuntime, type PopupRenderer, type TerrainRuntime } from "places-shared/map";
 import { TileCache } from "places-shared/obsidian/map";
-import { IPlacesPluginSettings, DEFAULT_SETTINGS, DEFAULT_TILE_CACHE_DURATION_HOURS, isPopupRendererId, type IPlacesExtensionHostSettings } from "places-shared/settings";
-import { API_USAGE_SERVICES, IPlacesService, IMapBlockProcessor, IElevationService, ITrackMatchService, type ApiUsageOrigin, type RouteOverlayService, type ISnapService, type ITerrainDemProvider } from "places-shared/services";
-import { type IPlacesHostServices, PLACES_EXTENSION_READY_EVENT, PLACES_EXTENSION_UNLOADED_EVENT, PLACES_EXTENSION_API_VERSION, type IPlacePluginExtension, type IPlacePluginExtensionExports, type ImageAlignmentProcessor, type PlaceProviderExport, type PlaceExtensionReadyEvent, type PlaceExtensionUnloadedEvent, type ExtensionSettingsGroup } from "places-shared/obsidian/services";
+import { IPlacesPluginSettings, DEFAULT_SETTINGS, isPopupRendererId, type IPlacesExtensionHostSettings } from "places-shared/settings";
+import { API_USAGE_SERVICES, IPlacesService, IMapBlockProcessor, IElevationService, type ElevationProfile, ITrackMatchService, type ApiUsageOrigin, type RouteOverlayService, type ISnapService, type ITerrainDemProvider } from "places-shared/services";
+import { type IPlacesHostServices, PLACES_EXTENSION_READY_EVENT, PLACES_EXTENSION_UNLOADED_EVENT, PLACES_EXTENSION_API_VERSION, type IPlacePluginExtension, type IPlacePluginExtensionExports, type ImageAlignmentProcessor, type PlaceProviderExport, type PlaceExtensionReadyEvent, type PlaceExtensionUnloadedEvent, type ExtensionSettingsGroup, type ExtensionBlockIndexDependencies } from "places-shared/obsidian/services";
 import { ServiceRegistry } from "./services/ServiceRegistry";
 import { PluginDiscoveryService } from "./services/PluginDiscoveryService";
-import { renderError, SessionCacheStorage, getErrorMessage, configureRequestLogging, configureUrlRequester, setOverlayCompressionLevel } from "places-shared/utils";
-import { canOpenDevicePaths, configureResourceUrls } from "places-shared/obsidian/utils";
+import type { Place } from "places-shared/place";
+import { SessionCacheStorage } from "./services/ServiceCache";
+import { renderError, getErrorMessage, configureElementFactory, configureRequestLogging, configureUrlRequester, setOverlayCompressionLevel } from "places-shared/utils";
+import { canOpenDevicePaths, configureResourceUrls, obsidianElementFactory } from "places-shared/obsidian/utils";
 import { setDevicePathsOpenable } from "places-shared/map";
 import { configureHostPrimitives } from "places-shared/services";
 import { DebugLogFile } from "./services/DebugLogFile";
-import { renderPopupContent } from "places-shared/obsidian/map";
 import { initOverlayCompression } from "places-shared/compression";
 import { PlacesSettingsTab } from "./PlacesSettingsTab";
+import { placeDetailsPopupRenderer } from "./popup/PlaceDetailsPopupRenderer";
 import { createImagePopupRenderer } from "./popup/ImagePopupRenderer";
 import { readKnapTemplateFile } from "places-shared/obsidian/services";
 import { createKnapPopupRenderer } from "./popups/KnapPopupRenderer";
-import type { VectorTileOverlayPreset } from "places-shared/overlay";
+import type { OverlayPreset } from "places-shared/overlay";
 import { PlaceDataService } from "./services/PlaceDataService";
 import { TrackDataService } from "./services/TrackDataService";
 import { OverlayService } from "./services/OverlayService";
@@ -45,37 +52,38 @@ import { DragDropHandler } from "./DragDropHandler";
 import { PlacesChartBlockProcessor } from "./code-block-processor/PlacesChartBlockProcessor";
 import { SimilarTracksBlockProcessor } from "./code-block-processor/SimilarTracksBlockProcessor";
 import { CompareTracksBlockProcessor } from "./code-block-processor/CompareTracksBlockProcessor";
+import { registerNoteMapView } from './views/NoteMapView';
 import { PlacesCodeBlockProcessor } from "./code-block-processor/PlacesCodeBlockProcessor";
 import { PlacesHelpCodeBlockProcessor } from "./code-block-processor/PlacesHelpCodeBlockProcessor";
 import { HeatmapBlockProcessor } from "./code-block-processor/HeatmapBlockProcessor";
-import { PlacesParametersBlockProcessor } from "./code-block-processor/PlacesParametersBlockProcessor";
 import { BlockParameterSupport } from "./services/BlockParameters";
 import { readNoteProperties } from './services/NoteProperties';
 import { recordSourcePathCreation } from './services/SourcePathRenames';
 import { CodeBlockStartup } from './services/CodeBlockStartup';
 import { PlacesReferenceCodeBlockProcessor } from "./code-block-processor/PlacesReferenceCodeBlockProcessor";
 import { CodeBlockRegistry, MAIN_PLUGIN_DEFINITIONS, MAIN_PLUGIN_HIGHLIGHT_CONFIGS } from "./services/CodeBlockRegistry";
-import { renderMapSurface, withHostCapabilities } from "./services/MapSurfaceRenderer";
+import { withHostCapabilities } from "./services/MapSurfacePlan";
+import { renderMapSurface } from "./services/MapSurfaceRenderer";
 import { cleanupMapContainer } from "./services/MapSurfaceCleanup";
 import { getMapSurfaceController, retryMapSurfacesWaitingForProvider } from "./services/MapSurfaceControllers";
-import { buildHostSurfaceRenderOptions } from "./services/HostSurfacePlan";
 import { PlacesBasesView } from "./bases/PlacesBasesView";
 import { PlaceLabelCaches } from './services/LabelResultCache';
 import { VaultQueryService } from "./services/VaultQueryService";
-import { MapRefreshService, type BlockFileChange } from "./services/MapRefreshService";
+import { MapRefreshService } from "./services/MapRefreshService";
 import { ExtensionReloadScheduler } from "./services/ExtensionReloadScheduler";
-import type { Coordinate } from "places-shared/geo";
+import { parseCoordinate, type Coordinate } from "places-shared/geo";
 import { resolveMapSettings } from "./services/MapSettingsResolver";
 import { TemplateNoteService } from "./services/TemplateNoteService";
 import { PlaceNoteCreationService } from "./services/PlaceNoteCreationService";
 import { TemplateRenameQueue } from "./services/TemplateReferenceRenamer";
-import { BlockRefreshRegistry } from "./services/BlockRefreshRegistry";
-import { splitExtensionBlockSource } from "./code-block-processor/ExtensionBlockSource";
-import { registerRefreshableCodeBlock, createOwnNoteEditRefreshGuard } from "./code-block-processor/RefreshableCodeBlock";
+import { parseExtensionBlock } from "./code-block-processor/ExtensionBlockSource";
+import { registerRefreshableCodeBlock, createOwnNoteEditRefreshGuard, createTrackFileRefreshGuard } from "./code-block-processor/RefreshableCodeBlock";
 import { RouteOverlayGenerator } from "./services/RouteOverlayGenerator";
+import { blockSyntaxErrorOptions } from "./code-block-processor/BlockSyntaxErrorOptions";
 import { BlockSyntaxError } from "places-shared/settings";
 import { optionalStringSetting, parseCodeBlock } from 'places/core';
-import { CachedRouteOverlay, isCachedRouteOverlay, RouteOverlayCachingDecorator, ROUTE_OVERLAY_MAX_CACHE_ENTRIES, type RouteOverlayCacheStorage } from "./services/RouteOverlayCachingDecorator";
+import { RouteOverlayCachingDecorator } from 'places/core';
+import { RouteOverlayCacheData } from './services/RouteOverlayCacheData';
 import { RouteOverlayTrackingDecorator } from "./services/RouteOverlayTrackingDecorator";
 import { SnapTrackingDecorator } from "./services/SnapTrackingDecorator";
 import { TrackMatchTrackingDecorator } from "./services/TrackMatchTrackingDecorator";
@@ -86,14 +94,21 @@ import { CliController } from "./controllers/CliController";
 import { CommandRegistrar } from "./controllers/CommandRegistrar";
 import { TrackImportController } from "./controllers/TrackImportController";
 import { PlaceNoteController } from "./controllers/PlaceNoteController";
-import { ProtocolController } from "./controllers/ProtocolController";
+import { ReverseGeocodeController } from "./controllers/ReverseGeocodeController";
 import { SnapBlockProcessor } from "./code-block-processor/SnapBlockProcessor";
-import { NoteParameterRegistry, QueryParameterState, SharedSelectionService } from "./services/QueryParameterState";
+import { getSharedSelection, publishSharedSelection, subscribeSharedSelection } from "./services/SharedSelectionStore";
+import { BlockParameterScopes } from "./services/ParameterScopes";
+import { ParameterExtensionRegistration } from "./ui/ParameterExtensions";
 import { toProviderStyles, type ProviderStyle } from "./services/ProviderStyles";
-import { applyExternalParameterValue } from "./ui/ParameterStrip";
 import { ElevationBlockProcessor } from "./code-block-processor/ElevationBlockProcessor";
 
+import 'obsidian-file-view/styles.css';
 import "./styles.css";
+import { TrackFileMap } from "./views/TrackFileMap";
+import { registerFileView } from "obsidian-file-view/pane";
+import { FILE_VIEWERS } from "./views/FileViewers";
+import { PmtilesFileView } from "./views/PmtilesFileView";
+import { FitFileView, TrackTextFileView } from "./views/TrackFileViews";
 import "places-shared/block-styles.css";
 import "places-shared/error-styles.css";
 import "places-shared/loading-styles.css";
@@ -104,6 +119,7 @@ import "places-shared/search-styles.css";
 import "places-shared/waypoint-styles.css";
 import "places-shared/button-styles.css";
 import "places-shared/device-position-styles.css";
+import "places-shared/track-position-styles.css";
 import "./generated-help/styles.generated.css";
 
 const logger = {
@@ -140,91 +156,14 @@ function extensionHostSettings(settings: IPlacesPluginSettings): IPlacesExtensio
   });
 }
 
-interface ObsidianPluginWithBasesViewRegistration {
-  registerBasesView(type: string, view: {
-    name: string;
-    icon: string;
-    factory: (controller: unknown, containerEl: HTMLElement) => PlacesBasesView;
-    options: typeof PlacesBasesView.getViewOptions;
-  }): void;
-}
-
-const ROUTE_OVERLAY_CACHE_FILE = 'route-overlay-cache.json';
-
-class RouteOverlayCacheFile implements RouteOverlayCacheStorage {
-  private writing: Promise<void> = Promise.resolve();
-
-  constructor(private readonly cache: Record<string, CachedRouteOverlay>, private readonly adapter: DataAdapter, private readonly path: string) {}
-
-  static async read(adapter: DataAdapter, path: string): Promise<Record<string, CachedRouteOverlay>> {
-    try {
-      if (!(await adapter.exists(path))) return {};
-
-      return normalizeRouteOverlayCache(JSON.parse(await adapter.read(path)) as Record<string, unknown>);
-    } catch (error) {
-      logger.settings.warn('Route overlay cache could not be read', error);
-
-      return {};
-    }
-  }
-
-  private async saveData(): Promise<void> {
-    this.writing = this.writing
-      .then(() => this.adapter.write(this.path, JSON.stringify(this.cache)))
-      .catch((error: unknown) => { logger.settings.warn('Route overlay cache could not be written', error); });
-
-    await this.writing;
-  }
-
-  get(key: string): CachedRouteOverlay | null {
-    const entry = this.cache[key];
-
-    if (isCachedRouteOverlay(entry)) return entry;
-    if (entry !== undefined) delete this.cache[key];
-
-    return null;
-  }
-
-  async set(key: string, entry: CachedRouteOverlay): Promise<void> {
-    this.cache[key] = entry;
-    this.prune();
-
-    await this.saveData();
-  }
-
-  private prune(): void {
-    const entries = Object.entries(this.cache)
-      .map(([key, entry]) => ({ key, timestamp: entry.t }));
-
-    if (entries.length <= ROUTE_OVERLAY_MAX_CACHE_ENTRIES) return;
-
-    for (const entry of entries
-      .sort((left, right) => left.timestamp - right.timestamp)
-      .slice(0, entries.length - ROUTE_OVERLAY_MAX_CACHE_ENTRIES)) {
-      delete this.cache[entry.key];
-    }
-  }
-}
-
-function normalizeRouteOverlayCache(raw: Record<string, unknown> | undefined): Record<string, CachedRouteOverlay> {
-  const cache: Record<string, CachedRouteOverlay> = {};
-
-  if (!raw || typeof raw !== "object") return cache;
-
-  for (const [key, entry] of Object.entries(raw)) {
-    if (isCachedRouteOverlay(entry)) {
-      cache[key] = entry;
-    }
-  }
-
-  return cache;
-}
-
 export default class PlacesPlugin extends Plugin {
   private readonly basesLabelCaches = new PlaceLabelCaches();
-  private readonly sharedSelections = new SharedSelectionService();
+  private parameterScopes!: BlockParameterScopes;
   private debugLogFile: DebugLogFile | null = null;
   private settingsUnreadable = false;
+  private settingsIo: Promise<void> = Promise.resolve();
+  private settingsBaseline?: IPlacesPluginSettings;
+  private settingsFileSeen = false;
   private settingsTab: PlacesSettingsTab | null = null;
   private static _settings: IPlacesPluginSettings;
   private static _instance: PlacesPlugin;
@@ -232,42 +171,184 @@ export default class PlacesPlugin extends Plugin {
   private static apiStatsDirty = false;
   private static readonly API_STATS_SAVE_DEBOUNCE_MS = 60000;
 
-  static getSqlSyntax(): SqlSyntax | undefined {
+  static getSqlHighlighter(): Pick<IVaultQueryAPI, 'highlightSql'> | undefined {
     const app = PlacesPlugin._instance?.app;
 
-    return app ? getVaultQueryAPI(app)?.sqlSyntax : undefined;
+    return (app && getVaultQueryAPI(app)) || undefined;
   }
 
   static get settings(): IPlacesPluginSettings {
     return PlacesPlugin._settings;
   }
 
-  static publishSelection(sourcePath: string, selection: import('places-shared/obsidian/services').SharedSelection | undefined, channel?: string): void {
-    PlacesPlugin._instance?.sharedSelections.publish(sourcePath, selection, channel);
-  }
-
-  static subscribeSelection(sourcePath: string, handler: (selection: import('places-shared/obsidian/services').SharedSelection | undefined) => void, channel?: string): () => void {
-    return PlacesPlugin._instance?.sharedSelections.subscribe(sourcePath, handler, channel) ?? (() => {});
-  }
-
   static async saveSettings(): Promise<void> {
+    await PlacesPlugin._instance.persistSettings(true);
+  }
+
+  private async applyRuntimeSettings(): Promise<void> {
     PlacesPlugin.configureTileCache();
     PlacesPlugin.configureOverlayDecodeCache();
-    configureMarkerIconRules(PlacesPlugin._settings.markerIconRules);
+    configureMarkerIconRules(PlacesPlugin._settings.markerIconRules, PlacesPlugin._settings.defaultMarkerIcon);
     configureWaypointIconMappings(PlacesPlugin._settings.waypointIconMappings);
     rootLogger.configure(PlacesPlugin._settings.consoleLogLevel);
     configureRequestLogging(PlacesPlugin._settings.developerMode);
     setOverlayCompressionLevel(PlacesPlugin._settings.overlayCompressionLevel);
     PlacesPlugin.applyMetricWindowSettings();
-    await PlacesPlugin._instance?.applyDebugLogFileSetting();
 
-    await PlacesPlugin.savePluginData();
+    await this.applyDebugLogFileSetting();
   }
 
   static async savePluginData(): Promise<void> {
-    if (PlacesPlugin._instance.settingsUnreadable) return;
+    await PlacesPlugin._instance.persistSettings(false);
+  }
 
-    await PlacesPlugin._instance.saveData({ ...PlacesPlugin._settings });
+  private async persistSettings(applyRuntime: boolean): Promise<void> {
+    let changed = false;
+    let changedExtensions: string[] = [];
+
+    await this.withSettingsIo(async () => {
+      const next = await this.readLatestSettings(!this.settingsUnreadable);
+
+      if (!next) {
+        if (applyRuntime) {
+          const message = 'Places could not save changes because data.json could not be read. Retry after the file is readable.';
+
+          new Notice(message);
+
+          throw new Error(message);
+        }
+
+        return;
+      }
+
+      const previousIcon = this.settingsBaseline?.defaultMarkerIcon;
+
+      ({ changed, changedExtensions } = this.adoptSettings(next));
+      changed ||= previousIcon !== PlacesPlugin.settings.defaultMarkerIcon;
+      await this.savePluginSnapshot(structuredClone(PlacesPlugin._settings));
+      this.settingsFileSeen = true;
+      if (applyRuntime || changed) await this.applyRuntimeSettings();
+    });
+
+    if (changed) await this.refreshSettingsConsumers(changed, changedExtensions);
+  }
+
+  private readPluginData({ routeOverlayCache, ...settings }: Record<string, unknown>): IPlacesPluginSettings {
+    this.routeOverlayCacheStorage.merge(routeOverlayCache);
+
+    return this.normalizeSettings(loadSettings(settings, this.extensionInstances));
+  }
+
+  private async savePluginSnapshot(settings: IPlacesPluginSettings): Promise<void> {
+    const overrides = settingsOverrides(settings, this.extensionInstances);
+    const routeOverlayCache = this.routeOverlayCacheStorage.snapshot();
+
+    await this.saveData(Object.keys(routeOverlayCache).length ? { ...overrides, routeOverlayCache } : overrides);
+    this.settingsBaseline = settings;
+  }
+
+  private async readLatestSettings(allowNewFile: boolean): Promise<IPlacesPluginSettings | undefined> {
+    let loaded: unknown;
+    let newFile = false;
+
+    try {
+      loaded = await this.loadData();
+
+      if (loaded === null && allowNewFile && !this.settingsFileSeen
+        && !(await this.app.vault.adapter.exists(`${this.manifest.dir}/data.json`))) {
+        loaded = {};
+        newFile = true;
+      }
+
+      if (!isRecord(loaded)) throw new Error('The settings file could not be read.');
+    } catch (error) {
+      this.settingsUnreadable = true;
+      logger.settings.error('Could not read settings; existing values and file were preserved', error);
+
+      return;
+    }
+
+    const incoming = this.readPluginData(loaded);
+
+    if (!newFile) this.settingsFileSeen = true;
+    this.settingsUnreadable = false;
+
+    return incoming;
+  }
+
+  private adoptSettings(incoming: IPlacesPluginSettings): { changed: boolean; changedExtensions: string[] } {
+    const before = PlacesPlugin._settings;
+    const baseline = this.settingsBaseline ?? before;
+    const merged = { ...incoming };
+
+    this.settingsBaseline = structuredClone(incoming);
+    mergePendingSettingsChanges({ ...baseline }, { ...before }, merged);
+    const next = this.normalizeSettings(merged);
+    const oldOverrides = extensionOverrides(before.extensionSettings, this.extensionInstances);
+    const newOverrides = extensionOverrides(next.extensionSettings, this.extensionInstances);
+    const hostChanged = settingsJson(extensionHostSettings(before)) !== settingsJson(extensionHostSettings(next));
+    const changedExtensions: string[] = [];
+
+    for (const id of this.extensionInstances.keys()) {
+      const name = id.slice('places-'.length);
+      const same = settingsJson(oldOverrides[name]) === settingsJson(newOverrides[name]);
+
+      if (same && before.extensionSettings[name]) next.extensionSettings[name] = before.extensionSettings[name];
+      if (hostChanged || !same) changedExtensions.push(id);
+    }
+    const sameExtensions = settingsJson(oldOverrides) === settingsJson(newOverrides);
+
+    if (sameExtensions && settingsJson(before.extensionSettings) === settingsJson(next.extensionSettings)) {
+      next.extensionSettings = before.extensionSettings;
+    }
+    const changedKeys = Object.keys(next).filter(isSettingKey).filter(key =>
+      key === 'extensionSettings' ? !sameExtensions
+        : key !== 'apiStats' && key !== 'apiOrigins' && settingsJson(before[key]) !== settingsJson(next[key]));
+    const changed = changedKeys.length > 0;
+
+    PlacesPlugin._settings = next;
+
+    if (changed) logger.settings.debug('Settings merged from disk', { changedKeys, changedExtensions });
+
+    return { changed, changedExtensions };
+  }
+
+  private withSettingsIo(operation: () => Promise<void>): Promise<void> {
+    const pending = this.settingsIo.then(operation);
+
+    this.settingsIo = pending.catch(() => {});
+
+    return pending;
+  }
+
+  override async onExternalSettingsChange(): Promise<void> {
+    let changed = false;
+    let changedExtensions: string[] = [];
+
+    await this.withSettingsIo(async () => {
+      const next = await this.readLatestSettings(false);
+
+      if (!next) return;
+      ({ changed, changedExtensions } = this.adoptSettings(next));
+      if (changed) await this.applyRuntimeSettings();
+    });
+
+    await this.refreshSettingsConsumers(changed, changedExtensions);
+  }
+
+  private async refreshSettingsConsumers(changed: boolean, changedExtensions: string[]): Promise<void> {
+    if (changed) {
+      this.basesLabelCaches.clear();
+      this.templateNoteService?.invalidate();
+      if (changedExtensions.length) await this.reloadExtensions(changedExtensions, false);
+      MapRefreshService.getInstance().onSettingsChanged();
+      await MapRefreshService.getInstance().refreshAllBlocks({ force: true });
+
+      await PlacesBasesView.refreshAll();
+      TrackFileMap.refreshAll();
+    }
+
+    this.settingsTab?.update();
   }
 
   static scheduleApiStatsSave(): void {
@@ -301,7 +382,7 @@ export default class PlacesPlugin extends Plugin {
     PlacesPlugin.apiStatsDirty = false;
 
     try {
-      await PlacesPlugin.saveSettings();
+      await PlacesPlugin.savePluginData();
     } catch (error) {
       PlacesPlugin.apiStatsDirty = true;
       logger.settings.error('Failed to save API usage statistics', error);
@@ -407,7 +488,14 @@ export default class PlacesPlugin extends Plugin {
     return PlacesPlugin._instance?.getRegisteredPopupRenderers() ?? [];
   }
 
-  static getOverlayPreset(id: string): VectorTileOverlayPreset | undefined {
+  private static readonly overlayRegistryListeners = new Set<() => void>();
+  static subscribeOverlayPresets(listener: () => void): () => void {
+    PlacesPlugin.overlayRegistryListeners.add(listener);
+
+    return () => { PlacesPlugin.overlayRegistryListeners.delete(listener); };
+  }
+
+  static getOverlayPreset(id: string): OverlayPreset | undefined {
     return PlacesPlugin._instance?.registeredOverlayPresets.get(id);
   }
 
@@ -417,34 +505,12 @@ export default class PlacesPlugin extends Plugin {
     return PlacesPlugin._instance?.originScopedTrackMatch.get(providerName, origin);
   }
 
-  // Setting `terrainProvider` enables terrain; leaving it empty disables it.
-  // A provider name (mapbox, maptiler) resolves through the registry with that
-  // provider's key; `aws` uses AWS Terrain Tiles; an `http(s)://` value is a
-  // custom tile URL. A named source that does not exist is a surfaced error.
-  static resolveTerrainDem(terrainProvider: string | undefined): TerrainDemResolution {
-    return resolveTerrainDemSpec(
-      terrainProvider,
-      (name) => PlacesPlugin._instance?.terrainDemProviders.get(name)?.getDemSource(),
-      () => PlacesPlugin._instance?.terrainDemProviders.getNames() ?? [],
-    );
-  }
-
-  static getTerrainProviderNames(): string[] {
-    return PlacesPlugin._instance?.terrainDemProviders.getNames() ?? [];
-  }
-
   static resolveTerrainRuntime(config: import('places-shared/obsidian/settings').ResolvedMapConfig): TerrainRuntime {
     return resolveTerrainRuntime(
       config,
       (name) => PlacesPlugin._instance?.terrainDemProviders.get(name)?.getDemSource(),
       () => PlacesPlugin._instance?.terrainDemProviders.getNames() ?? [],
     );
-  }
-
-  static getFirstTrackMatchService(origin?: ApiUsageOrigin): ITrackMatchService | undefined {
-    const first = PlacesPlugin._instance?.trackMatchServices.getNames()[0];
-
-    return first === undefined ? undefined : PlacesPlugin.getTrackMatchService(first, origin);
   }
 
   static getTrackMatchServiceNames(): string[] {
@@ -476,7 +542,7 @@ export default class PlacesPlugin extends Plugin {
   }
 
   private placesServices = new ServiceRegistry<IPlacesService>();
-  private placesServiceAggregator = new AggregatorApiService(this.placesServices);
+  private placesServiceAggregator = new AggregatorApiService(this.placesServices, () => PlacesPlugin.settings.placeSearchExclusions);
   private mapBlockProcessors = new ServiceRegistry<IMapBlockProcessor>();
   private mapProviderDefaults = new ServiceRegistry<import('places-shared/obsidian/settings').MapConfigPatch>();
   private elevationServices = new ServiceRegistry<IElevationService>();
@@ -517,7 +583,7 @@ export default class PlacesPlugin extends Plugin {
     getAll: () => this.placesServices.getNames()
       .map(name => this.originScopedPlaces.get(name, origin))
       .filter((service): service is IPlacesService => service !== undefined),
-  }));
+  }, () => PlacesPlugin.settings.placeSearchExclusions));
   private readonly apiUsage = new ApiUsageStore(
     () => ({ stats: PlacesPlugin.settings.apiStats, origins: PlacesPlugin.settings.apiOrigins }),
     () => PlacesPlugin.scheduleApiStatsSave(),
@@ -528,12 +594,12 @@ export default class PlacesPlugin extends Plugin {
   private imageAlignmentOverlayService?: OverlayService;
   private extensionSettingsGroups: Record<string, ExtensionSettingsGroup> = {};
   // Session caches outlive extension re-initialization.
-  private readonly apiCacheStorage = new SessionCacheStorage();
-  private readonly elevationCacheStorage = new SessionCacheStorage();
-  private routeOverlayCacheStorage!: RouteOverlayCacheFile;
-  private readonly extensionCodeBlockHandlers = new Map<string, (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) => void | Promise<void>>();
+  private readonly apiCacheStorage = new SessionCacheStorage<Place[]>();
+  private readonly elevationCacheStorage = new SessionCacheStorage<ElevationProfile>();
+  private readonly routeOverlayCacheStorage = new RouteOverlayCacheData(() => this.persistSettings(false));
+  private readonly extensionCodeBlockHandlers = new Map<string, (input: ExtensionBlockInput, el: HTMLElement, ctx: MarkdownPostProcessorContext) => void | Promise<void>>();
   private readonly extensionSourceFormats = new Map<string, 'yaml' | 'yaml-template'>();
-  private readonly extensionIndexDependencies = new Map<string, 'notes'>();
+  private readonly extensionIndexDependencies = new Map<string, ExtensionBlockIndexDependencies>();
   private readonly extensionColonTextKeys = new Map<string, readonly string[]>();
   private readonly registeredExtensionBlockTypes = new Set<string>();
   private extensionCommandIds = new Set<string>();
@@ -541,7 +607,7 @@ export default class PlacesPlugin extends Plugin {
   private commandRegistrar!: CommandRegistrar;
   private registeredProviderExports: PlaceProviderExport[] = [];
   private registeredPopupRenderers: PopupRenderer[] = [];
-  private registeredOverlayPresets = new Map<string, VectorTileOverlayPreset>();
+  private registeredOverlayPresets = new Map<string, OverlayPreset>();
   private readonly extensionInstances = new Map<string, IPlacePluginExtension>();
   private readonly extensionExports = new Map<string, { name: string; exports: IPlacePluginExtensionExports }>();
   private readonly versionMismatchWarned = new Set<string>();
@@ -550,8 +616,6 @@ export default class PlacesPlugin extends Plugin {
     500,
     error => logger.extensions.error('Failed to apply extension settings', error),
   );
-  private blockRefreshTimer: number | null = null;
-  private pendingBlockRefreshChanges = new Map<string, BlockFileChange>();
 
   private dragDropHandler!: DragDropHandler;
   private placesChartBlockProcessor!: PlacesChartBlockProcessor;
@@ -564,7 +628,7 @@ export default class PlacesPlugin extends Plugin {
   private templateNoteService!: TemplateNoteService;
   private templateRenameQueue!: TemplateRenameQueue;
   private placeNoteCreationService!: PlaceNoteCreationService;
-  private protocolController!: ProtocolController;
+  private reverseGeocodeController!: ReverseGeocodeController;
 
   static get templateNotes(): TemplateNoteService {
     return PlacesPlugin._instance.templateNoteService;
@@ -584,18 +648,16 @@ export default class PlacesPlugin extends Plugin {
   }
 
   static get reverseGeocodeHost(): (coordinate: Coordinate, sourcePath?: string) => void {
-    return (coordinate, sourcePath) => PlacesPlugin._instance.protocolController.openReverseGeocode(coordinate, sourcePath);
+    return (coordinate, sourcePath) => PlacesPlugin._instance.reverseGeocodeController.openReverseGeocode(coordinate, sourcePath);
   }
   private helpCodeBlockProcessor!: PlacesHelpCodeBlockProcessor;
   private codeBlockStartup!: CodeBlockStartup;
   private vaultQueryService!: VaultQueryService;
   private routeOverlayGenerator!: RouteOverlayGenerator;
-  private vaultQueryUnsubscribe: (() => void) | null = null;
-  private vaultQueryRemovedUnsubscribe: (() => void) | null = null;
-  private vaultQueryIndexedUnsubscribe: (() => void) | null = null;
-  private vaultQueryProviderTablesChangedUnsubscribe: (() => void) | null = null;
 
-  async onload() {
+  override async onload() {
+    const loadPerf = createPerformanceMonitor('plugin-load');
+
     PlacesPlugin._instance = this;
     this.codeBlockStartup = new CodeBlockStartup(this.app, (error, el) => {
       rootLogger.error('Error rendering block after startup:', error);
@@ -606,48 +668,39 @@ export default class PlacesPlugin extends Plugin {
       setIcon,
       notify: (message: string) => new Notice(message),
       isMobile: Platform.isMobile,
-      renderNoteContent: (place, container) => renderPopupContent(this.app, place, container),
-      renderMarkdown: (markdown, container, sourcePath, owner) => {
-        const component = new Component();
-
-        component.load();
-        owner.register(() => component.unload());
-
-        return MarkdownRenderer.render(this.app, markdown, container, sourcePath, component);
-      },
-      prepareCodeHighlighting: loadPrism,
     });
     configureUrlRequester(requestUrl);
+    configureElementFactory(obsidianElementFactory);
     configureResourceUrls(this.app);
     setDevicePathsOpenable(canOpenDevicePaths(this.app));
     this.register(installPlacesGlobalErrorCapture(window));
-    const loadedData = await this.loadData() as Partial<IPlacesPluginSettings> | null;
+    const loadedData: unknown = await this.loadData();
 
     if (loadedData === null) await this.quarantineUnreadableSettings();
-    const cachePath = `${this.manifest.dir}/${ROUTE_OVERLAY_CACHE_FILE}`;
+    PlacesPlugin._settings = this.readPluginData(isRecord(loadedData) ? loadedData : {});
+    this.settingsBaseline = structuredClone(PlacesPlugin._settings);
+    this.settingsFileSeen = isRecord(loadedData);
+    await this.applyRuntimeSettings();
+    this.templateNoteService = new TemplateNoteService(this.app);
+    const formats = FILE_VIEWERS.filter(({ key }) => PlacesPlugin.settings[key]).map(({ extension }) => extension);
+    const onConflict = (extension: string, error: unknown) => {
+      rootLogger.warn(`Could not register .${extension} viewer`, error);
+      new Notice(`Places could not register the .${extension} viewer.`);
+    };
 
-    this.routeOverlayCacheStorage = new RouteOverlayCacheFile(
-      await RouteOverlayCacheFile.read(this.app.vault.adapter, cachePath),
-      this.app.vault.adapter,
-      cachePath,
-    );
-    const loadedSettings: Partial<IPlacesPluginSettings> = { ...(loadedData ?? {}) };
-
-    delete (loadedSettings as { routeOverlayCache?: unknown }).routeOverlayCache;
-    PlacesPlugin._settings = this.normalizeSettings({ ...DEFAULT_SETTINGS, ...loadedSettings });
-    PlacesPlugin._settings.consoleLogLevel = normalizeConsoleLogLevel(PlacesPlugin._settings.consoleLogLevel);
-    PlacesPlugin.configureTileCache();
-    PlacesPlugin.configureOverlayDecodeCache();
+    for (const [View, extensions] of [
+      [TrackTextFileView, formats.filter(ext => ext === "gpx" || ext === "geojson")],
+      [FitFileView, formats.filter(ext => ext === "fit")],
+      [PmtilesFileView, formats.filter(ext => ext === "pmtiles")],
+    ] as const) {
+      registerFileView(this, View.type, extensions, (leaf, accepts) => new View(leaf, accepts), onConflict);
+    }
     this.registerTileUsageTracking();
-    configureMarkerIconRules(PlacesPlugin._settings.markerIconRules);
-    configureWaypointIconMappings(PlacesPlugin._settings.waypointIconMappings);
-    rootLogger.configure(PlacesPlugin._settings.consoleLogLevel);
-    configureRequestLogging(PlacesPlugin._settings.developerMode);
-    void this.applyDebugLogFileSetting();
-    setOverlayCompressionLevel(PlacesPlugin._settings.overlayCompressionLevel);
+    loadPerf.mark('settings-loaded');
 
     try {
       await initOverlayCompression();
+      loadPerf.mark('overlay-compression-ready');
     } catch (error) {
       logger.settings.error("Overlay compression failed to initialize", error);
       new Notice("Overlay compression failed to initialize. Overlay Source and Overlay Cache values cannot be read or written.", 8000);
@@ -655,9 +708,22 @@ export default class PlacesPlugin extends Plugin {
 
     this.trackDataService = new TrackDataService(this.app, () => PlacesPlugin.settings);
     this.overlayImportService = new OverlayImportService(() => PlacesPlugin.settings);
-    this.trackImportController = new TrackImportController(this.app, this.trackDataService, this.overlayImportService);
+    this.trackImportController = new TrackImportController(this.app, this.trackDataService, this.overlayImportService, () => PlacesPlugin.settings);
     this.placeNoteController = new PlaceNoteController(this.app, () => PlacesPlugin.settings);
     this.vaultQueryService = new VaultQueryService(this.app);
+    this.parameterScopes = new BlockParameterScopes(request => this.vaultQueryService.openParameterScope(request));
+    const parameterExtensions = new ParameterExtensionRegistration(this.app);
+
+    const syncParameterExtensions = (): void => {
+      const api = getVaultQueryAPI(this.app);
+
+      parameterExtensions.sync(api);
+      CodeBlockRegistry.instance.setQueryParameterKeys(api?.parameters.keys() ?? []);
+    };
+
+    syncParameterExtensions();
+    this.register(() => parameterExtensions.dispose());
+    this.registerEvent((this.app.workspace as Events).on(VAULTQUERY_API_READY_EVENT, syncParameterExtensions));
     this.placeDataService = new PlaceDataService(this.app, this.trackDataService, this.vaultQueryService);
     this.routeOverlayGenerator = new RouteOverlayGenerator(
       this.app,
@@ -666,7 +732,6 @@ export default class PlacesPlugin extends Plugin {
         getNames: () => this.routeOverlayServices.getNames(),
       },
       this.vaultQueryService,
-      () => PlacesPlugin.settings.defaultRouteLabelTemplate,
       () => PlacesPlugin.settings.units,
     );
 
@@ -677,16 +742,22 @@ export default class PlacesPlugin extends Plugin {
     this.initializeBasesView();
 
     this.registerEditorExtension(placesHighlightPlugin);
-    this.registerEvent((this.app.workspace as Events).on(VAULTQUERY_API_READY_EVENT, () => this.app.workspace.updateOptions()));
+    this.registerEvent((this.app.workspace as Events).on(VAULTQUERY_API_READY_EVENT, () => {
+      rootLogger.debug('VaultQuery API ready, updating workspace options');
+      this.app.workspace.updateOptions();
+    }));
     this.registerEditorExtension(placesIndentExtension);
     this.registerEditorExtension(createPlacesCompletionExtension({
       app: this.app,
+      getSettings: () => PlacesPlugin.settings,
+      getOverlayPreset: id => this.registeredOverlayPresets.get(id),
       getMapProviders: () => this.mapBlockProcessors.getNames(),
       getRouteProviders: () => this.routeOverlayServices.getNames(),
       getSnapProviders: () => this.snapServices.getNames(),
       getElevationProviders: () => this.elevationServices.getNames(),
       getTrackMatchProviders: () => this.trackMatchServices.getNames(),
-      getTerrainProviders: () => [...this.terrainDemProviders.getNames(), 'aws'],
+      isTrackMatchAvailable: name => this.trackMatchServices.get(name)?.isAvailable() ?? false,
+      getTerrainProviders: () => this.terrainDemProviders.getNames(),
       getStylesForProvider: (providerName) => this.providerStyles.get(providerName) ?? [],
       getStyleProviders: () => this.providerStyles.getNames(),
       resolveMapProvider: (explicitProvider) => PlacesPlugin.resolveMapProvider(explicitProvider),
@@ -723,66 +794,60 @@ export default class PlacesPlugin extends Plugin {
       (file, place) => this.placeNoteController.sync(file, place),
     );
     this.commandRegistrar.register();
+    this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => this.trackImportController.addExportItems(menu, file)));
     this.settingsTab = new PlacesSettingsTab(this.app, this, this.extensionSettingsGroups);
     this.addSettingTab(this.settingsTab);
     this.registerDragAndDrop();
-    this.protocolController = new ProtocolController(
+    this.reverseGeocodeController = new ReverseGeocodeController(
       this.app,
       sourcePath => PlacesPlugin.placesServiceFor({ sourcePath }),
       () => PlacesPlugin.settings,
       this.placeNoteCreationService,
     );
-    this.protocolController.register(this);
     this.subscribeToVaultQueryEvents();
 
+    loadPerf.mark('loaded', { extensions: this.extensionExports.size });
+
     this.app.workspace.onLayoutReady(() => {
+      if (PlacesPlugin.settings.developerMode) this.traceStartupPreviews();
       this.initializeExtensions();
+      loadPerf.mark('layout-ready', { extensions: this.extensionExports.size });
 
       this.registerInterval(window.setInterval(() => {
+        this.codeBlockProcessor.pruneExpiredResults();
         MapRefreshService.getInstance().checkAndRestoreMaps();
+        PlacesBasesView.refreshCalendar();
       }, 10000));
+    });
+
+    void checkForRelease(this, {
+      settings: () => PlacesPlugin.settings,
+      request: loggedRequestUrl,
+      onError: error => rootLogger.debug("Could not check for a Places release", error),
     });
   }
 
   private normalizeSettings(settings: IPlacesPluginSettings): IPlacesPluginSettings {
-    delete (settings as unknown as Record<string, unknown>).defaultElevationService;
-    settings.tileCacheDurationHoursDesktop = this.normalizeTileCacheDurationHours(settings.tileCacheDurationHoursDesktop);
-    settings.tileCacheDurationHoursMobile = this.normalizeTileCacheDurationHours(settings.tileCacheDurationHoursMobile);
-    settings.tileCacheMaxSizeMBDesktop = this.normalizeTileCacheMaxSizeMB(settings.tileCacheMaxSizeMBDesktop);
-    settings.tileCacheMaxSizeMBMobile = this.normalizeTileCacheMaxSizeMB(settings.tileCacheMaxSizeMBMobile);
-    settings.tileCacheEnabledProviders = this.normalizeTileCacheEnabledProviders(settings.tileCacheEnabledProviders);
-    settings.newPlaceTagFilterPatterns = Array.isArray(settings.newPlaceTagFilterPatterns)
-      ? settings.newPlaceTagFilterPatterns
-      : DEFAULT_SETTINGS.newPlaceTagFilterPatterns;
-    settings.markerIconRules = upgradeMarkerIconRules(settings.markerIconRules, settings.markerIconRulesRevision);
-    settings.markerIconRulesRevision = CURRENT_MARKER_ICON_RULES_REVISION;
-    settings.waypointIconMappings = upgradeWaypointIconMappings(settings.waypointIconMappings, settings.waypointIconMappingsRevision);
-    settings.waypointIconMappingsRevision = CURRENT_WAYPOINT_ICON_MAPPINGS_REVISION;
+    if (settings.units !== 'imperial' && settings.units !== 'metric') settings.units = DEFAULT_SETTINGS.units;
+    for (const provider of Object.values(settings.extensionSettings)) normalizeExtensionSettings(provider);
+    const center = parseCoordinate(settings.initialCenter);
 
-    return settings;
-  }
-
-  private normalizeTileCacheDurationHours(value: number): number {
-    return Number.isFinite(value) ? clamp(Math.floor(value), 0, 999) : DEFAULT_TILE_CACHE_DURATION_HOURS;
-  }
-
-  private normalizeTileCacheMaxSizeMB(value: number | undefined): number {
-    return Number.isFinite(value) ? Math.max(1, Math.floor(value ?? DEFAULT_SETTINGS.tileCacheMaxSizeMBDesktop)) : DEFAULT_SETTINGS.tileCacheMaxSizeMBDesktop;
-  }
-
-  private normalizeTileCacheEnabledProviders(value: Record<string, boolean> | undefined): Record<string, boolean> {
-    if (!value || typeof value !== 'object') return {};
-
-    const normalized: Record<string, boolean> = {};
-
-    for (const [providerName, enabled] of Object.entries(value)) {
-      const key = providerName.trim().toLowerCase();
-
-      if (!key || typeof enabled !== 'boolean') continue;
-      normalized[key] = enabled;
+    settings.initialCenter = center ? [center.latitude, center.longitude] : DEFAULT_SETTINGS.initialCenter;
+    settings.initialZoom = parseInitialZoom(settings.initialZoom) ?? DEFAULT_SETTINGS.initialZoom;
+    settings.defaultMarkerIcon = typeof settings.defaultMarkerIcon === 'string' && settings.defaultMarkerIcon.trim() || DEFAULT_SETTINGS.defaultMarkerIcon;
+    settings.consoleLogLevel = normalizeConsoleLogLevel(settings.consoleLogLevel);
+    for (const key of ['tileCacheDurationHoursDesktop', 'tileCacheDurationHoursMobile'] as const) {
+      settings[key] = Number.isFinite(settings[key]) ? clamp(Math.floor(settings[key]), 0, 999) : DEFAULT_SETTINGS[key];
+    }
+    for (const key of ['tileCacheMaxSizeMBDesktop', 'tileCacheMaxSizeMBMobile'] as const) {
+      settings[key] = Number.isFinite(settings[key]) ? Math.max(1, Math.floor(settings[key])) : DEFAULT_SETTINGS[key];
+    }
+    settings.tileCacheEnabledProviders = TileCache.normalizeEnabledProviders(settings.tileCacheEnabledProviders);
+    for (const key of LINE_LIST_KEYS) {
+      if (!Array.isArray(settings[key])) settings[key] = [...DEFAULT_SETTINGS[key]];
     }
 
-    return normalized;
+    return settings;
   }
 
   private initializeExtensions() {
@@ -816,17 +881,19 @@ export default class PlacesPlugin extends Plugin {
     this.extensionInstances.set(pluginId, extension);
     const pluginName = pluginId.slice('places-'.length);
 
-    PlacesPlugin.settings.extensionSettings[pluginName] ??= {};
+    applyExtensionDefaults(PlacesPlugin.settings, pluginId, extension);
+    if (this.settingsBaseline) applyExtensionDefaults(this.settingsBaseline, pluginId, extension);
+    normalizeExtensionSettings(PlacesPlugin.settings.extensionSettings[pluginName]);
     void this.disposeExtension(pluginId);
     this.extensionExports.delete(pluginId);
 
     try {
-      const exports = extension.getPlaceExports(
+      const exports = createPerformanceMonitor('extension-load', { pluginId }).measure('exports', () => extension.getPlaceExports(
         this.app,
         PlacesPlugin.settings.extensionSettings[pluginName],
         extensionHostSettings(PlacesPlugin.settings),
         this.buildHostServices(),
-      );
+      ), undefined, { warnOnSlow: false });
 
       if (exports.apiVersion !== PLACES_EXTENSION_API_VERSION) {
         throw new Error(`factory returned API v${exports.apiVersion ?? 'unknown'}`);
@@ -840,15 +907,22 @@ export default class PlacesPlugin extends Plugin {
     }
   }
 
-  scheduleExtensionReload(pluginName: string): void {
-    this.extensionReloads.schedule(`places-${pluginName}`);
+  async scheduleExtensionReload(pluginName: string, immediate = false): Promise<void> {
+    const id = `places-${pluginName}`;
+
+    if (immediate) {
+      this.extensionReloads.cancel(id);
+      await this.reloadExtensions([id]);
+    } else {
+      this.extensionReloads.schedule(id);
+    }
   }
 
   scheduleAllExtensionReloads(): void {
     this.extensionReloads.scheduleAll(this.extensionInstances.keys());
   }
 
-  private async reloadExtensions(pluginIds: readonly string[]): Promise<void> {
+  private async reloadExtensions(pluginIds: readonly string[], refreshBlocks = true): Promise<void> {
     if (pluginIds.length === 0) return;
 
     for (const pluginId of pluginIds) {
@@ -862,7 +936,7 @@ export default class PlacesPlugin extends Plugin {
 
     this.rebuildExtensionRegistries();
 
-    await MapRefreshService.getInstance().refreshAllBlocks({ force: true });
+    if (refreshBlocks) await MapRefreshService.getInstance().refreshAllBlocks({ force: true });
   }
 
   private async disposeExtension(pluginId: string): Promise<void> {
@@ -922,7 +996,7 @@ export default class PlacesPlugin extends Plugin {
 
     const registry = CodeBlockRegistry.instance;
 
-    registry.clear();
+    registry.clear(getVaultQueryAPI(this.app)?.parameters.keys());
     registry.registerDefinitions(MAIN_PLUGIN_DEFINITIONS);
     registry.registerHighlightConfigs(MAIN_PLUGIN_HIGHLIGHT_CONFIGS);
 
@@ -931,9 +1005,9 @@ export default class PlacesPlugin extends Plugin {
     this.extensionCommandIds = new Set<string>();
     this.extensionCommandHelp = [];
     const popupRenderers = new Map<string, PopupRenderer>();
-    const overlayPresets = new Map<string, VectorTileOverlayPreset>();
+    const overlayPresets = new Map<string, OverlayPreset>();
 
-    for (const renderer of [createImagePopupRenderer(this.app), createKnapPopupRenderer((reference, sourcePath) => readKnapTemplateFile(this.app, reference, sourcePath))]) {
+    for (const renderer of [placeDetailsPopupRenderer, createImagePopupRenderer(this.app), createKnapPopupRenderer((reference, sourcePath) => readKnapTemplateFile(this.app, reference, sourcePath))]) {
       popupRenderers.set(renderer.id, renderer);
     }
 
@@ -953,7 +1027,12 @@ export default class PlacesPlugin extends Plugin {
       }
 
       for (const preset of exports.overlayPresets ?? []) {
-        if (!isPopupRendererId(preset.id) || typeof preset.tiles !== 'function' || !Array.isArray(preset.layers)) {
+        const valid = 'kind' in preset && preset.kind === 'managed'
+          ? typeof preset.create === 'function'
+          : 'layers' in preset && Array.isArray(preset.layers)
+            && (typeof preset.tiles === 'function' || typeof preset.tileJson === 'function');
+
+        if (!isPopupRendererId(preset.id) || !valid) {
           logger.extensions.warn(`Invalid overlay preset exported by places-${pluginName}; preset ignored.`);
           continue;
         }
@@ -1053,7 +1132,10 @@ export default class PlacesPlugin extends Plugin {
 
     registry.setProvidedValues('style', this.providerStyles.getNames().flatMap(name => (this.providerStyles.get(name) ?? []).map(style => style.id)));
     this.registeredPopupRenderers = [...popupRenderers.values()];
+    TileCache.setUncachedProviders(this.registeredProviderExports.filter(provider => provider.features?.tileCache === false).map(provider => provider.name));
     this.registeredOverlayPresets = overlayPresets;
+    for (const preset of overlayPresets.values()) if ('parameters' in preset && preset.parameters) registry.setOverlayParameters(preset.id, preset.parameters);
+    for (const listener of PlacesPlugin.overlayRegistryListeners) listener();
     registry.setProvidedValues('preset', [...overlayPresets.values()].map(preset => ({
       value: preset.id,
       description: preset.description,
@@ -1063,7 +1145,7 @@ export default class PlacesPlugin extends Plugin {
       description: renderer.description,
     })));
 
-    retryMapSurfacesWaitingForProvider(name => this.mapBlockProcessors.get(name) !== undefined);
+    retryMapSurfacesWaitingForProvider(name => this.mapBlockProcessors.get(name || PlacesPlugin.resolveMapProvider()) !== undefined);
   }
 
   // Provider capability bundles registered by the last extension scan.
@@ -1092,11 +1174,15 @@ export default class PlacesPlugin extends Plugin {
   }
 
   override registerMarkdownCodeBlockProcessor(language: string, handler: Parameters<Plugin['registerMarkdownCodeBlockProcessor']>[1], sortOrder?: number): ReturnType<Plugin['registerMarkdownCodeBlockProcessor']> {
-    return super.registerMarkdownCodeBlockProcessor(language, (source, el, ctx) =>
-      this.codeBlockStartup.process(source, el, ctx, handler), sortOrder);
+    return super.registerMarkdownCodeBlockProcessor(language, this.blockRenderer(language, handler), sortOrder);
   }
 
-  private registerExtensionCodeBlockProcessor(blockType: string, processor: (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) => void | Promise<void>, colonTextKeys?: readonly string[], sourceFormat: 'yaml' | 'yaml-template' = 'yaml', indexDependencies?: 'notes'): void {
+  private blockRenderer(language: string, handler: Parameters<Plugin['registerMarkdownCodeBlockProcessor']>[1]) {
+    return (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) =>
+      this.codeBlockStartup.process(source, el, ctx, handler, language === 'places' ? 'progressive-map' : 'block');
+  }
+
+  private registerExtensionCodeBlockProcessor(blockType: string, processor: (input: ExtensionBlockInput, el: HTMLElement, ctx: MarkdownPostProcessorContext) => void | Promise<void>, colonTextKeys?: readonly string[], sourceFormat: 'yaml' | 'yaml-template' = 'yaml', indexDependencies?: ExtensionBlockIndexDependencies): void {
     this.extensionCodeBlockHandlers.set(blockType, processor);
     this.extensionSourceFormats.set(blockType, sourceFormat);
 
@@ -1125,11 +1211,13 @@ export default class PlacesPlugin extends Plugin {
       }
 
       try {
-        const blockSource = splitExtensionBlockSource(source, this.extensionSourceFormats.get(blockType));
-        const parsed = parseCodeBlock(blockSource.settings, { colonTextKeys: this.extensionColonTextKeys.get(blockType) });
+        const input = parseExtensionBlock(source, this.extensionSourceFormats.get(blockType), this.extensionColonTextKeys.get(blockType));
+        const parsed = { settings: input.settings.values };
         const autoRefresh = parsed.settings.autorefresh;
-        const parameterSupport = new BlockParameterSupport(this.app, this.vaultQueryService);
+        const parameterSupport = new BlockParameterSupport(this.app, this.parameterScopes);
         const parameters = await parameterSupport.apply(parsed, el, ctx);
+        const indexDependencies = parameters === null ? this.extensionIndexDependencies.get(blockType) : undefined;
+        const trackKeys = typeof indexDependencies === 'object' ? indexDependencies.trackKeys : undefined;
 
         registerRefreshableCodeBlock({
           autoRefresh,
@@ -1137,20 +1225,21 @@ export default class PlacesPlugin extends Plugin {
           el,
           ctx,
           process: processExtensionBlock,
-          shouldAutoRefresh: createOwnNoteEditRefreshGuard(source, ctx.sourcePath, path => readNoteProperties(this.app, path)),
+          shouldAutoRefresh: trackKeys
+            ? createTrackFileRefreshGuard(source, ctx.sourcePath,
+              trackKeys.map(key => parsed.settings[key]).filter((value): value is string => typeof value === 'string' && value.trim() !== ''),
+              (input, sourcePath) => this.trackDataService.resolveTrackFile(input, sourcePath))
+            : createOwnNoteEditRefreshGuard(source, ctx.sourcePath, path => readNoteProperties(this.app, path)),
           ariaLabel: `Refresh ${blockType}`,
           onError: error => rootLogger.error(`Refresh ${blockType} failed:`, error),
-          usesParameters: parameters !== null,
-          query: this.extensionIndexDependencies.get(blockType) === 'notes' && parameters === null ? null : undefined,
+          query: indexDependencies === 'notes' ? null : undefined,
         });
-        applyBlockWidth(el, new CodeBlockReader(parsed.settings).text('width'));
-        const resolvedSource = parameters
-          ? blockSource.withSettings(stringifyYaml(parsed.settings).trimEnd())
-          : source;
+        const settings = new CodeBlockReader(parsed.settings);
 
-        await handler(resolvedSource, el, ctx);
+        applyBlockWidth(el, settings.text('width'));
+        await handler({ ...input, settings }, el, ctx);
 
-        await parameters?.renderStrip();
+        parameters?.renderStrip();
       } catch (error) {
         rootLogger.error(`Error processing ${blockType} code block:`, error);
         this.renderCodeBlockError(el, blockType, error);
@@ -1163,16 +1252,7 @@ export default class PlacesPlugin extends Plugin {
   // Keep processor failures inside the code block instead of falling through to Obsidian's generic notice.
   private renderCodeBlockError(el: HTMLElement, blockType: string, error: unknown): void {
     if (error instanceof BlockSyntaxError) {
-      const validKeys = CodeBlockRegistry.instance.getValidKeys(blockType);
-      const unknownKeyNote = error.key && validKeys && !validKeys.has(error.key)
-        ? ` "${error.key}" is not a ${blockType} setting.`
-        : '';
-
-      renderError(el, {
-        icon: "⚠️",
-        title: "Block Syntax Error",
-        message: `${error.message}${unknownKeyNote}`,
-      });
+      renderError(el, blockSyntaxErrorOptions(blockType, error));
 
       return;
     }
@@ -1187,79 +1267,14 @@ export default class PlacesPlugin extends Plugin {
   private buildHostServices(): IPlacesHostServices {
     return {
       get placeNotes() { return PlacesPlugin.placeNoteHost; },
-      parameters: {
-        getNoteValue: (sourcePath, name) => QueryParameterState.resolveNoteValue(sourcePath, name),
-        setNoteValue: (sourcePath, name, value) => {
-          const stateKey = NoteParameterRegistry.noteStateKey(sourcePath);
-          const definition = NoteParameterRegistry.definitionsFor(sourcePath).find(entry => entry.name === name);
-
-          if (!definition && PlacesPlugin.settings.developerMode) {
-            logger.extensions.warn(`Host setNoteValue: no places-parameters block in "${sourcePath}" declares "${name}"; the value will not reach a query.`);
-          }
-
-          applyExternalParameterValue(stateKey, name, value === null ? (definition?.defaultValue ?? '') : value);
-          MapRefreshService.getInstance().refreshParameterConsumers(sourcePath);
-        },
-        subscribeNoteValue: (sourcePath, name, handler) => QueryParameterState.subscribe(
-          NoteParameterRegistry.noteStateKey(sourcePath),
-          name,
-          value => handler(value),
-        ),
-      },
-      dateRanges: {
-        get: (sourcePath, binding) => {
-          const values = QueryParameterState.peek(NoteParameterRegistry.noteStateKey(sourcePath));
-          const start = values?.[binding?.startParameter ?? 'startDate'];
-          const end = values?.[binding?.endParameter ?? 'endDate'];
-
-          return {
-            start: typeof start === 'string' ? start : undefined,
-            end: typeof end === 'string' ? end : undefined,
-          };
-        },
-        set: (sourcePath, range, binding) => {
-          const stateKey = NoteParameterRegistry.noteStateKey(sourcePath);
-
-          if (range.start !== undefined) applyExternalParameterValue(stateKey, binding?.startParameter ?? 'startDate', range.start);
-          if (range.end !== undefined) applyExternalParameterValue(stateKey, binding?.endParameter ?? 'endDate', range.end);
-          MapRefreshService.getInstance().refreshParameterConsumers(sourcePath);
-        },
-        subscribe: (sourcePath, handler, binding) => {
-          const stateKey = NoteParameterRegistry.noteStateKey(sourcePath);
-          let queued = false;
-          const emit = () => {
-            if (queued) return;
-            queued = true;
-            queueMicrotask(() => {
-              queued = false;
-              const values = QueryParameterState.peek(stateKey);
-              const start = values?.[binding?.startParameter ?? 'startDate'];
-              const end = values?.[binding?.endParameter ?? 'endDate'];
-
-              handler({
-                start: typeof start === 'string' ? start : undefined,
-                end: typeof end === 'string' ? end : undefined,
-              });
-            });
-          };
-          const offStart = QueryParameterState.subscribe(stateKey, binding?.startParameter ?? 'startDate', emit);
-          const offEnd = QueryParameterState.subscribe(stateKey, binding?.endParameter ?? 'endDate', emit);
-
-          return () => { offStart(); offEnd(); };
-        },
-      },
-      selections: {
-        get: (sourcePath, channel) => this.sharedSelections.get(sourcePath, channel),
-        publish: (sourcePath, selection, channel) => this.sharedSelections.publish(sourcePath, selection, channel),
-        subscribe: (sourcePath, handler, channel) => this.sharedSelections.subscribe(sourcePath, handler, channel),
-      },
+      get placeSearchExclusions() { return PlacesPlugin.settings.placeSearchExclusions; },
+      selections: { get: getSharedSelection, publish: publishSharedSelection, subscribe: subscribeSharedSelection },
       tracks: {
         loadTrackFromPath: (pathSetting, sourcePath, options) => this.trackDataService.loadTrackFromPath(pathSetting, sourcePath, options),
         resolveMarkdownTrackFile: (pathSetting, sourcePath) => this.trackDataService.resolveMarkdownTrackFile(pathSetting, sourcePath),
       },
       maps: {
         resolveMapProvider: (explicitProvider) => PlacesPlugin.resolveMapProvider(explicitProvider),
-        getMapProviderDefaults: (providerName) => PlacesPlugin.getMapProviderDefaults(providerName),
         resolveMapConfig: (request) => {
           const resolved = resolveMapSettings({
             providerName: request.providerName,
@@ -1271,7 +1286,7 @@ export default class PlacesPlugin extends Plugin {
           return { config: resolved.config, clusteringEnabled: resolved.clusteringEnabled };
         },
         renderMapSurface: async (request) => {
-          const surface = await renderMapSurface(buildHostSurfaceRenderOptions(request));
+          const surface = await renderMapSurface(request);
 
           if (!surface.rendered || !surface.controller) return null;
           const mapContainer = surface.mapContainer;
@@ -1298,7 +1313,6 @@ export default class PlacesPlugin extends Plugin {
       },
       trackMatch: {
         get: (providerName, origin) => PlacesPlugin.getTrackMatchService(providerName, origin),
-        getFirst: (origin) => PlacesPlugin.getFirstTrackMatchService(origin),
         getNames: () => this.trackMatchServices.getNames(),
       },
       apiUsage: this.apiUsage,
@@ -1306,9 +1320,10 @@ export default class PlacesPlugin extends Plugin {
   }
 
   private wrapPlacesService(service: IPlacesService, serviceName: string, origin?: ApiUsageOrigin): IPlacesService {
-    const trackedService = new PlacesTrackingDecorator(service, serviceName, this.apiUsage, () => PlacesPlugin.settings.poiFilterPatterns, origin);
+    const trackedService = new PlacesTrackingDecorator(service, serviceName, this.apiUsage, origin);
 
-    return new PlacesCachingDecorator(trackedService, serviceName, this.apiCacheStorage, () => this.recordCacheHit(serviceName, API_USAGE_SERVICES.geocoding, origin));
+    return new PlacesCachingDecorator(trackedService, serviceName, this.apiCacheStorage,
+      () => this.recordCacheHit(serviceName, API_USAGE_SERVICES.geocoding, origin), PlacesPlugin.settings.extensionSettings[serviceName]);
   }
 
   private wrapElevationService(service: IElevationService, serviceName: string, origin?: ApiUsageOrigin): IElevationService {
@@ -1328,15 +1343,26 @@ export default class PlacesPlugin extends Plugin {
   }
 
   private registerCodeBlockProcessors() {
-    const blockParameters = new BlockParameterSupport(this.app, this.vaultQueryService);
+    const blockParameters = new BlockParameterSupport(this.app, this.parameterScopes);
 
-    this.templateNoteService = new TemplateNoteService(this.app);
     this.placeNoteCreationService = new PlaceNoteCreationService(this.app, () => PlacesPlugin.settings);
-    this.templateRenameQueue = new TemplateRenameQueue(this.app, () => void MapRefreshService.getInstance().refreshAllBlocks());
-    this.codeBlockProcessor = new PlacesCodeBlockProcessor(this.app, this, this.placeDataService, this.mapBlockProcessors, () => this.getRegisteredProviders(), this.vaultQueryService, this.trackDataService, this.routeOverlayGenerator, this.templateNoteService, () => PlacesPlugin.settings.defaultTemplate);
-    this.registerMarkdownCodeBlockProcessor("places",
-      (source, el, ctx) => this.codeBlockProcessor.processMarkdownCodeBlock(source, el, ctx)
-    );
+    this.templateRenameQueue = new TemplateRenameQueue(this.app, () => this.templateNoteService.changed(), {
+      get: () => PlacesPlugin.settings.defaultTemplate,
+      set: async value => {
+        PlacesPlugin.settings.defaultTemplate = value;
+
+        await PlacesPlugin.saveSettings();
+      },
+    });
+    this.codeBlockProcessor = new PlacesCodeBlockProcessor(this.app, this, this.placeDataService, this.mapBlockProcessors, () => this.getRegisteredProviders(), this.vaultQueryService, this.trackDataService, this.routeOverlayGenerator, this.templateNoteService, () => PlacesPlugin.settings.defaultTemplate, this.parameterScopes, this.codeBlockStartup);
+    const heatmapProcessor = new HeatmapBlockProcessor(this.app, this.trackDataService, this.placeDataService, blockParameters, () => this.vaultQueryService.getLoadingProgress());
+    const maps = {
+      places: this.blockRenderer('places', (source, el, ctx) => this.codeBlockProcessor.processMarkdownCodeBlock(source, el, ctx)),
+      'places-heatmap': this.blockRenderer('places-heatmap', (source, el, ctx) => heatmapProcessor.processCodeBlock(source, el, ctx)),
+    };
+
+    for (const [language, render] of Object.entries(maps)) super.registerMarkdownCodeBlockProcessor(language, render);
+    registerNoteMapView(this, (source, el, ctx, language) => maps[language](source, el, ctx));
 
     this.placesChartBlockProcessor = new PlacesChartBlockProcessor(this.app, this.trackDataService, blockParameters);
     this.registerMarkdownCodeBlockProcessor("places-chart",
@@ -1355,28 +1381,16 @@ export default class PlacesPlugin extends Plugin {
       (source, el, ctx) => compareTracksProcessor.processCodeBlock(source, el, ctx)
     );
 
-    const parametersProcessor = new PlacesParametersBlockProcessor(this.app, this.vaultQueryService);
-
-    this.registerMarkdownCodeBlockProcessor("places-parameters",
-      (source, el, ctx) => parametersProcessor.processCodeBlock(source, el, ctx)
-    );
-
-    const snapProcessor = new SnapBlockProcessor(this.app, this.trackDataService, blockParameters);
+    const snapProcessor = new SnapBlockProcessor(this.trackDataService, blockParameters);
 
     this.registerMarkdownCodeBlockProcessor("places-snap",
       (source, el, ctx) => snapProcessor.processCodeBlock(source, el, ctx)
     );
 
-    const elevationProcessor = new ElevationBlockProcessor(this.app, this.trackDataService, blockParameters);
+    const elevationProcessor = new ElevationBlockProcessor(this.trackDataService, blockParameters);
 
     this.registerMarkdownCodeBlockProcessor("places-elevation",
       (source, el, ctx) => elevationProcessor.processCodeBlock(source, el, ctx)
-    );
-
-    const heatmapProcessor = new HeatmapBlockProcessor(this.app, this.trackDataService, this.placeDataService, blockParameters);
-
-    this.registerMarkdownCodeBlockProcessor("places-heatmap",
-      (source, el, ctx) => heatmapProcessor.processCodeBlock(source, el, ctx)
     );
 
     this.helpCodeBlockProcessor = new PlacesHelpCodeBlockProcessor(this.app, this, this.mapBlockProcessors, () => this.getRegisteredProviders(),
@@ -1391,7 +1405,18 @@ export default class PlacesPlugin extends Plugin {
       );
     }
 
-    const referenceProcessor = new PlacesReferenceCodeBlockProcessor();
+    const referenceProcessor = new PlacesReferenceCodeBlockProcessor(capability => {
+      const installed = {
+        map: [PlacesPlugin.resolveMapProvider(), ...PlacesPlugin.getAllMapProviders()].filter(Boolean),
+        route: this.routeOverlayServices.getNames(),
+        snap: this.snapServices.getNames(),
+        elevation: this.elevationServices.getNames(),
+        trackMatch: this.trackMatchServices.getNames(),
+        terrain: this.terrainDemProviders.getNames(),
+      };
+
+      return installed[capability];
+    });
 
     this.registerMarkdownCodeBlockProcessor("places-reference",
       (_source, el) => referenceProcessor.processReferenceCodeBlock(el)
@@ -1414,7 +1439,7 @@ export default class PlacesPlugin extends Plugin {
         renderError(el, {
           icon: "🖼️",
           title: "No Image Alignment Providers",
-          message: "Enable a map provider plugin that supports image alignment (Mapbox, MapTiler, Geoapify, Stadia, Thunderforest, OpenFreeMap, or Radar).",
+          message: "Enable a map provider plugin that supports image alignment. `places-help` lists what each installed provider supports.",
           className: "image-align-error"
         });
 
@@ -1443,7 +1468,7 @@ export default class PlacesPlugin extends Plugin {
       const overlayService = this.imageAlignmentOverlayService ??= new OverlayService(this.app);
 
       await processor(source, el, ctx, {
-        loadOverlays: definitions => overlayService.loadOverlays(definitions),
+        loadOverlays: definitions => overlayService.loadOverlays(definitions, undefined, { units: PlacesPlugin.settings.units }),
         formatDistance: value => formatMetersInSystem(meters(value), PlacesPlugin.settings.units, 1),
       });
     } catch (error) {
@@ -1453,7 +1478,7 @@ export default class PlacesPlugin extends Plugin {
   }
 
   private registerDragAndDrop() {
-    this.dragDropHandler = new DragDropHandler(this.app, this.overlayImportService, () => PlacesPlugin.settings);
+    this.dragDropHandler = new DragDropHandler(this.app, this.overlayImportService, this.trackImportController, () => PlacesPlugin.settings);
 
     this.registerEvent(this.app.workspace.on("editor-drop", (evt: DragEvent, _editor: Editor) => {
       if (evt.defaultPrevented) {
@@ -1477,92 +1502,29 @@ export default class PlacesPlugin extends Plugin {
     this.registerDomEvent(activeDocument, "dragleave", (evt: DragEvent) => this.dragDropHandler.handleDragLeave(evt), { capture: true });
   }
 
-  private scheduleDataBlockRefresh(path: string, source?: BlockFileChange['source']): void {
-    const previous = this.pendingBlockRefreshChanges.get(path);
-
-    if (!previous || source === undefined) this.pendingBlockRefreshChanges.set(path, { path, source });
-
-    if (this.blockRefreshTimer !== null) {
-      window.clearTimeout(this.blockRefreshTimer);
-    }
-
-    this.blockRefreshTimer = window.setTimeout(() => {
-      const fileChanges = Array.from(this.pendingBlockRefreshChanges.values());
-
-      this.pendingBlockRefreshChanges.clear();
-      this.blockRefreshTimer = null;
-      void BlockRefreshRegistry.refreshAll({ fileChanges });
-    }, 200);
-  }
-
   private subscribeToVaultQueryEvents(): void {
     this.registerEvent(this.app.vault.on('create', file => recordSourcePathCreation(file.path)));
     this.registerEvent(this.app.metadataCache.on('changed', file => {
+      PlacesBasesView.metadataChanged(file);
       this.vaultQueryService.invalidateCache(file.path);
       MapRefreshService.getInstance().onSourceContextChanged(file.path);
-      this.scheduleDataBlockRefresh(file.path);
+      this.onTemplateNoteMaybeChanged(file.path);
     }));
     MapRefreshService.getInstance().setQueryRelationResolver(query => this.vaultQueryService.resolveQueryRelations(query));
-    this.vaultQueryUnsubscribe = this.vaultQueryService.onFileIndexed((paths, source) => {
-      try {
-        const refreshService = MapRefreshService.getInstance();
-
-        refreshService.onFilesIndexed(paths, source);
-      } catch (error) {
-        logger.refresh.error('Error queueing map refresh on file indexed', error);
-      }
-
-      for (const path of paths) this.scheduleDataBlockRefresh(path, source);
-    });
-    this.vaultQueryRemovedUnsubscribe = this.vaultQueryService.onFileRemoved((path) => {
-      try {
-        const refreshService = MapRefreshService.getInstance();
-
-        refreshService.onFileRemoved(path);
-      } catch (error) {
-        logger.refresh.error('Error queueing map refresh on file removed', error);
-      }
-
-      this.scheduleDataBlockRefresh(path);
-    });
-    this.vaultQueryIndexedUnsubscribe = this.vaultQueryService.onVaultIndexed(() => {
-      try {
-        const refreshService = MapRefreshService.getInstance();
-
-        refreshService.onVaultIndexed();
-      } catch (error) {
-        logger.refresh.error('Error queueing map refresh on vault indexed', error);
-      }
-    });
-    this.vaultQueryProviderTablesChangedUnsubscribe = this.vaultQueryService.onProviderTablesChanged((tables) => {
-      try {
-        const refreshService = MapRefreshService.getInstance();
-
-        refreshService.onProviderTablesChanged(tables);
-      } catch (error) {
-        logger.refresh.error('Error queueing map refresh on provider tables changed', error);
-      }
+    this.vaultQueryService.setRefreshHandler({
+      onFilesIndexed: (paths, tables) => MapRefreshService.getInstance().onFilesIndexed(paths, tables),
+      onFileRemoved: path => MapRefreshService.getInstance().onFileRemoved(path),
+      onVaultIndexed: () => MapRefreshService.getInstance().onVaultIndexed(),
+      onProviderTablesChanged: tables => MapRefreshService.getInstance().onProviderTablesChanged(tables),
+      onIndexSweepComplete: table => MapRefreshService.getInstance().onIndexSweepComplete(table),
     });
 
-    this.registerEvent((this.app.workspace as Events).on('dataview:refresh-views', () => {
-      try {
-        MapRefreshService.getInstance().onDataviewIndexChanged();
-      } catch (error) {
-        logger.refresh.error('Error queueing map refresh on dataview index changed', error);
-      }
-    }));
+    this.registerEvent((this.app.workspace as Events).on('dataview:refresh-views', () => MapRefreshService.getInstance().onDataviewIndexChanged()));
 
     this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
-      try {
-        this.vaultQueryService.invalidateCache(oldPath);
-        this.vaultQueryService.invalidateCache(file.path);
-        const refreshService = MapRefreshService.getInstance();
-
-        refreshService.onFileRenamed(oldPath, file.path);
-        this.scheduleDataBlockRefresh(file.path);
-      } catch (error) {
-        logger.refresh.error('Error queueing map refresh on file rename', error);
-      }
+      this.vaultQueryService.invalidateCache(oldPath);
+      this.vaultQueryService.invalidateCache(file.path);
+      MapRefreshService.getInstance().onFileRenamed(oldPath, file.path);
     }));
 
     this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
@@ -1570,14 +1532,8 @@ export default class PlacesPlugin extends Plugin {
     }));
 
     this.registerEvent(this.app.vault.on('modify', (file) => {
-      try {
-        const refreshService = MapRefreshService.getInstance();
-
-        refreshService.onSourceFileModified(file.path);
-        this.onTemplateNoteMaybeChanged(file.path);
-      } catch (error) {
-        logger.refresh.error('Error queueing map refresh on file modify', error);
-      }
+      MapRefreshService.getInstance().onSourceFileModified(file.path);
+      this.onTemplateNoteMaybeChanged(file.path);
     }));
 
     this.registerEvent(this.app.vault.on('create', (file) => this.onTemplateNoteMaybeChanged(file.path)));
@@ -1592,17 +1548,19 @@ export default class PlacesPlugin extends Plugin {
 
   // Templates can live in any note; there is no path test to skip on.
   private onTemplateNoteMaybeChanged(path: string): void {
-    if (!this.templateNoteService.isCached(path)) return;
-    this.templateNoteService.invalidate(path);
-    void MapRefreshService.getInstance().refreshAllBlocks();
+    this.templateNoteService.changed(path);
   }
 
   private initializeBasesView() {
-    (this as unknown as ObsidianPluginWithBasesViewRegistration).registerBasesView("places-map", {
+    this.registerBasesView("places-map", {
         name: "Places Map",
         icon: "lucide-map",
-        factory: (controller: unknown, containerEl: HTMLElement) => new PlacesBasesView(controller as ConstructorParameters<typeof PlacesBasesView>[0], containerEl, this.basesLabelCaches),
-        options: () => PlacesBasesView.getViewOptions(),
+        factory: (controller, containerEl) => new PlacesBasesView(controller, containerEl, this.vaultQueryService, this.basesLabelCaches),
+        options: config => PlacesBasesView.getViewOptions(config, {
+          maps: PlacesPlugin.getAllMapProviders(),
+          terrain: this.terrainDemProviders.getNames(),
+          styles: provider => (this.providerStyles.get(provider) ?? []).map(style => style.id),
+        }),
     });
   }
 
@@ -1613,18 +1571,64 @@ export default class PlacesPlugin extends Plugin {
 
     try {
       if (!(await this.app.vault.adapter.exists(path))) return;
-      const contents = await this.app.vault.adapter.read(path);
-
-      if (!contents.trim()) return;
       this.settingsUnreadable = true;
+      const contents = await this.app.vault.adapter.read(path);
       const kept = `${this.manifest.dir}/data.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
 
       await this.app.vault.adapter.write(kept, contents);
       logger.settings.error('Settings file could not be read', { path, size: contents.length, kept });
-      new Notice(`Places settings could not be read. A copy was kept as ${kept.split('/').pop()}, and this session will not save over data.json. Restore the file, then restart Obsidian.`, 0);
+      new Notice(`Places settings could not be read. A copy was kept as ${kept.split('/').pop()}, and saves are paused until data.json is readable again.`, 0);
     } catch (error) {
       logger.settings.error('Settings file could not be set aside', error);
     }
+  }
+
+  private traceStartupPreviews(): void {
+    let active = true;
+    const restore: Array<() => void> = [];
+    const install = () => {
+      for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+        const view = leaf.view;
+
+        if (!(view instanceof MarkdownView)) continue;
+        const preview = view.previewMode;
+
+        if (!preview || seen.has(preview)) continue;
+        seen.add(preview);
+        const original = preview.rerender.bind(preview);
+        const descriptor = Object.getOwnPropertyDescriptor(preview, 'rerender');
+        const traced = (...args: Parameters<typeof original>) => {
+          if (!active) return original(...args);
+          rootLogger.scope('MapSurface').debug('Markdown preview rerender', {
+            source: view.file?.path, full: args[0], callers: previewCallers(),
+          });
+
+          return original(...args);
+        };
+
+        preview.rerender = traced;
+        restore.push(() => {
+          if (preview.rerender !== traced) return;
+          if (descriptor) Object.defineProperty(preview, 'rerender', descriptor);
+          else Reflect.deleteProperty(preview, 'rerender');
+        });
+      }
+    };
+    const seen = new WeakSet<object>();
+    const ref = this.app.workspace.on('layout-change', install);
+    const stop = () => {
+      if (!active) return;
+      active = false;
+      this.app.workspace.offref(ref);
+      for (const undo of restore.splice(0)) undo();
+    };
+    const timer = window.setTimeout(stop, 15000);
+
+    this.register(() => {
+      window.clearTimeout(timer);
+      stop();
+    });
+    install();
   }
 
   private async applyDebugLogFileSetting(): Promise<void> {
@@ -1644,39 +1648,13 @@ export default class PlacesPlugin extends Plugin {
     this.debugLogFile = await DebugLogFile.start(this.app, this.manifest.id);
   }
 
-  onunload(): void {
+  override onunload(): void {
     void this.debugLogFile?.stop();
     this.debugLogFile = null;
     TileCache.configureUsageSink(null);
     trackPreparation.dispose();
     this.basesLabelCaches.clear();
 
-    if (this.vaultQueryUnsubscribe) {
-      this.vaultQueryUnsubscribe();
-      this.vaultQueryUnsubscribe = null;
-    }
-
-    if (this.vaultQueryRemovedUnsubscribe) {
-      this.vaultQueryRemovedUnsubscribe();
-      this.vaultQueryRemovedUnsubscribe = null;
-    }
-
-    if (this.vaultQueryIndexedUnsubscribe) {
-      this.vaultQueryIndexedUnsubscribe();
-      this.vaultQueryIndexedUnsubscribe = null;
-    }
-
-    if (this.vaultQueryProviderTablesChangedUnsubscribe) {
-      this.vaultQueryProviderTablesChangedUnsubscribe();
-      this.vaultQueryProviderTablesChangedUnsubscribe = null;
-    }
-
-    if (this.blockRefreshTimer !== null) {
-      window.clearTimeout(this.blockRefreshTimer);
-      this.blockRefreshTimer = null;
-    }
-
-    this.pendingBlockRefreshChanges.clear();
     this.extensionReloads.dispose();
     this.settingsTab = null;
 

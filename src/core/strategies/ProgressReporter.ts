@@ -5,12 +5,12 @@ export class ProgressReporter {
     this.onProgress = onProgress;
   }
 
-  report(percentage: number, prefix: string = "Analyzing..."): void {
+  report(percentage: number): void {
     if (!this.onProgress) return;
-    this.onProgress(`${prefix} ${percentage}%`);
+    this.onProgress(`Analyzing... ${percentage}%`);
   }
 
-  reportPhase(_phaseName: string, startPercent: number, endPercent: number, phaseProgress: number): void {
+  reportPhase(startPercent: number, endPercent: number, phaseProgress: number): void {
     if (!this.onProgress) return;
 
     const phaseRange = endPercent - startPercent;

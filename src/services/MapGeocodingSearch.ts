@@ -1,4 +1,9 @@
-import { positionFloatingPanel } from "../ui/FloatingPanelPosition";
+import { createSearchPanel, SearchClasses, stopSearchEvent } from '../ui/MapSearchPanel';
+import { distinctSearchResults } from '../places-services/SearchResults';
+import { resolveSearchResult, searchAreaFromBounds } from '../modals/PlaceSearchArea';
+import type { PlaceSearchArea } from 'places-shared/settings';
+import { beginLoading, type LoadingHandle } from 'places-shared/obsidian/ui';
+import { positionFloatingPanel } from "places-shared/ui";
 import { logger } from "places-shared/utils";
 import { Place } from "places-shared/place";
 import { PlacesBoundingBox } from "places-shared/geo";
@@ -18,25 +23,14 @@ export interface GeocodingSearchCallbacks {
   // The marker-rule icon a result would get as a note, shown in the list
   resolveResultIcon?: (place: Place) => string;
   // Called whenever the result list changes (new results or cleared)
-  onResultsChanged?: (places: Place[]) => void;
+  onResultsChanged?: (places: Place[], area?: PlaceSearchArea | null) => void;
 }
-
-const GeocodingSearchClasses = {
-  container: 'places-geocoding-search',
-  input: 'places-geocoding-input',
-  results: 'places-geocoding-results',
-  resultItem: 'places-geocoding-result-item',
-  closeButton: 'places-geocoding-close',
-  refreshButton: 'places-geocoding-refresh',
-  loading: 'places-geocoding-loading',
-  hidden: 'places-search-hidden',
-} as const;
 
 export class MapGeocodingSearch {
   private container: HTMLElement;
   private input!: HTMLInputElement;
   private resultsEl!: HTMLElement;
-  private loadingEl!: HTMLElement;
+  private loading?: LoadingHandle;
 
   private callbacks: GeocodingSearchCallbacks;
   private isVisible = false;
@@ -44,6 +38,7 @@ export class MapGeocodingSearch {
   private disposePosition: (() => void) | null = null;
   private searchTimeout: number | null = null;
   private focusTimeout: number | null = null;
+  private resultsArea: PlaceSearchArea | null = null;
   private currentResults: Place[] = [];
   private lastSearchedQuery = '';
   private activeInputQuery = '';
@@ -56,10 +51,10 @@ export class MapGeocodingSearch {
 
   show(): void {
     if (this.destroyed) return;
-    this.container.removeClass(GeocodingSearchClasses.hidden);
+    this.container.removeClass(SearchClasses.hidden);
     this.isVisible = true;
     this.disposePosition?.();
-    this.disposePosition = positionFloatingPanel(this.parentContainer, this.container);
+    this.disposePosition = positionFloatingPanel(this.parentContainer, this.container, 'map');
     this.input.focus();
   }
 
@@ -70,7 +65,7 @@ export class MapGeocodingSearch {
     this.focusTimeout = null;
 
     this.isVisible = false;
-    this.container.addClass(GeocodingSearchClasses.hidden);
+    this.container.addClass(SearchClasses.hidden);
     this.disposePosition?.();
     this.disposePosition = null;
     this.input.value = '';
@@ -95,56 +90,12 @@ export class MapGeocodingSearch {
   }
 
   private createSearchBar(parent: HTMLElement): HTMLElement {
-    const container = parent.createDiv();
+    const { container, input, results } = createSearchPanel(parent, 'Search for places', () => this.hide(), () => this.refreshSearch());
 
-    container.className = `${GeocodingSearchClasses.container} ${GeocodingSearchClasses.hidden}`;
-    parent.insertBefore(container, parent.firstChild);
-
-    this.input = container.createEl('input', {
-      cls: GeocodingSearchClasses.input,
-      attr: {
-        type: 'text',
-        placeholder: 'Search for places',
-        spellcheck: 'false'
-      }
-    });
-
-    const refreshBtn = container.createDiv({ cls: GeocodingSearchClasses.refreshButton });
-
-    refreshBtn.createSpan({ text: '↻' });
-    refreshBtn.setAttribute('aria-label', 'Refresh search in current area');
-    refreshBtn.setAttribute('title', 'Search in current map area');
-
-    const closeBtn = container.createDiv({ cls: GeocodingSearchClasses.closeButton, text: '×' });
-
-    closeBtn.setAttribute('aria-label', 'Close search');
-
-    this.loadingEl = container.createDiv({ cls: GeocodingSearchClasses.loading });
-    this.loadingEl.addClass('places-hidden');
-    this.loadingEl.textContent = 'Searching...';
-
-    this.resultsEl = container.createDiv({ cls: GeocodingSearchClasses.results });
-
-    this.resultsEl.addEventListener('wheel', (e) => {
-      const canScrollUp = this.resultsEl.scrollTop > 0;
-      const canScrollDown = this.resultsEl.scrollTop < this.resultsEl.scrollHeight - this.resultsEl.clientHeight;
-
-      if ((e.deltaY < 0 && canScrollUp) || (e.deltaY > 0 && canScrollDown)) {
-        e.stopPropagation();
-      }
-    }, { passive: true });
-
-    this.resultsEl.addEventListener('touchmove', (e) => {
-      e.stopPropagation();
-    }, { passive: true });
-
-    const stopEvent = (e: Event) => {
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-    };
-
+    this.input = input;
+    this.resultsEl = results;
     this.input.addEventListener('input', (e) => {
-      stopEvent(e);
+      stopSearchEvent(e);
       this.debouncedSearch(this.input.value);
     });
 
@@ -153,7 +104,7 @@ export class MapGeocodingSearch {
     });
 
     this.input.addEventListener('keydown', (e) => {
-      stopEvent(e);
+      stopSearchEvent(e);
 
       if (e.key === 'Escape') {
         this.hide();
@@ -161,24 +112,6 @@ export class MapGeocodingSearch {
       }
     });
 
-    this.input.addEventListener('keyup', stopEvent);
-    this.input.addEventListener('keypress', stopEvent);
-
-    closeBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      stopEvent(e);
-      this.hide();
-    });
-
-    refreshBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      stopEvent(e);
-      this.refreshSearch();
-    });
-
-    container.addEventListener('keydown', stopEvent);
-    container.addEventListener('keyup', stopEvent);
-    container.addEventListener('keypress', stopEvent);
     container.addEventListener('focusout', () => {
       if (!this.isVisible || this.destroyed) return;
       if (this.focusTimeout !== null) window.clearTimeout(this.focusTimeout);
@@ -249,7 +182,9 @@ export class MapGeocodingSearch {
     const isCurrent = () => this.abortController === searchAbortController && !searchAbortController.signal.aborted
       && query === this.lastSearchedQuery && query === this.activeInputQuery && this.isVisible;
 
-    this.loadingEl.removeClass('places-hidden');
+    this.loading?.remove();
+    const loading = this.loading = beginLoading(this.container, { independent: true });
+
     this.resultsEl.empty();
 
     try {
@@ -259,15 +194,16 @@ export class MapGeocodingSearch {
           return;
         }
 
+        this.resultsArea = searchAreaFromBounds(bounds);
         this.currentResults = results;
         this.renderResults();
         this.expandResults();
-        this.callbacks.onResultsChanged?.(this.currentResults);
+        this.callbacks.onResultsChanged?.(this.currentResults, this.resultsArea);
       };
 
-      const results = await this.callbacks.searchPlaces(query, bounds, updateResultsIfCurrent);
+      const publish = distinctSearchResults(updateResultsIfCurrent);
 
-      updateResultsIfCurrent(results);
+      publish(await this.callbacks.searchPlaces(query, bounds, publish));
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         return;
@@ -283,9 +219,8 @@ export class MapGeocodingSearch {
       this.currentResults = [];
       this.callbacks.onResultsChanged?.([]);
     } finally {
-      if (isCurrent()) {
-        this.loadingEl.addClass('places-hidden');
-      }
+      loading.remove();
+      if (this.loading === loading) this.loading = undefined;
 
       if (this.abortController === searchAbortController) {
         this.abortController = null;
@@ -303,7 +238,7 @@ export class MapGeocodingSearch {
     }
 
     this.currentResults.forEach((place, index) => {
-      const item = this.resultsEl.createDiv({ cls: GeocodingSearchClasses.resultItem });
+      const item = this.resultsEl.createDiv({ cls: SearchClasses.resultItem });
 
       item.setAttribute('data-index', String(index));
 
@@ -323,7 +258,7 @@ export class MapGeocodingSearch {
           createButton.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
-            void this.createNote(place);
+            void this.selectResult(this.currentResults[index], true);
           });
         },
       });
@@ -333,41 +268,30 @@ export class MapGeocodingSearch {
       item.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        void this.focusResult(place);
+        void this.selectResult(this.currentResults[index], false);
       });
     });
   }
 
-  private async focusResult(place: Place): Promise<void> {
-    const resolved = await this.ensureCoordinates(place);
-
-    if (!this.isVisible || !this.currentResults.includes(resolved) || resolved.coordinatesPending) return;
-    this.callbacks.centerOnPlace?.(resolved);
-  }
-
-  // Resolve a result whose coordinates are still pending (Mapbox suggest),
-  // replacing it in the list: the resolution happens at most once and the
-  // map gains its preview marker.
-  private async ensureCoordinates(place: Place): Promise<Place> {
-    if (!place.coordinatesPending || !place.resolvePlace) return place;
-    const resolved = await place.resolvePlace();
+  private async selectResult(place: Place, createNote: boolean): Promise<void> {
     const index = this.currentResults.indexOf(place);
 
-    if (index >= 0 && this.currentResults[index] === place) {
-      this.currentResults[index] = resolved;
-      this.callbacks.onResultsChanged?.(this.currentResults);
+    if (index < 0) return;
+    const resolved = await resolveSearchResult(place, this.resultsArea);
+
+    if (!resolved || !this.isVisible || (this.currentResults[index] !== place && this.currentResults[index] !== resolved)) return;
+
+    if (createNote) {
+      this.callbacks.onCreateNote(resolved);
+      this.hide();
+    } else {
+      if (resolved !== place) {
+        this.currentResults[index] = resolved;
+        this.callbacks.onResultsChanged?.(this.currentResults, this.resultsArea);
+      }
+
+      this.callbacks.centerOnPlace?.(resolved);
     }
-
-    return resolved;
-  }
-
-  private async createNote(place: Place): Promise<void> {
-    const withCoordinates = await this.ensureCoordinates(place);
-    // Resolve place if needed (some APIs need additional calls)
-    const resolvedPlace = withCoordinates.resolvePlace ? await withCoordinates.resolvePlace() : withCoordinates;
-
-    this.callbacks.onCreateNote(resolvedPlace);
-    this.hide();
   }
 
   destroy(): void {
@@ -378,7 +302,8 @@ export class MapGeocodingSearch {
   }
 
   private cancelPendingSearch(): void {
-    this.loadingEl.addClass('places-hidden');
+    this.loading?.remove();
+    this.loading = undefined;
 
     if (this.searchTimeout !== null) {
       window.clearTimeout(this.searchTimeout);

@@ -53,3 +53,23 @@ export function segmentLabelValues(line: GeoJSON.Position[], index: number, tota
     'End Time': '',
   };
 }
+
+export type PathLabelRole = 'start' | 'mid' | 'end';
+
+export function parsePathLabelRoles(visibility: string | undefined): Set<PathLabelRole> {
+  const raw = (visibility ?? '').trim().toLowerCase();
+  const all = () => new Set<PathLabelRole>(['start', 'mid', 'end']);
+
+  if (!raw || raw === 'all' || raw === 'true') return all();
+  if (raw === 'none' || raw === 'false') return new Set<PathLabelRole>();
+  const enabled = new Set<PathLabelRole>();
+
+  for (const token of raw.split(/[\s,]+/)) {
+    if (token === 'start' || token === 'end') enabled.add(token);
+    else if (token === 'mid' || token === 'middle' || token === 'midpoint') enabled.add('mid');
+    else if (token === 'all' || token === 'true') return all();
+    else if (token === 'none' || token === 'false') return new Set<PathLabelRole>();
+  }
+
+  return enabled.size > 0 ? enabled : all();
+}

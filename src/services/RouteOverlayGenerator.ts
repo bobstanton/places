@@ -1,15 +1,16 @@
+import { resolveMarkerIcon } from "places-shared/map";
 import type { UnitsSystem } from "places-shared/units";
+import type { ParameterScope } from 'vaultquery/api';
 import { App, MarkdownPostProcessorContext, normalizePath, TFile } from "obsidian";
 import { type MapPlace, type OverlayResult } from "places-shared/overlay";
-import { type DirectionsOverlayRequest, type IsochroneOverlayRequest, type RouteOverlayService, type RouteWaypoint, markGeneratedOverlayFeatures } from "places-shared/services";
+import { type DirectionsOverlayRequest, type IsochroneOverlayRequest, type RouteOverlayService, type RouteWaypoint, assertDirectionsRequestSupported, markGeneratedOverlayFeatures } from "places-shared/services";
 import type { ApiUsageOrigin } from "places-shared/services";
 import { getErrorMessage, logger as rootLogger, scalarToString } from "places-shared/utils";
 import type { DirectionsDefinition, IsochroneDefinition, ResolvedMapConfig } from "places-shared/settings";
-import { CACHE_DISABLED, resolveCascadedLabelTemplate, DEFAULT_WAYPOINT_LABEL_TEMPLATE, normalizePropertyName } from "places-shared/settings";
-import { normalizeZoomRange } from "places-shared/map";
+import { CACHE_DISABLED, normalizePropertyName } from "places-shared/settings";
 import { parseNamedCoordinate } from "places-shared/geo";
 import type { VaultQueryService } from "./VaultQueryService";
-import type { QueryParameterMapMarker } from "places/core";
+import { buildDirectionsRequest, buildIsochroneRequests, routeWaypointCountError, type RouteRequestDefaults, type QueryParameterMapMarker } from "places/core";
 
 const logger = rootLogger.scope("RouteOverlays");
 
@@ -25,9 +26,9 @@ export interface RouteOverlayServiceLookup {
 }
 
 export class RouteOverlayGenerator {
-  constructor(private app: App, private routeOverlayServices: RouteOverlayServiceLookup, private vaultQueryService?: VaultQueryService, private getDefaultRouteLabelTemplate: () => string = () => "{this.distance_text} · {this.duration_text}", private getUnits: () => UnitsSystem = () => 'imperial') {}
+  constructor(private app: App, private routeOverlayServices: RouteOverlayServiceLookup, private vaultQueryService: VaultQueryService | undefined, private getUnits: () => UnitsSystem) {}
 
-  async generateForBlock(settings: ResolvedMapConfig, places: MapPlace[], mapProviderName: string, ctx: MarkdownPostProcessorContext, options: { bypassCache?: boolean } = {}): Promise<OverlayResult> {
+  async generateForBlock(settings: ResolvedMapConfig, places: MapPlace[], mapProviderName: string, ctx: MarkdownPostProcessorContext, options: { bypassCache?: boolean; parameterScope?: ParameterScope } = {}): Promise<OverlayResult> {
     const errors: Array<{ path: string; error: string }> = [];
     const blockProvider = settings.routeProvider?.trim().toLowerCase() || undefined;
 
@@ -41,7 +42,7 @@ export class RouteOverlayGenerator {
     });
 
     const origin: ApiUsageOrigin = { sourcePath: ctx.sourcePath, blockType: 'places' };
-    const parsed = await this.resolveDefinitions(settings, places, ctx.sourcePath);
+    const parsed = await this.resolveDefinitions(settings, places, ctx.sourcePath, options.parameterScope);
 
     errors.push(...parsed.errors);
 
@@ -62,6 +63,7 @@ export class RouteOverlayGenerator {
       }
 
       try {
+        assertDirectionsRequestSupported(resolved.service, directions);
         overlays.push({
           type: "geojson",
           geojson: markGeneratedOverlayFeatures(await resolved.service.getDirectionsOverlay(directions)),
@@ -106,7 +108,7 @@ export class RouteOverlayGenerator {
 
   private resolveRouteService(requested: string | undefined, mapProviderName: string, options?: { needsIsochrones?: boolean; origin?: ApiUsageOrigin }): { service: RouteOverlayService; error?: undefined } | { service?: undefined; error: string } {
     const supportsRequest = (service: RouteOverlayService): boolean =>
-      !options?.needsIsochrones || service.getCapabilities?.()?.supportsIsochrones !== false;
+      !options?.needsIsochrones || service.getCapabilities().supportsIsochrones !== false;
     const available = this.routeOverlayServices.getNames();
 
     if (requested) {
@@ -154,14 +156,6 @@ export class RouteOverlayGenerator {
     return { error: "No directions/isochrone provider is available. Enable a provider plugin with routing support (see places-help)." };
   }
 
-  getAvailableProviderNames(): string[] {
-    return this.routeOverlayServices.getNames();
-  }
-
-  getDefaultIsochroneLocationInput(file: TFile | null | undefined): string {
-    return file && this.resolveFileWaypoint(file.path) ? "{this.location}" : "";
-  }
-
   resolveParameterMarkers(markers: readonly QueryParameterMapMarker[], places: MapPlace[], sourcePath?: string): MapPlace[] {
     const counts = new Map<string, number>();
 
@@ -191,7 +185,7 @@ export class RouteOverlayGenerator {
         latitude: waypoint.latitude,
         longitude: waypoint.longitude,
         name: name === marker.token ? fallbackName : name,
-        icon: marker.icon || waypoint.icon || '📍',
+        icon: resolveMarkerIcon(marker.icon || waypoint.icon),
         ...(waypoint.sourcePath ? { filePath: waypoint.sourcePath } : {}),
         metadata: {
           queryParameter: marker.parameterName,
@@ -202,16 +196,24 @@ export class RouteOverlayGenerator {
     });
   }
 
-  private async resolveDefinitions(settings: ResolvedMapConfig, places: MapPlace[], sourcePath: string | undefined): Promise<ParsedRouteOverlayDefinitions> {
+  private async resolveDefinitions(settings: ResolvedMapConfig, places: MapPlace[], sourcePath: string | undefined, parameterScope?: ParameterScope): Promise<ParsedRouteOverlayDefinitions> {
     const errors: Array<{ path: string; error: string }> = [];
+    const defaults: RouteRequestDefaults = {
+      units: this.getUnits(),
+      routeLabels: settings.routeLabels,
+      defaultLabelTemplate: settings.routeLabelTemplate,
+      legLabelTemplate: settings.legLabelTemplate,
+      waypointLabelTemplate: settings.waypointLabelTemplate,
+    };
+
     // Skip hidden groups (visible: false, e.g. a `{parameter.*}` toggle) before
     // resolving them, and no directions/isochrone request is issued at all.
     const directions = (await Promise.all(settings.directions.filter(definition => definition.visible).map(definition =>
-      this.resolveDirectionsDefinition(definition, places, sourcePath, errors, settings.waypointLabelTemplate)
+      this.resolveDirectionsDefinition(definition, places, sourcePath, errors, defaults, parameterScope)
     ))).filter((request): request is DirectionsOverlayRequest => request !== null);
     const isochrones = settings.isochrones
       .filter(definition => definition.visible)
-      .flatMap(definition => this.resolveIsochroneDefinition(definition, places, sourcePath, errors));
+      .flatMap(definition => this.resolveIsochroneDefinition(definition, places, sourcePath, errors, defaults.units));
 
     return { directions, isochrones, errors };
   }
@@ -221,103 +223,50 @@ export class RouteOverlayGenerator {
     places: MapPlace[],
     sourcePath: string | undefined,
     errors: Array<{ path: string; error: string }>,
-    blockWaypointLabelTemplate: string | undefined,
+    defaults: RouteRequestDefaults,
+    parameterScope?: ParameterScope,
   ): Promise<DirectionsOverlayRequest | null> {
     const routes: RouteWaypoint[][] = [];
 
     for (const routeDefinition of definition.routes) {
       const route = routeDefinition.kind === 'query'
-        ? await this.resolveRouteQuery(routeDefinition.query, sourcePath, errors)
+        ? await this.resolveRouteQuery(routeDefinition.query, sourcePath, errors, parameterScope)
         : routeDefinition.waypoints
           .map(token => ({ token, waypoint: this.resolveWaypointToken(token, places, sourcePath) }))
-          .filter(entry => {
-            if (entry.waypoint) return true;
+          .flatMap(entry => {
+            if (entry.waypoint) return [entry.waypoint];
             errors.push({ path: 'directions', error: `Could not resolve route waypoint "${entry.token}".` });
 
-            return false;
-          })
-          .map(entry => entry.waypoint as RouteWaypoint);
+            return [];
+          });
 
-      if (route.length >= 2) routes.push(route);
-      else errors.push({ path: 'directions', error: 'Each route must resolve to at least two waypoints.' });
+      const countError = routeWaypointCountError(definition, route.length);
+
+      if (countError) errors.push({ path: 'directions', error: countError });
+      else routes.push(route);
     }
 
     if (routes.length === 0) return null;
-    const style = {
-      ...(definition.style?.color ? { color: definition.style.color } : {}),
-      ...(definition.style?.strokeWidth !== undefined ? { strokeWidth: definition.style.strokeWidth } : {}),
-      ...(definition.style?.strokeOpacity !== undefined ? { strokeOpacity: definition.style.strokeOpacity } : {}),
-    };
 
-    return {
-      mode: definition.mode,
-      units: this.getUnits(),
-      name: definition.name,
-      provider: definition.provider,
-      cache: definition.cache,
-      routes,
-      optimize: definition.optimize,
-      traffic: definition.traffic || undefined,
-      metricLabels: definition.metricLabels,
-      labelTemplate: definition.labelTemplate ?? this.getDefaultRouteLabelTemplate(),
-      legLabelTemplate: definition.legLabelTemplate,
-      waypointLabelTemplate: resolveCascadedLabelTemplate(undefined, definition.waypointLabelTemplate, blockWaypointLabelTemplate ?? '', DEFAULT_WAYPOINT_LABEL_TEMPLATE),
-      style: Object.keys(style).length ? style : undefined,
-    };
+    return buildDirectionsRequest(definition, routes, defaults);
   }
 
-  private resolveIsochroneDefinition(definition: IsochroneDefinition, places: MapPlace[], sourcePath: string | undefined, errors: Array<{ path: string; error: string }>): IsochroneOverlayRequest[] {
+  private resolveIsochroneDefinition(definition: IsochroneDefinition, places: MapPlace[], sourcePath: string | undefined, errors: Array<{ path: string; error: string }>, units: UnitsSystem): IsochroneOverlayRequest[] {
     const centers = definition.centers
       .map(token => ({ token, waypoint: this.resolveWaypointToken(token, places, sourcePath) }))
-      .filter(entry => {
-        if (entry.waypoint) return true;
+      .flatMap(entry => {
+        if (entry.waypoint) return [entry.waypoint];
         errors.push({ path: 'isochrones', error: `Could not resolve isochrone center "${entry.token}".` });
 
-        return false;
-      })
-      .map(entry => entry.waypoint as RouteWaypoint);
+        return [];
+      });
 
     if (centers.length === 0) return [];
-    const colors = definition.style?.colors ?? [];
-    const style = {
-      ...(colors.length ? { colors: [...colors] } : {}),
-      ...(definition.style?.strokeWidth !== undefined ? { strokeWidth: definition.style.strokeWidth } : {}),
-      ...(definition.style?.strokeOpacity !== undefined ? { strokeOpacity: definition.style.strokeOpacity } : {}),
-      ...(definition.style?.fillOpacity !== undefined ? { fillOpacity: definition.style.fillOpacity } : {}),
-    };
-    const zoom = normalizeZoomRange({ minZoom: definition.minZoom, maxZoom: definition.maxZoom });
-    const requests: IsochroneOverlayRequest[] = [];
 
-    for (const rangeType of ['time', 'distance'] as const) {
-      const selected = definition.ranges
-        .map((range, index) => ({ range, index }))
-        .filter(({ range }) => range.type === rangeType);
-
-      if (selected.length === 0) continue;
-      const selectedStyle = {
-        ...style,
-        ...(colors.length ? { colors: selected.map(({ index }) => colors[index % colors.length]) } : {}),
-      };
-
-      requests.push({
-        mode: definition.mode,
-        units: this.getUnits(),
-        name: definition.name,
-        provider: definition.provider,
-        cache: definition.cache,
-        rangeType,
-        ranges: selected.map(({ range }) => range.value),
-        centers,
-        polygons: definition.polygons,
-        traffic: definition.traffic || undefined,
-        zoom,
-        style: Object.keys(selectedStyle).length ? selectedStyle : undefined,
-      });
-    }
-
-    return requests;
+    return buildIsochroneRequests(definition, centers, units);
   }
-  private async resolveRouteQuery(query: string, sourcePath: string | undefined, errors: Array<{ path: string; error: string }>): Promise<RouteWaypoint[]> {
+
+  private async resolveRouteQuery(query: string, sourcePath: string | undefined, errors: Array<{ path: string; error: string }>, parameterScope?: ParameterScope): Promise<RouteWaypoint[]> {
     if (!this.vaultQueryService) {
       errors.push({ path: "directions", error: "VaultQuery service is not available for route query entries" });
 
@@ -325,7 +274,7 @@ export class RouteOverlayGenerator {
     }
 
     try {
-      const { places, errors: queryErrors } = await this.vaultQueryService.extractFromQuery(query, sourcePath);
+      const { places, errors: queryErrors } = await this.vaultQueryService.extractFromQuery(query, sourcePath, undefined, parameterScope);
 
       if (queryErrors.length > 0) {
         errors.push(...queryErrors);
@@ -459,6 +408,28 @@ function summarizeIsochroneRequest(request: IsochroneOverlayRequest): Record<str
     polygons: request.polygons,
     colorCount: request.style?.colors?.length ?? 0,
   };
+}
+
+export function waypointKeys(settings: Pick<ResolvedMapConfig, 'directions' | 'isochrones'>, markers: readonly QueryParameterMapMarker[]): Set<string> {
+  const keys = new Set<string>();
+  const tokens = [
+    ...markers.map(marker => marker.token),
+    ...settings.directions.filter(d => d.visible).flatMap(d => d.routes.flatMap(route => route.kind === 'query' ? [] : route.waypoints)),
+    ...settings.isochrones.filter(d => d.visible).flatMap(d => d.centers),
+  ];
+
+  for (const token of tokens) {
+    const value = cleanToken(token);
+
+    if (parseNamedCoordinate(value) || /^\{?this(?:\.[^{}]+)?\}?$/i.test(value)) continue;
+    const name = stripWikiLink(value);
+
+    keys.add(value);
+    keys.add(name);
+    keys.add(name.endsWith('.md') ? name : name + '.md');
+  }
+
+  return keys;
 }
 
 function stripWikiLink(value: string): string {

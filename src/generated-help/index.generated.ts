@@ -48,5 +48,5 @@ export function getPage(id: PageId) {
 }
 
 export function getAllPageIds(): PageId[] {
-  return Object.keys(pages) as PageId[];
+  return [bases_help.pageId, chart_help.pageId, compare_help.pageId, directions_help.pageId, elevation_help.pageId, heatmap_help.pageId, image_align_help.pageId, isochrones_help.pageId, main_help.pageId, overlay_help.pageId, query_help.pageId, queryparameters_help.pageId, similar_help.pageId, snap_help.pageId, style_help.pageId, terrain_help.pageId];
 }

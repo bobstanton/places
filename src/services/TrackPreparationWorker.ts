@@ -1,3 +1,5 @@
+import { getErrorMessage } from 'places-shared/utils';
+import { isWorkerConstructor } from 'places/core';
 import { GpxParser, parseTrackContent, type TrackContent } from 'places/core';
 import type { TrackData } from 'places-shared/geo';
 import type { MetricWindow } from 'places-shared/settings';
@@ -62,11 +64,10 @@ export class TrackPreparationQueue {
           signal?.throwIfAborted();
 
           try {
- worker = this.createWorker!(); 
-}
-          catch (error) {
- throw new TrackPreparationWorkerError(error instanceof Error ? error.message : String(error)); 
-}
+            worker = this.createWorker!();
+          } catch (error) {
+            throw new TrackPreparationWorkerError(getErrorMessage(error));
+          }
 
           worker.onmessage = (event: MessageEvent<TrackPreparationResponse>) => {
             if (done) return;
@@ -82,19 +83,18 @@ export class TrackPreparationQueue {
           worker.onerror = event => { event.preventDefault(); finish(undefined, new TrackPreparationWorkerError(event.message)); };
           worker.onmessageerror = () => finish(undefined, new TrackPreparationWorkerError('Track preparation response could not be read'));
           const request: TrackPreparationRequest = {
-            input: input.format === 'gpx' ? { format: 'gpx-model', model: GpxParser.parseModel(typeof input.content === 'string' ? input.content : new TextDecoder('utf-8', { fatal: true }).decode(input.content)) } : input,
+            input: input.format === 'gpx' ? { format: 'gpx-model', model: GpxParser.parseModel(typeof input.content === 'string' ? input.content : new TextDecoder('utf-8', { fatal: true }).decode(input.content), input.preserveGpx) } : input,
             speedWindow,
           };
 
           try {
- worker.postMessage(request); 
-}
-          catch (error) {
- throw new TrackPreparationWorkerError(error instanceof Error ? error.message : String(error)); 
-}
+            worker.postMessage(request);
+          } catch (error) {
+            throw new TrackPreparationWorkerError(getErrorMessage(error));
+          }
         } catch (error) {
- finish(undefined, error); 
-}
+          finish(undefined, error);
+        }
       };
 
       this.cancellations.add(cancel);
@@ -119,5 +119,7 @@ export class TrackPreparationQueue {
   }
 }
 
-export const trackPreparation = new TrackPreparationQueue(typeof Worker === 'undefined'
-  ? undefined : () => new (TrackWorker as unknown as new () => Worker)());
+const TrackWorkerConstructor: unknown = TrackWorker;
+
+export const trackPreparation = new TrackPreparationQueue(typeof Worker === 'undefined' || !isWorkerConstructor(TrackWorkerConstructor)
+  ? undefined : () => new TrackWorkerConstructor());

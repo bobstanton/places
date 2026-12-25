@@ -1,7 +1,8 @@
+import { markOverlayChanged } from './OverlayRevision';
+import { readOverlayFields } from 'places-shared/services';
 import { App, Notice, TFile } from 'obsidian';
 import { StringCompressor, logger as rootLogger, scalarToString } from "places-shared/utils";
-import { compactGeoJson } from 'places/core';
-import { convertOverlaySourceToGeoJson } from 'places/core';
+import { convertOverlaySourceToGeoJson, detectOverlayFormat, encodeOverlayCache } from 'places/core';
 
 const logger = rootLogger.scope('Overlays');
 
@@ -18,21 +19,29 @@ export type OverlayCacheRebuildOutcome =
 // The source is never touched.
 export async function rebuildOverlayCache(app: App, file: TFile): Promise<OverlayCacheRebuildOutcome> {
   const frontmatter = app.metadataCache.getFileCache(file)?.frontmatter;
-  const source = scalarToString(frontmatter?.['Overlay Source']);
-  const existingCache = scalarToString(frontmatter?.['Overlay Cache']);
+  const fields = readOverlayFields(frontmatter);
+  const source = scalarToString(fields.source.value);
+  const existingCache = scalarToString(fields.cache.value);
 
   if (!source || !existingCache) return { kind: 'skipped' };
 
   try {
-    const overlay = convertOverlaySourceToGeoJson(StringCompressor.decodeAndDecompress(source));
-    const rebuilt = StringCompressor.compressAndEncode(JSON.stringify(compactGeoJson(overlay.geojson)));
+    const content = StringCompressor.decodeAndDecompress(source);
+    const format = detectOverlayFormat(content);
+    const overlay = convertOverlaySourceToGeoJson(content, format, { primaryPathsOnly: true });
+    const rebuilt = encodeOverlayCache(overlay.geojson, format);
     const hasTimestamps = Boolean(overlay.track?.time?.length);
 
     if (rebuilt === existingCache) return { kind: 'unchanged', hasTimestamps };
 
     await app.fileManager.processFrontMatter(file, (matter: Record<string, unknown>) => {
-      matter['Overlay Cache'] = rebuilt;
+      const current = readOverlayFields(matter);
+
+      if (current.source.value !== source) throw new Error('Overlay source changed while rebuilding cache.');
+      matter[current.cache.key] = rebuilt;
     });
+
+    markOverlayChanged(file);
 
     return { kind: 'updated', hasTimestamps };
   } catch (error) {

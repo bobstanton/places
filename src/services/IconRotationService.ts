@@ -1,15 +1,11 @@
+import type { IconPreparationResult } from './IconImageService';
 import type { MapPlace } from "places-shared/place";
 import { getErrorMessage, logger as rootLogger } from "places-shared/utils";
 import { createPlaceLabelResolver } from "./PlaceLabelTemplate";
 
 const logger = rootLogger.scope("Places");
 
-export interface IconRotationResult {
-  // At most 3 messages; one per place whose template produced something unusable.
-  errors: string[];
-}
-
-export async function applyIconRotation(places: MapPlace[], iconRotation: string | undefined): Promise<IconRotationResult> {
+export async function applyIconRotation(places: MapPlace[], iconRotation: string | undefined): Promise<IconPreparationResult> {
   const errors: string[] = [];
   let reported = 0;
 

@@ -5,7 +5,9 @@ title: Query Parameters Help
 
 # Interactive query parameters
 
-`queryParameters` adds UI controls to interact with the map. Reference each parameter as `{parameter.name}` in the query or in any other block setting; changing a control re-renders the affected data in place.
+Use `{parameter.name}` in queries and block settings. Changing a control updates the affected data in place.
+
+Query parameters require VaultQuery.
 
 ~~~places
 height: 450px
@@ -26,27 +28,28 @@ queryParameters:
 
 ## Parameter settings
 
-| Setting          | Description                                                                                                                                                                                                         | Examples                                                                                                                       |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| name             | Required. Referenced as `{parameter.name}` in the query or any other block setting                                                                                                                                  | limit, kind                                                                                                                    |
-| type             | Value type                                                                                                                                                                                                          | **string**, int, float, date, datetime, time, boolean, enum, list, location                                                    |
-| control          | Control kind. Inferred from the type when omitted: numeric types with `min`/`max` get a slider, enums a dropdown, lists a multiselect, booleans a toggle, strings with `options` a combobox                         | slider, range, number, text, combobox, dropdown, segmented, toggle, date, datetime, time, multiselect, location, stops, custom |
-| default          | Initial value. A range control takes `20, 60` or `[20, 60]`; a `list` parameter takes a list, or `all` to start with every option selected                                                                          | 10, `[20, 60]`, all                                                                                                            |
-| min / max / step | Numeric bounds and step; `range: 0, 100` is shorthand for min and max                                                                                                                                               | 0, 100, 5                                                                                                                      |
-| scale            | Spacing of a range control's values along its slider. `log` spaces them by ratio, giving values near `min` most of the slider                                                                                       | **linear**, log                                                                                                                |
-| showValue        | Whether a `range` control shows its min-max readout beside the slider                                                                                                                                               | **true**, false                                                                                                                |
-| width            | Fixed lengths size the input; a percentage sizes the complete parameter relative to the control strip. Percentages apply to every control; fixed lengths have no effect on `toggle`, `segmented`, and `multiselect` | 240px, 18rem, 30ch, 50%                                                                                                        |
-| options          | Allowed values for `enum`/`list`; suggestions for a `combobox`                                                                                                                                                      | `- 🍕`<br>`- 🍝`                                                                                                                 |
-| optionsQuery     | VaultQuery SQL whose first column supplies the options at render time, in query order; `{this.*}` is supported. On a range control it supplies the limits instead: the column's smallest and largest number         | SELECT DISTINCT icon FROM places ORDER BY icon                                                                                 |
-| label            | Control caption. Defaults to the name                                                                                                                                                                               | Places shown                                                                                                                   |
-| play             | Auto-advance interval: `true` is 1000 ms, a number is milliseconds; renders a play/pause button. Sliders step from min to max and wrap; `dropdown`, `segmented`, and `custom` controls cycle their options          | true, 500                                                                                                                      |
-| showOnMap        | For `location` or `control: stops`, show the current value as one or more map markers                                                                                                                               | true, false                                                                                                                    |
-| icon / icons     | Marker glyph for every value, or a positional list for stops. Declaring either also enables `showOnMap`; a referenced note's icon is used when neither is supplied                                                  | 📍, `[1️⃣, 2️⃣, 🏁]`                                                                                                             |
-| render / mount   | JavaScript for `control: custom`, described below                                                                                                                                                                   |                                                                                                                                |
+| Setting          | Description                                                                                                                                                                                      | Examples                                                                                                                                                                                                                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| name             | Required identifier for parameter references in queries and block settings                                                                                                                       | `limit`, `kind`<br>Reference with `{parameter.limit}`                                                                                                                                                                                                                                |
+| type             | How to interpret the parameter input                                                                                                                                                             | **string** - text<br>`int` - whole number<br>`float` - decimal number<br>`date` - calendar day<br>`datetime` - date and time<br>`time` - time of day<br>`boolean` - on or off<br>`enum` - one choice<br>`list` - multiple choices<br>`location` - coordinate pair                    |
+| control          | Input widget for the parameter                                                                                                                                                                   | slider, range, number, text, combobox, dropdown, segmented, toggle, date, datetime, time, multiselect, location, stops, custom<br>Omitted - numeric types with `min`/`max` get a slider, enums a dropdown, lists a multiselect, booleans a toggle, strings with `options` a combobox |
+| default          | Initial parameter value                                                                                                                                                                          | `10`<br>`20, 60` or `[20, 60]` - range endpoints<br>`all` - select every list option                                                                                                                                                                                                 |
+| min / max / step | Numeric bounds and step; `range: 0, 100` is shorthand for min and max                                                                                                                            | `0`                                                                                                                                                                                                                                                                                  |
+| scale            | Spacing along the range slider                                                                                                                                                                   | **linear** - equal steps<br>`log` - equal ratios, with more room near the minimum                                                                                                                                                                                                    |
+| showValue        | Whether a `range` control shows its min-max readout beside the slider                                                                                                                            | **true**                                                                                                                                                                                                                                                                             |
+| width            | Space reserved for the parameter control                                                                                                                                                         | `240px` - input width (except toggles, segmented controls and multiselects)<br>`50%` - half the control strip for the entire parameter                                                                                                                                               |
+| options          | Choices available in the control                                                                                                                                                                 | `options:`<br>`  - 🍕`<br>`  - 🍝`<br>Required choices for enums and lists, suggestions for comboboxes                                                                                                                                                                               |
+| optionsQuery     | SQL whose first column supplies the options at render time, in query order; `{this.*}` is supported. On a range control it supplies the limits instead: the column's smallest and largest number | SELECT DISTINCT icon FROM places ORDER BY icon                                                                                                                                                                                                                                       |
+| label            | Control caption                                                                                                                                                                                  | Places shown<br>Omitted - the name                                                                                                                                                                                                                                                   |
+| play             | Interval between automatic advances in milliseconds. Sliders wrap at the maximum. Choice controls cycle through options                                                                          | `true` - advance every second<br>`500` - advance every half second                                                                                                                                                                                                                   |
+| showOnMap        | For `location` or `control: stops`, show the current value as one or more map markers                                                                                                            | `true`                                                                                                                                                                                                                                                                               |
+| icon             | Marker glyph for every value, or a positional list for stops. Declaring either also enables `showOnMap`; a referenced note's icon is used when neither is supplied                               | Default marker icon                                                                                                                                                                                                                                                                  |
+| icons            | Positional marker glyphs for stops                                                                                                                                                               | `icons: [1️⃣, 2️⃣, 🏁]`                                                                                                                                                                                                                                                                |
+| render / mount   | JavaScript for `control: custom`, described below                                                                                                                                                |                                                                                                                                                                                                                                                                                      |
 
 ## Range controls
 
-`range` is a dual-ended slider exposing `{parameter.name.min}` and `{parameter.name.max}`. The query runs as a handle moves, throttled, and again on release:
+`range` exposes `{parameter.name.min}` and `{parameter.name.max}`. Queries run at intervals during a drag and again on release.
 
 ~~~places
 query:
@@ -60,7 +63,7 @@ queryParameters:
     max: 10000
 ~~~
 
-An `optionsQuery` on a range supplies its limits instead of declared `min` and `max`: the smallest and largest number in the first column. The default is the full span unless declared. `scale: log` spaces values by ratio: the first step above `min` takes as much of the slider as each further tenfold.
+`optionsQuery` takes the smallest and largest numbers in its first column as limits. The default selection spans both limits. With `scale: log`, the first step above `min` occupies the same distance as each subsequent tenfold increase.
 
 ~~~places
 query: |
@@ -76,9 +79,9 @@ queryParameters:
     optionsQuery: SELECT convert_distance(distance, 'mi') FROM places
 ~~~
 
-A limits query that references an earlier parameter rebuilds the control with the new limits when that parameter changes. A selection outside the new limits is clamped to them.
+Changes to earlier parameters recalculate dependent limits and clamp the selection.
 
-The readout beside the slider shows both ends at the step's precision and keeps the width of its widest possible text, whatever the current values. `showValue: false` omits it.
+The readout uses the step's precision. Set `showValue: false` to hide it.
 
 ## List parameters
 
@@ -93,7 +96,7 @@ queryParameters:
     default: [🍕]
 ~~~
 
-`default: all` starts with every option selected - including options an `optionsQuery` only supplies at render time, and it follows the options when a cascading query changes them. Deselect from there:
+`default: all` selects every option, including new results from a cascading `optionsQuery`.
 
 ~~~places
 queryParameters:
@@ -130,23 +133,41 @@ Views crossing the antimeridian have west greater than east; match longitudes on
 
 A range whose limits query includes viewport conditions recalculates its limits as the map moves.
 
+### Buffered map queries
+
+Use `{map.buffer.south}`, `{map.buffer.north}`, `{map.buffer.west}` and `{map.buffer.east}` to load nearby points before they come into view.
+
+~~~places
+initialCenter: 41.4086, -75.6624
+initialZoom: 14
+query: |
+  SELECT name, location, tags
+  FROM overture_view
+  WHERE latitude BETWEEN {map.buffer.south} AND {map.buffer.north}
+    AND longitude BETWEEN {map.buffer.west} AND {map.buffer.east}
+~~~
+
+Replace `overture_view` with the table name. The buffer extends 25% of the visible span on each side. It refreshes when the view leaves it or either span halves. All four bounds are SQL `NULL` until available.
+
+Use exact bounds for visible counts. Other changing placeholders such as `{map.center.latitude}` still trigger refreshes.
+
 For custom controls, persist clamped selections in `mount` with `param.setValue(..., { redraw: false })`.
 
-These placeholders are available through the MapLibre and Leaflet providers. Leaflet reports bearing and pitch as `0`. Bounds describe a geographic rectangle; filtering note locations tests marker positions, not track intersections.
+Every map provider supplies these placeholders. A map that does not rotate or tilt reports bearing and pitch as `0`; maps that do: {{dynamic:mapCapability:rotation}}. Bounds describe a geographic rectangle; filtering note locations tests marker positions, not track intersections.
 
 ## Note properties
 
-`{note.*}` substitutes the containing note's own frontmatter into a block's settings. One property can drive several blocks in the same note. A trip note with
+Use `{note.*}` to share frontmatter across blocks in one note.
 
 ~~~yaml
 ---
-Location: 41.4089, -75.6624
+Location: 41.408, -75.662
 StartDate: 2027-01-01
 Days: 7
 ---
 ~~~
 
-feeds a map, a weather block and a tide block without repeating the coordinates in each:
+Reference the same coordinates in map, weather and tide blocks.
 
 ~~~places
 height: 400px
@@ -161,11 +182,28 @@ days: {note.Days}
 mode: daily
 ~~~
 
-`{note.*}` resolves in every block type that Places renders (maps, charts, heatmaps, weather, tides, solar) and in every setting except the query languages. Values substitute verbatim: dates format as written (`2027-01-01`), lists join as comma-separated text, and a missing property is left visible and reported rather than silently blanked.
+In marker conditions, a standalone `{note.*}` preserves the property type, including lists. Text settings preserve written dates and join lists with commas. Missing properties remain visible with a diagnostic.
+
+### Map names and styles
+
+Use `name` for the Map view picker and `style` for the map provider's style. Both accept note properties and query parameters. Quote placeholders in YAML.
+
+~~~places
+name: "{note.title} - {parameter.theme}"
+mapProvider: openfreemap
+style: "{parameter.theme}"
+queryParameters:
+  - name: theme
+    type: enum
+    default: liberty
+    options: [liberty, bright]
+~~~
+
+`{note.title}` defaults to the filename without its extension. `{note.name}` includes the extension. Frontmatter properties with these names take precedence.
 
 ### note versus this
 
-`{this.*}` already means two other things. Note properties get their own prefix:
+Use `{note.*}` for note properties in settings. Top-level `name` and `style` also accept `{this.*}`.
 
 | Placeholder                                                                                              | Resolved against                               |
 | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
@@ -173,15 +211,15 @@ mode: daily
 | `{this.*}` in `query:` / `optionsQuery:`                                                                 | the current note, by VaultQuery                |
 | `{this.*}` in `labelTemplate`, the other label templates, and per-place templates such as `iconRotation` | the place, feature, route, or waypoint         |
 
-`{note.*}` is deliberately not substituted into `query:`, `optionsQuery:`, `dataview:`, or a nested `routes[].query`: those keep their existing `{this.*}` handling, which quotes and escapes values for SQL. Use `{this.*}` inside a query and `{note.*}` everywhere else.
+Use `{this.*}` in `query`, `optionsQuery`, `dataview` and `routes[].query`. SQL substitutions include quoting and escaping.
 
 Editing a property re-renders the blocks that reference it.
 
 ## Parameters in other settings
 
-`{parameter.*}` placeholders resolve in every block setting: overlay entries, directions, isochrones, radius, and css included. Values substitute verbatim there, with booleans as `true`/`false` and `list` parameters as comma-separated text; SQL quote escaping applies to the query alone.
+`{parameter.*}` applies to all block settings. Standalone operands in marker conditions retain their type. Text settings receive `true` or `false` and comma-separated lists. Queries use SQL quoting.
 
-A placeholder can be an expression over the parameter value. An overlay entry's `visible:` driven by a multiselect: `visible: {parameter.layers.includes("Trails")}`.
+Use `visible: {parameter.layers.includes("Trails")}` to control one layer from a multiselect.
 
 ~~~places
 height: 450px
@@ -194,7 +232,7 @@ queryParameters:
     label: Track
 ~~~
 
-An overlay's `visible:` reads a boolean parameter: a toggle per overlay shows and hides each entry. A `true`/`false` value substitutes directly; a `list` parameter drives several entries from one multiselect with `{parameter.name.includes("Option")}`.
+Use a boolean parameter per overlay or a single multiselect for several overlays.
 
 ~~~places
 queryParameters:
@@ -215,12 +253,11 @@ overlays:
 
 ## Stop lists
 
-A `list` parameter with `control: stops` edits an ordered, growable list: one text row per entry with add and remove buttons. **Reset stops** restores the currently declared `default` list, including defaults changed while editing the note. Options from `options` or an `optionsQuery` are per-row suggestions, not restrictions, and empty rows are dropped.
+`control: stops` keeps a `list` in entry order and drops empty rows. `options` and `optionsQuery` provide suggestions only. **Reset stops** restores the latest declared `default`.
 
-In the other settings, a YAML list item that is exactly one placeholder expands into one item per entry. A stops parameter feeds `waypoints:` or `centers:` directly. Entries resolve scalar parameter references: a row containing `{parameter.end}` expands to that parameter's current value. A `location` parameter can serve as a map-settable stop. References to other list parameters join as comma-separated text instead of expanding.
+In `waypoints` or `centers`, a standalone YAML list placeholder expands to one item per stop. A stop can reference a scalar such as `{parameter.end}`, including a map-settable `location`. Nested list references join with commas.
 
 ~~~places
-routeProvider: openrouteservice
 directions:
   - mode: drive
     routes:
@@ -235,11 +272,11 @@ queryParameters:
     label: Stops
 ~~~
 
-In the query, the same parameter still formats as a quoted SQL sequence for `IN (...)`. Entries substitute verbatim, brackets included: wikilink-shaped stops match with the same wrapping (`WHERE '[[' || title || ']]' IN ({parameter.stops})`); stops kept as plain titles match `title` directly and still resolve as waypoints.
+SQL preserves brackets in stops. Match wikilinks with `WHERE '[[' || title || ']]' IN ({parameter.stops})` or plain titles with `WHERE title IN ({parameter.stops})`.
 
 ## Cascading options
 
-An `optionsQuery` may reference parameters declared earlier in the list. Changing the upstream control re-runs the dependent query and rebuilds its options; a selection that falls out of the new options resets to the first one.
+`optionsQuery` can reference earlier parameters. Changing one refreshes dependent options. An unavailable selection resets to the first option.
 
 ~~~places
 query: SELECT * FROM places WHERE icon = '{parameter.icon}'
@@ -273,7 +310,6 @@ queryParameters:
 height: 450px
 isochrones:
   - mode: drive
-    provider: mapbox
     centers:
       - {parameter.center}
     ranges:
@@ -287,11 +323,11 @@ queryParameters:
     icon: 🎯
 ~~~
 
-For a `list` parameter using `control: stops`, `icon` applies to every stop and `icons` assigns glyphs positionally; missing entries fall back to the referenced note's icon and then 📍.
+For a `list` parameter using `control: stops`, `icon` applies to every stop and `icons` assigns glyphs positionally; missing entries fall back to the referenced note's icon and then the default marker icon.
 
 ## Selection as a parameter
 
-`selection.itemParameter` names a parameter that a popup's Select action sets to the selected place or track path (its name for manual places). `selection.pointParameter` stores the exact selected or playback coordinate. `selection.channel` optionally names the typed channel exposed to installed Places extensions. Both parameters are shared note parameters. A map, elevation chart, or control can drive the other consumers.
+**Select** writes the place or track path (name for manual places) to `selection.itemParameter`. `selection.pointParameter` stores the selected or playback coordinate. Both use shared note parameters. Set `selection.channel` for installed extensions.
 
 ~~~places
 height: 450px
@@ -309,11 +345,9 @@ queryParameters:
     label: Selected point
 ~~~
 
-Track-specific configuration may instead use `track.selection.trackParameter` and `track.selection.pointParameter`, keeping a track selection separate from a general place selection.
-
 ### The map's viewport as parameters
 
-`selection.viewportParameter` names the note parameters a map publishes for what it is showing. A base name of `view` publishes `viewNorth`, `viewSouth`, `viewEast`, `viewWest` and `viewZoom`, and republishes them whenever the map settles after a pan or zoom. Any block in the note reads them as `{parameter.viewNorth}` and re-runs when they change - which is how a list or a gallery follows the map.
+Set `viewportParameter: view` under `selection` to publish `viewNorth`, `viewSouth`, `viewEast`, `viewWest` and `viewZoom` after each pan or zoom. Other blocks using `{parameter.viewNorth}` or another published value refresh when it changes.
 
 ~~~places
 query: SELECT path, basename AS title, location, '📷' AS icon FROM image_files WHERE location IS NOT NULL
@@ -322,13 +356,15 @@ selection:
   viewportParameter: view
 ~~~
 
-They are values, not controls: nothing renders them in a parameter strip, and a `places-parameters` block declaring the same name earlier in the note keeps its own. Inside the map's own block, `{map.north}` and its fellows say the same thing without publishing anything.
+Published values have no controls. An explicit declaration takes precedence. Use `{map.north}` and related placeholders within the publishing map.
 
 ## Note-scoped parameters
 
-A `places-parameters` block declares parameters once for the whole note and renders their controls where it sits. Every parameter-consuming block in the note resolves them; block-local declarations shadow note-scoped ones by name. Changing a control re-renders the note's consuming blocks.
+A `vaultquery-parameters` block declares parameters once for the whole note and renders their controls where it sits. Every parameter-consuming block in the note resolves them; block-local declarations shadow note-scoped ones by name. Changing a control re-renders the note's consuming blocks.
 
-~~~places-parameters
+In Map view, note controls appear alongside the selected map's controls. If both declare the same name, only the map's control appears. Switching maps keeps the shared values.
+
+~~~vaultquery-parameters
 queryParameters:
   - name: days
     type: int
@@ -341,9 +377,9 @@ queryParameters:
 
 ### Shared date ranges
 
-Use the conventional `startDate` and `endDate` names to let weather, tide, solar, map, and extension blocks share one date window. Any setting may consume the values, including extension block settings such as `startDate:` and `endDate:`.
+Note-scoped `startDate` and `endDate` give weather, tide, solar, map, and extension blocks one date window.
 
-~~~places-parameters
+~~~vaultquery-parameters
 queryParameters:
   - name: startDate
     type: date
@@ -379,14 +415,13 @@ queryParameters:
 
 `queryParametersPosition` places the controls `below` the map (default), `above` it, or `floating` on the map itself. Data blocks and blocks from installed extensions honor the same key, defaulting to `above`; having no map, they render a `floating` strip over their own content.
 
-`queryParametersLayout: vertical` stacks the controls one per line instead of flowing them along a row. Labels share a minimum column to line the controls up; override it with `--places-query-param-label-width` in a CSS snippet or the block's `css:` setting.
+`queryParametersLayout: vertical` stacks the controls one per line instead of flowing them along a row. Labels share a minimum column to line the controls up; override it with `--vaultquery-param-label-width` in a CSS snippet or the block's `css:` setting.
 
-A floating strip overlays the map and always carries a collapse toggle. Collapsed, it shrinks to a single icon chip and gives the map back the space. `queryParametersCollapsed: true` starts it collapsed. Declaring `queryParametersCollapsed` on an `above` or `below` strip adds the toggle there too. Collapsing only hides the controls: values, playing sliders, and everything else keep running.
+Map view and floating controls always include a toggle. In notes, set `queryParametersCollapsed: false` to show it or `true` to start collapsed. Each map remembers its state for the session. Hidden controls retain their values and playing sliders stay active.
 
-The strip moves down only when its visible bounds would overlap the map's action buttons or edit button. Expanding, collapsing, and resizing recalculate that spacing; a collapsed chip keeps its usual position when it fits. Marker search and place search panels use the same behavior. The action buttons keep their position.
+Controls and search panels shift down to clear fixed map buttons.
 
 ~~~places
-mapProvider: openfreemap
 height: 400px
 queryParametersPosition: floating
 queryParametersLayout: vertical
@@ -399,9 +434,9 @@ queryParameters:
     label: Icon
 ~~~
 
-Values are type-checked and clamped before substitution. In the query, single quotes are escaped and booleans substitute as `1`/`0`. Control values persist for the session per block and reset to defaults after a reload.
+VaultQuery type-checks and clamps values before substitution. In the query, single quotes are escaped and booleans substitute as `1`/`0`. Control values persist for the session and reset to defaults after a reload.
 
-Tap either a boolean toggle's label or its switch to change it. The switch shows the new value immediately while the map updates; an isochrone may take longer to appear while its request finishes. Toggles also support Enter and Space when focused.
+Focused toggles accept Enter or Space. The switch updates immediately, even while an isochrone request is pending.
 
 ## Custom controls
 
@@ -433,7 +468,7 @@ queryParameters:
 
 ### Setting the value
 
-Two attributes in the returned HTML do the wiring. Most controls need no event code:
+Use these HTML attributes for built-in event handling.
 
 - `data-places-value="..."`: clicking the element sets the parameter to that value
 - `data-places-input`: the form field's own value becomes the parameter's value as it changes (a checkbox reports checked/unchecked)
@@ -476,25 +511,24 @@ queryParameters:
       return () => canvas.removeEventListener('pointermove', onMove);
 ~~~
 
-`param.setValue()` re-renders by default, which replaces everything `render` produced. That is right for a click, but it would end a drag: pass `{ redraw: false }` from a handler that is mid-interaction and paint the new value in the handler:
+During a drag, `param.setValue()` normally replaces the control. Pass `{ redraw: false }` and update the display in the handler.
 
 ~~~js
 param.setValue(next, { redraw: false });
 handle.textContent = param.value;
 ~~~
 
-A value change from anywhere else (the play button, a map click, another block) still re-renders normally.
+External changes still trigger a redraw.
 
-The cleanup runs before the next render and when the block is torn down. Anything left in the element is discarded on teardown either way.
+Cleanup runs before each redraw and on teardown.
 
-### Rows, and paths as URLs
+### Query rows and image paths
 
-`options` is the `optionsQuery`'s first column, which is what a dropdown needs. A custom control also receives `rows`: the whole rows, in query order, so markup can use a caption or a date beside the value. `h.resource(path)` turns a path from one of those rows - in the vault or anywhere on the device - into a URL the webview can load, which is what an `<img>` needs.
+`options` contains the first column of `optionsQuery`. A custom control can read additional columns, such as captions or dates, from `rows` in query order. Use `h.resource(path)` to display an image from the vault or another device folder.
 
-Together they draw a gallery of whatever a query returns. With a map publishing its viewport (`selection.viewportParameter`), the gallery follows what is on screen:
+Use `selection.viewportParameter` to keep a gallery in sync with the map.
 
-~~~places-parameters
-queryParametersPosition: below
+~~~vaultquery-parameters
 queryParameters:
   - name: photo
     control: custom
@@ -509,28 +543,28 @@ queryParameters:
       ).join('');
 ~~~
 
-Clicking a tile sets the parameter to that photograph's path, which the map can read back through `markerFilter` or a query of its own.
+The selected photo path is available to `markerFilter` and queries.
 
 ### Notes
 
 - A script error renders in place of the control, with the parameter name; the other controls stay interactive.
-- `render` is required for `control: custom`, and both keys are rejected on any other control.
+- `control: custom` must be declared; `render` is required with it, and both keys are rejected on any other control.
 - Custom controls take part in `play`: with `options` they cycle, and with a numeric `min`/`max` they step like a slider.
 - `rows` is kept for custom controls only; every other control reads `options`.
 
 ## Styling
 
-Style the controls with a CSS snippet or the block's `css:` setting. Each control carries `places-query-param` classes plus `data-param-name`, `data-param-type`, and `data-param-control` attributes:
+Style the controls with a CSS snippet or the block's `css:` setting. Each control carries `vaultquery-param` classes plus `data-param-name`, `data-param-type`, and `data-param-control` attributes:
 
 ~~~css
-.places-query-param[data-param-name="limit"] .places-query-param-label {
+.vaultquery-param[data-param-name="limit"] .vaultquery-param-label {
   color: var(--text-accent);
 }
 ~~~
 
 ## Filtering markers
 
-`markerFilter` hides every place its condition rejects, marker and label together. The grammar is the one `iconStyles` rules use, without the `=> css` part: comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), a bare field for a truthy check, `!` to invert, `IN` and `NOT IN` against a comma list, and `AND` or `OR` inside one rule. The right side may be a `{parameter.*}` placeholder; a multiselect substitutes the comma list `IN` expects.
+`markerFilter` hides both marker and label. Use an `iconStyles` condition without the style declaration. See `places-style-help` for operators and grouping. Multiselect parameters preserve commas and quotes within each value.
 
 ~~~places
 query: SELECT * FROM places
@@ -549,16 +583,12 @@ A YAML list of rules keeps a place that matches any one of them. Conditions that
 markerFilter: icon_label IN {parameter.icon} AND distance_mi >= {parameter.distance.min} AND distance_mi <= {parameter.distance.max}
 ~~~
 
-The left side is a field of the place as its data source supplies it: a query column, a frontmatter property, `tag:<name>`, or the marker's `name` and `icon`. A note without an icon draws the default marker but carries an empty `icon` field, so a filter that has to keep such notes selects on a query column instead, such as `COALESCE(NULLIF(TRIM(icon), ''), 'No icon') AS icon_label`. There is no substring operator; free-text search belongs in the query.
+Conditions read query columns, frontmatter, `name` and `icon`. Use `tag:<name>` for tags, `amenities CONTAINS "parking"` for list membership and SQL for substring searches. A default marker can have an empty `icon`. Give it a filterable label with `COALESCE(NULLIF(TRIM(icon), ''), 'No icon') AS icon_label`.
 
-Filtering does not re-run the query. With native symbol markers, a parameter that reaches only `markerFilter` toggles marker and track visibility on the live map; with HTML markers and Leaflet the block re-renders with the hidden places dropped. A parameter that also reaches the query or another setting prepares the block in full. `debug: parameters` lists each rule with its match count and the field names it can see.
+Filtering alone skips the query. Native symbols toggle marker and track visibility in place. HTML markers re-render without hidden places. Parameters used in other settings or the query trigger full preparation.
 
 ## Debugging parameters and filters
 
-Add `debug: parameters` to a places block to see the machinery under the controls:
+`debug: parameters` shows current values and options, settings before and after substitution, and match counts per rule. Use the field names shown in the panel.
 
-- a table of every parameter with its current value and options,
-- each setting that references `{parameter.*}`, shown as written and as it ran after substitution (including the query),
-- each `markerFilter` rule with how many places it matched, and the metadata field names conditions can see (field names are normalized by the data source; rules must use the spelling shown here).
-
-The panel updates as the controls change. While any `debug:` mode is on, clicking a marker also shows a "Debug: fields & filters" section in its popup with that place's fields and each rule's verdict for it - the quickest way to answer "why is this marker hidden or shown?". Modes combine as a comma list, e.g. `debug: true, parameters`.
+Any debug mode adds **Debug: fields & filters** to marker popups with field values and rule results. Combine modes with `debug: true, parameters`.

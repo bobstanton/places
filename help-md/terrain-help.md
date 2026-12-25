@@ -9,12 +9,12 @@ Render maps with 3D elevation, shaded relief (hillshade), and color relief (elev
 
 {{dynamic:terrainProviders}}
 
-## Basic Usage
+## Basic usage
 
 ~~~places
-mapProvider: mapbox
+pitch: true
 terrain:
-  provider: mapbox
+  provider: maptiler
   exaggeration: 2
   hillshade:
     intensity: 0.8
@@ -24,38 +24,43 @@ terrain:
     opacity: 0.4
 ~~~
 
-| Setting        | Description                                                                                  | Examples                                                                                                    |
-| -------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| provider       | DEM source. Enables 3D terrain and turns pitch, hillshade and color relief on.               | {{dynamic:terrainProviderNames}}, `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png` |
-| reliefProvider | DEM for the hillshade and color-relief layers only. The map stays flat, and pitch stays off. | {{dynamic:terrainProviderNames}}, `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png` |
-| exaggeration   | Vertical exaggeration of the 3D surface. A constant factor, or a zoom curve of `@z` stops.   | **1.4**, 2, `1 @z6, 2.5 @z13`                                                                               |
-| hillshade      | Shaded-relief layer, a nested block of the settings below                                    | `intensity: 0.8`<br>`method: igor`                                                                          |
-| colorRelief    | Elevation-tint layer, a nested block of the settings below                                   | `opacity: 0.4`                                                                                              |
+`provider` names an installed terrain provider, or a tile URL with `{z}/{x}/{y}` for any Terrarium-encoded elevation tileset. End the URL with `#mapbox` for a Terrain-RGB tileset.
+
+| Setting        | Description                                                                                | Examples                                               |
+| -------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
+| provider       | Elevation source for hillshade, color relief and 3D terrain                                | {{dynamic:terrainProviderNames}}                       |
+| reliefProvider | Elevation source for hillshade and color relief on a flat map                              | {{dynamic:terrainProviderNames}}                       |
+| exaggeration   | Vertical exaggeration of the 3D surface. A constant factor, or a zoom curve of `@z` stops. | **1.4**, 2, `1 @z6, 2.5 @z13`                          |
+| hillshade      | Shaded-relief layer, a nested block of the settings below                                  | `hillshade:`<br>`  intensity: 0.8`<br>`  method: igor` |
+| colorRelief    | Elevation-tint layer, a nested block of the settings below                                 | `colorRelief:`<br>`  opacity: 0.4`                     |
 
 ### hillshade settings
 
-| Setting        | Description                                                                  | Examples                                              |
-| -------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------- |
-| intensity      | Shaded-relief strength, 0-1. Defaults to 0.5 when terrain is on; 0 disables. | 0.5, 0, 0.8                                           |
-| method         | Shading algorithm.                                                           | **standard**, basic, combined, igor, multidirectional |
-| direction      | Light-source direction, degrees (0-359).                                     | 335, 90                                               |
-| shadowColor    | Color for shadowed slopes.                                                   | `#223344`                                             |
-| highlightColor | Color for lit slopes.                                                        | `#fff8e0`                                             |
-| accentColor    | Color for steep accents.                                                     | `#554433`                                             |
+With 3D terrain or a vault default template, basemap hillshade takes precedence. Maps without hillshade use the template settings.
+
+To replace the basemap's shading, set `terrain.reliefProvider` or `terrain.hillshade` in the map or a named template. Set `terrain.hillshade.intensity` to `0` there to hide all hillshade. Elevation colors are controlled separately.
+
+| Setting        | Description                              | Examples                                              |
+| -------------- | ---------------------------------------- | ----------------------------------------------------- |
+| intensity      | Shaded-relief strength, 0-1              | **0.5** when terrain is on, 0 (off)                   |
+| method         | How to shade slopes                      | **standard** - light from one direction<br>`basic` - simple slope shading<br>`combined` - blend slope and aspect<br>`igor` - soft, low-contrast shading<br>`multidirectional` - light from several directions |
+| direction      | Light-source direction, degrees (0-359). | 335, 90                                               |
+| shadowColor    | Color for shadowed slopes.               | `#223344`                                             |
+| highlightColor | Color for lit slopes.                    | `#fff8e0`                                             |
+| accentColor    | Color for steep accents.                 | `#554433`                                             |
 
 ### colorRelief settings
 
-| Setting | Description                                                                                            | Examples                                                                    |
-| ------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| opacity | Elevation-tint opacity, 0-1. Defaults to 0.4 when terrain is on; 0 disables.                           | 0.4, 0, 0.7                                                                 |
-| colors  | Elevation-to-color ramp: a preset name or a custom stop list. Unset uses the default hypsometric tint. | hypsometric, viridis, spectral, grayscale, or a list of `<meters>: <color>` |
+| Setting | Description                                                                                                                                                           | Examples                            |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| opacity | Elevation-tint opacity, 0-1                                                                                                                                           | **0.4** when terrain is on, 0 (off) |
+| colors  | Color gradient by elevation                                                                                                                                           | **hypsometric** - green lowlands to white peaks<br>`viridis` - purple through green to yellow<br>`spectral` - blue through yellow to red<br>`grayscale` - shades of gray<br>A custom list of elevation and color stops |
 
 ## Relief without the 3D surface
 
-Hillshade and color relief are layers, not the 3D mesh: they render on a flat 2D map. To use them without 3D terrain, give the relief settings directly; the elevation then comes from the map provider's own DEM, for map providers that publish one. Set `intensity` or `opacity` to `0` to turn a layer off.
+Hillshade and color relief also render in 2D. Specify relief settings alone to use the map provider's elevation model when available. Set `intensity` or `opacity` to `0` to disable a layer.
 
 ~~~places
-mapProvider: maptiler
 terrain:
   hillshade:
     intensity: 0.8
@@ -66,14 +71,13 @@ terrain:
 On a map provider that publishes no DEM, `reliefProvider` names one for the relief layers alone. It accepts the same values as `provider` and leaves the map flat:
 
 ~~~places
-mapProvider: openfreemap
 terrain:
-  reliefProvider: aws
+  reliefProvider: maptiler
   hillshade:
     intensity: 0.8
 ~~~
 
-Setting it alongside `provider` draws the 3D surface from one DEM and the relief layers from another.
+With `pitch: true`, setting it alongside `provider` draws the 3D surface from one DEM and the relief layers from another.
 
 Color relief draws below hillshade: shaded slopes read over the elevation tint. Both layers sit beneath roads and labels.
 
@@ -82,9 +86,7 @@ Color relief draws below hillshade: shaded slopes read over the elevation tint. 
 `colorRelief.colors` sets the tint by elevation. Use a named preset: **hypsometric** (default green to brown to snow), **viridis**, **spectral**, or **grayscale**:
 
 ~~~places
-mapProvider: mapbox
 terrain:
-  provider: mapbox
   colorRelief:
     colors: viridis
 ~~~
@@ -92,12 +94,27 @@ terrain:
 Custom stops (meters to color) are interpolated between:
 
 ~~~places
-mapProvider: mapbox
 terrain:
-  provider: mapbox
   colorRelief:
     colors:
       - 0: "#2b83ba"
       - 1000: "#ffffbf"
       - 3000: "#d7191c"
+~~~
+
+
+## Local elevation tiles
+
+Use a raster PMTiles elevation archive with its documented encoding and tile width. Set `encoding` to `terrarium` or `mapbox` and override `tileSize` with `256` or `512` if needed. Places reads the declared size or checks the first image. Set `pitch: true` to tilt the map and draw the terrain in 3D. Elevation tiles must cover the area in view.
+
+~~~places
+basemap: Maps/imagery.pmtiles
+initialCenter: 47.265, 11.4
+initialZoom: 8
+pitch: true
+terrain:
+  provider: Maps/terrain.pmtiles
+  encoding: terrarium
+  tileSize: 512
+  exaggeration: 1.4
 ~~~

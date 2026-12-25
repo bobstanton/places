@@ -1,6 +1,9 @@
+import { createFloatingRefreshButton, registerCodeBlockActions, type FloatingRefreshButtonOptions } from 'places-shared/obsidian/ui';
+import { createFloatingButton } from 'places-shared/ui';
+import { hasSearchCoordinates } from '../modals/PlaceSearchArea';
 import { setIcon } from "obsidian";
 import { type MapPlace } from "places-shared/overlay";
-import { type MapSearchToggle, getMapContainerState, setMapContainerState } from "places-shared/map";
+import { CREATE_NOTE_ACTION, type MapSearchToggle, getMapContainerState, setMapContainerState } from "places-shared/map";
 import { type Place } from "places-shared/place";
 import { type PlacesBoundingBox } from "places-shared/geo";
 import { MapGeocodingSearch } from "./MapGeocodingSearch";
@@ -10,22 +13,24 @@ import { type MapControlHandle } from "places-shared/services";
 export interface FloatingButtonContainerOptions {
   host: HTMLElement;
   className?: string;
-  removeExisting?: boolean;
   removeGeocodingSearch?: boolean;
+}
+
+export function createMapRefreshButton(enabled: boolean, options: FloatingRefreshButtonOptions): void {
+  if (enabled) createFloatingRefreshButton(options);
+  else if (options.ctx) registerCodeBlockActions(options.buttonContainer, options.ctx);
 }
 
 export function createFloatingButtonContainer(options: FloatingButtonContainerOptions): HTMLElement {
   const className = options.className ?? 'places-floating-buttons';
 
-  if (options.removeExisting !== false) {
-    options.host.querySelector(`.${className}`)?.remove();
-  }
+  options.host.querySelector(`.${className}`)?.remove();
 
   if (options.removeGeocodingSearch !== false) {
     options.host.querySelectorAll('.places-geocoding-search').forEach((el) => el.remove());
   }
 
-  return options.host.createDiv(className);
+  return options.host.createDiv({ cls: className, attr: { 'data-ignore-swipe': 'true' } });
 }
 
 export interface MarkerSearchButtonOptions {
@@ -35,41 +40,65 @@ export interface MarkerSearchButtonOptions {
   onBeforeToggle?: () => void;
 }
 
+type LoadMarkers = () => Promise<MapPlace[] | undefined>;
+
 export interface MarkerSearchHandle extends MapSearchToggle {
-  setPlaces(places: MapPlace[]): void;
+  setPlaces(places: MapPlace[], load?: LoadMarkers): void;
   destroy(): void;
 }
 
-export function createMarkerSearchToggle(container: HTMLElement, getControlHandle: () => MapControlHandle | null, places: MapPlace[]): MarkerSearchHandle | undefined {
+export function createMarkerSearchToggle(container: HTMLElement, getControlHandle: () => MapControlHandle | null, places: MapPlace[], load?: LoadMarkers): MarkerSearchHandle | undefined {
   const controlHandle = getControlHandle();
 
   if (!controlHandle?.centerOnPlace && !controlHandle?.highlightPlace) return undefined;
 
-  const searchToggle = {} as MarkerSearchHandle;
   const searchComponent = new MapSearchComponent(container, {
     centerOnPlace: (place: MapPlace) => getControlHandle()?.centerOnPlace?.(place),
     highlightPlace: (place: MapPlace) => getControlHandle()?.highlightPlace?.(place),
+    setSearchMatches: ids => getControlHandle()?.setSearchMatches?.(ids),
     clearHighlight: () => getControlHandle()?.clearHighlight?.(),
     onClose: () => {
+      searchComponent.setLoading(false);
+      if (load) searchComponent.setPlaces(places);
       searchToggle.onCloseCallback?.();
     },
     renderIcon: (iconContainer, iconSource) => setIcon(iconContainer, iconSource),
   });
 
+  const loadResults = (): void => {
+    const current = load;
+
+    if (!current || !searchComponent.visible) return;
+    searchComponent.setLoading(true);
+    void current().then(rows => {
+      if (load !== current || !searchComponent.visible) return;
+      searchComponent.setLoading(false);
+      searchComponent.setPlaces(rows ?? places);
+    });
+  };
+  const searchToggle: MarkerSearchHandle = {
+    toggle: () => {
+      searchComponent.toggle();
+      loadResults();
+    },
+    isVisible: () => searchComponent.visible,
+    setPlaces: (nextPlaces, nextLoad) => {
+      places = nextPlaces;
+      load = nextLoad;
+      searchComponent.setLoading(Boolean(load));
+      if (!load || !searchComponent.visible) searchComponent.setPlaces(places);
+      loadResults();
+    },
+    destroy: () => searchComponent.destroy(),
+  };
+
   searchComponent.setPlaces(places);
-  searchToggle.toggle = () => searchComponent.toggle();
-  searchToggle.isVisible = () => searchComponent.visible;
-  searchToggle.setPlaces = places => searchComponent.setPlaces(places);
-  searchToggle.destroy = () => searchComponent.destroy();
 
   return searchToggle;
 }
 
 export function createMarkerSearchButton(options: MarkerSearchButtonOptions): HTMLElement {
-  const searchButton = options.buttonContainer.createDiv('places-floating-button');
-
-  searchButton.setAttribute('aria-label', options.ariaLabel ?? 'Find marker on map');
-  setIcon(searchButton, 'target');
+  const searchButton = createFloatingButton(options.buttonContainer, options.ariaLabel ?? 'Find marker on map', 'target');
 
   options.searchToggle.onCloseCallback = () => {
     searchButton.removeClass('is-active');
@@ -89,13 +118,31 @@ export function createMarkerSearchButton(options: MarkerSearchButtonOptions): HT
   return searchButton;
 }
 
+export interface OverlayActionButtonOptions {
+  buttonContainer: HTMLElement;
+  label: string;
+  icon: string;
+  run(): Promise<void>;
+}
+
+export function createOverlayActionButton(options: OverlayActionButtonOptions): HTMLElement {
+  const button = createFloatingButton(options.buttonContainer, options.label, options.icon);
+  button.addEventListener('click', () => {
+    if (button.hasClass('is-loading')) return;
+    button.addClass('is-loading');
+    void options.run().finally(() => button.removeClass('is-loading'));
+  });
+
+  return button;
+}
+
 export interface DevicePositionButtonOptions {
   buttonContainer: HTMLElement;
   setControl: NonNullable<MapControlHandle['setDevicePositionControl']>;
 }
 
 export function createDevicePositionButton(options: DevicePositionButtonOptions): HTMLButtonElement {
-  const button = options.buttonContainer.createEl('button', { cls: 'places-floating-button' });
+  const button = createFloatingButton(options.buttonContainer);
 
   options.setControl(button);
 
@@ -103,8 +150,6 @@ export function createDevicePositionButton(options: DevicePositionButtonOptions)
 }
 
 // Per-place action id for turning a geocoding search result into a note.
-export const CREATE_NOTE_ACTION_ID = 'create-note-from-search';
-
 export interface GeocodingSearchButtonOptions {
   // Row the button is added to.
   buttonContainer: HTMLElement;
@@ -133,10 +178,7 @@ export interface GeocodingSearchButtonHandle {
 }
 
 export function createGeocodingSearchButton(options: GeocodingSearchButtonOptions): GeocodingSearchButtonHandle {
-  const button = options.buttonContainer.createDiv('places-floating-button');
-
-  button.setAttribute('aria-label', 'Search for places');
-  setIcon(button, 'search');
+  const button = createFloatingButton(options.buttonContainer, 'Search for places', 'search');
 
   const search = new MapGeocodingSearch(options.container, {
     searchPlaces: options.searchPlaces,
@@ -146,15 +188,15 @@ export function createGeocodingSearchButton(options: GeocodingSearchButtonOption
       : undefined,
     resolveResultIcon: options.resolveResultIcon,
     getMapBounds: options.getMapBounds,
-    onResultsChanged: (places: Place[]) => {
-      options.setGeocodingSearchMarkers(places.filter(place => !place.coordinatesPending).map((place, index) => ({
+    onResultsChanged: (places, searchArea) => {
+      options.setGeocodingSearchMarkers(places.filter(hasSearchCoordinates).map((place, index) => ({
         id: `geocoding-search:${index}`,
         latitude: place.latitude,
         longitude: place.longitude,
         name: place.name,
         icon: options.resolveResultIcon(place),
-        metadata: { geocodingSearchResult: place },
-        actions: [{ id: CREATE_NOTE_ACTION_ID, label: '📝 Create note' }],
+        metadata: { geocodingSearchResult: place, searchArea },
+        actions: [CREATE_NOTE_ACTION],
       })));
     },
     onClose: () => button.removeClass('is-active'),

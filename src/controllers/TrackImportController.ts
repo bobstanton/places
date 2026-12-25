@@ -1,17 +1,35 @@
-import { App, Notice, TFile, normalizePath } from "obsidian";
+import { markOverlayChanged } from '../services/OverlayRevision';
+import { App, Notice, TFile, normalizePath, type Menu, type TAbstractFile } from "obsidian";
 import { collectGeoJsonGeometryParts, isGeoJsonFeature, isGeoJsonFeatureCollection } from "places-shared/geo";
 import { PolylineCodec } from "places-shared/track";
-import { StringCompressor, PLACES_EXPORTS_FOLDER, getErrorMessage, logger as rootLogger, scalarToString } from "places-shared/utils";
-import { downloadOrCopy, ensureVaultFolder, getAvailableVaultPath } from "places-shared/obsidian/utils";
+import { StringCompressor, getErrorMessage, logger as rootLogger, scalarToString } from "places-shared/utils";
+import { downloadOrCopy, ensureVaultFolder, getAvailableVaultPath, resolveNewNoteFolder } from "places-shared/obsidian/utils";
 import { parseCsvCoordinates } from 'places/core';
-import { GpxParser, FitParser, trackDocumentPrimaryPoints } from 'places/core';
-import { ImportErrorHandler } from "../services/ImportErrorHandler";
+import { GpxParser, FitParser, serializeTrackDocumentToGpx, trackDocumentPrimaryPoints, type TrackDocumentModel } from 'places/core';
 import { OverlayImportResult } from 'places/core';
 import { OverlayImportService } from 'places/core';
 import { convertOverlaySourceToGeoJson, convertOverlaySourceToGpx, detectOverlayFormat } from 'places/core';
 import { TrackDataService } from "../services/TrackDataService";
-import { assignFrontmatter } from "places-shared/services";
+import { createImportNote } from "../services/PlaceNoteTemplate";
+import type { IPlacesPluginSettings } from "places-shared/settings";
+import { readOverlayFields, replaceOverlayFields, updateTrackStatistics } from "places-shared/services";
 import { TRACK_FILE_EXTENSION_PATTERN } from 'places/core';
+
+export interface TrackImportOptions {
+  filename: string;
+  target?: TFile;
+  folder?: string;
+  subfolder?: string;
+  waypointsNote?: boolean;
+  existing?: "number" | "skip";
+  properties?: Record<string, unknown>;
+}
+
+export interface TrackImportOutcome {
+  created: TFile[];
+  updated: TFile[];
+  skipped: string[];
+}
 
 const logger = {
   tracks: rootLogger.scope("Tracks"),
@@ -20,11 +38,11 @@ const logger = {
 };
 
 export class TrackImportController {
-  constructor(private readonly app: App, private readonly trackDataService: TrackDataService, private readonly overlayImportService: OverlayImportService) {}
+  constructor(private readonly app: App, private readonly trackDataService: TrackDataService, private readonly overlayImportService: OverlayImportService, private readonly getSettings: () => IPlacesPluginSettings) {}
 
   async recalculateStats(file: TFile): Promise<void> {
     try {
-      const originalSource = scalarToString(this.app.metadataCache.getFileCache(file)?.frontmatter?.["Overlay Source"]);
+      const originalSource = scalarToString(readOverlayFields(this.app.metadataCache.getFileCache(file)?.frontmatter).source.value);
 
       if (!originalSource) {
         new Notice("This note doesn't have overlay data. Only notes with overlay source can be recalculated.");
@@ -32,12 +50,10 @@ export class TrackImportController {
         return;
       }
 
-      // Recalculate from Overlay Source, never the cache: the cache is derived,
-      // simplified, map-only geometry that carries no timestamps.
       const trackData = this.trackDataService.extractTrackFromNote(file, { skipCache: true });
 
       new Notice("Recalculating track statistics...");
-      await this.updateFrontmatter(file, this.trackDataService.buildOverlayFrontmatterPreservingSource(trackData, originalSource));
+      await this.updateFrontmatter(file, this.trackDataService.buildTrackStatistics(trackData));
       new Notice("Track statistics recalculated.");
     } catch (error) {
       logger.tracks.error("Error recalculating track stats", error);
@@ -45,9 +61,16 @@ export class TrackImportController {
     }
   }
 
-  async exportGpx(file: TFile): Promise<void> {
+  addExportItems(menu: Menu, file: TAbstractFile): void {
+    if (!(file instanceof TFile) || file.extension !== 'md') return;
+    if (!readOverlayFields(this.app.metadataCache.getFileCache(file)?.frontmatter).source.value) return;
+    menu.addItem(item => item.setSection('places').setTitle('Save track as GPX').setIcon('download').onClick(() => this.exportGpx(file)));
+    menu.addItem(item => item.setSection('places').setTitle('Save track as GeoJSON').setIcon('download').onClick(() => this.exportGeoJson(file)));
+  }
+
+  private async exportGpx(file: TFile): Promise<void> {
     try {
-      const source = scalarToString(this.app.metadataCache.getFileCache(file)?.frontmatter?.["Overlay Source"]);
+      const source = scalarToString(readOverlayFields(this.app.metadataCache.getFileCache(file)?.frontmatter).source.value);
 
       if (!source) {
         new Notice("This note doesn't have GPX data to export.");
@@ -70,7 +93,6 @@ export class TrackImportController {
         content,
         filename: `${file.basename}.gpx`,
         mimeType: "application/gpx+xml",
-        vaultFallbackFolder: PLACES_EXPORTS_FOLDER,
       });
     } catch (error) {
       logger.export.error("Error exporting GPX file", error);
@@ -78,9 +100,9 @@ export class TrackImportController {
     }
   }
 
-  async exportGeoJson(file: TFile): Promise<void> {
+  private async exportGeoJson(file: TFile): Promise<void> {
     try {
-      const source = scalarToString(this.app.metadataCache.getFileCache(file)?.frontmatter?.["Overlay Source"]);
+      const source = scalarToString(readOverlayFields(this.app.metadataCache.getFileCache(file)?.frontmatter).source.value);
 
       if (!source) {
         new Notice("This note doesn't have overlay source data to export as GeoJSON.");
@@ -99,7 +121,6 @@ export class TrackImportController {
         content,
         filename: `${file.basename}.geojson`,
         mimeType: "application/geo+json",
-        vaultFallbackFolder: PLACES_EXPORTS_FOLDER,
       });
     } catch (error) {
       logger.export.error("Error exporting GeoJSON file", error);
@@ -109,7 +130,7 @@ export class TrackImportController {
 
   async stripOverlayData(file: TFile, keepElevation: boolean): Promise<void> {
     try {
-      const source = scalarToString(this.app.metadataCache.getFileCache(file)?.frontmatter?.["Overlay Source"]);
+      const source = scalarToString(readOverlayFields(this.app.metadataCache.getFileCache(file)?.frontmatter).source.value);
 
       if (!source) {
         new Notice("This note doesn't have overlay data.");
@@ -182,9 +203,9 @@ export class TrackImportController {
       }
 
       await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-        frontmatter["Overlay Source"] = replacement;
-        delete frontmatter["Overlay Cache"];
+        replaceOverlayFields(frontmatter, { "Overlay Source": replacement });
       });
+      markOverlayChanged(file);
       const reduction = ((source.length - replacement.length) / source.length * 100).toFixed(1);
       const action = keepElevation ? "timestamps stripped (elevation preserved)" : "stripped to polyline";
 
@@ -195,120 +216,64 @@ export class TrackImportController {
     }
   }
 
-  async importTracks(results: OverlayImportResult[], importMode: "current" | "new", currentFile: TFile | null, targetFolder?: string, sourceFilename?: string): Promise<void> {
-    for (let index = 0; index < results.length; index++) {
-      await this.importTrack(results[index], index === 0 ? importMode : "new", currentFile, sourceFilename, targetFolder);
+  async importTracks(results: readonly OverlayImportResult[], options: TrackImportOptions): Promise<TrackImportOutcome> {
+    const outcome: TrackImportOutcome = { created: [], updated: [], skipped: [] };
+    const folder = () => [options.folder ?? options.target?.parent?.path ?? resolveNewNoteFolder(this.app), options.subfolder].filter(Boolean).join("/");
+    const document = results[0]?.parsedDocument;
+
+    if (options.waypointsNote && document && document.waypoints.length > 0) {
+      const waypoints: TrackDocumentModel = { ...document, tracks: [], routes: [] };
+      const fields = OverlayImportService.buildOverlayFields(serializeTrackDocumentToGpx(waypoints), "gpx", this.getSettings().precomputeOverlayCache, waypoints);
+
+      await this.createNote(`${options.filename.replace(TRACK_FILE_EXTENSION_PATTERN, "")} - Waypoints`, folder(), options, outcome, () => fields);
+
+      for (const result of results) result.waypoints = [];
     }
 
-    ImportErrorHandler.handleBatchImportResult(results.length, 0, []);
+    for (const [index, result] of results.entries()) {
+      if (index === 0 && options.target) {
+        await this.updateTrackNote(options.target, result);
+        outcome.updated.push(options.target);
+      } else {
+        await this.createNote(this.overlayImportService.formatOverlayNoteName(result, options.filename), folder(), options, outcome, note => this.overlayImportService.buildImportFrontmatter(result, note), result);
+      }
+    }
+
+    return outcome;
   }
 
-  async importOverlay(file: TFile, result: OverlayImportResult, createNewNote = false): Promise<void> {
-    if (createNewNote) {
-      await this.createNewNoteFromImport(file, result);
+  private async createNote(name: string, folder: string, options: TrackImportOptions, outcome: TrackImportOutcome, build: (note: { name: string; path: string }) => Record<string, unknown>, result?: OverlayImportResult): Promise<void> {
+    const path = normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
+
+    if (options.existing === "skip" && this.app.vault.getFileByPath(path)) {
+      outcome.skipped.push(path);
 
       return;
     }
 
-    await this.updateFrontmatter(file, this.overlayImportService.buildImportFrontmatter(result, {
-      name: file.basename,
-      path: file.path,
-    }), true);
-  }
-
-  async createCliTrackNote(result: OverlayImportResult, sourceFilename: string, targetFolder?: string, website?: string): Promise<{ createdFile?: TFile; skippedPath?: string }> {
-    const noteName = this.overlayImportService.formatOverlayNoteName(result, sourceFilename);
-    const folder = normalizePath(targetFolder ?? "");
-    const path = normalizePath(folder ? `${folder}/${noteName}.md` : `${noteName}.md`);
-
-    if (this.app.vault.getFileByPath(path)) return { skippedPath: path };
-    const frontmatter = this.overlayImportService.buildImportFrontmatter(result, { name: noteName, path });
-
-    if (website) frontmatter["Website"] = website;
     await ensureVaultFolder(this.app, path);
+    const available = getAvailableVaultPath(this.app, path);
+    const note = { name: available.slice(available.lastIndexOf("/") + 1, -3), path: available };
 
-    return { createdFile: await this.createNote(path, frontmatter) };
+    outcome.created.push(await createImportNote(this.app, this.getSettings().newPlaceTemplate, note, { ...build(note), ...options.properties }, result));
   }
 
-  private async importTrack(result: OverlayImportResult, mode: "current" | "new", currentFile: TFile | null, sourceFilename?: string, targetFolder?: string): Promise<TFile | null> {
-    const fallbackName = sourceFilename?.replace(TRACK_FILE_EXTENSION_PATTERN, "") || currentFile?.basename || "Track";
-    const noteName = this.overlayImportService.formatOverlayNoteName(result, fallbackName);
+  private async updateTrackNote(file: TFile, result: OverlayImportResult): Promise<void> {
+    const values = this.overlayImportService.buildImportFrontmatter(result, { name: file.basename, path: file.path });
 
-    if (mode === "current" && currentFile) {
-      const frontmatter = this.overlayImportService.buildImportFrontmatter(result, {
-        name: noteName,
-        path: currentFile.path,
-      });
-
-      await this.updateFrontmatter(currentFile, frontmatter, true);
-
-      if (currentFile.basename !== noteName) {
-        try {
-          await this.app.fileManager.renameFile(currentFile, await this.uniqueNotePath(noteName, currentFile.parent?.path ?? ""));
-        } catch (error) {
-          logger.import.error("Failed to rename file", error);
-        }
-      }
-
-      return currentFile;
-    }
-
-    const folder = normalizePath(targetFolder ?? currentFile?.parent?.path ?? "");
-    const path = await this.uniqueNotePath(noteName, folder);
-    const frontmatter = this.overlayImportService.buildImportFrontmatter(result, { name: noteName, path });
-
-    return this.createNote(path, frontmatter);
-  }
-
-  private async uniqueNotePath(noteName: string, folder: string): Promise<string> {
-    const path = folder ? `${folder}/${noteName}.md` : `${noteName}.md`;
-
-    await ensureVaultFolder(this.app, path);
-
-    return getAvailableVaultPath(this.app, path);
-  }
-
-  private async createNote(path: string, frontmatter: Record<string, unknown>): Promise<TFile> {
-    try {
-      const file = await this.app.vault.create(normalizePath(path), "");
-
-      await this.updateFrontmatter(file, frontmatter);
-
-      return file;
-    } catch (error) {
-      logger.import.error("Error creating note", error);
-      new Notice(`Error creating note: ${getErrorMessage(error)}`);
-
-      throw error;
-    }
-  }
-
-  private async createNewNoteFromImport(sourceFile: TFile, result: OverlayImportResult): Promise<void> {
-    const noteName = this.overlayImportService.formatOverlayNoteName(result, sourceFile.basename);
-    const path = await this.uniqueNotePath(noteName, sourceFile.parent?.path ?? "");
-
-    try {
-      const file = await this.app.vault.create(normalizePath(path), result.description ?? "");
-
-      await this.updateFrontmatter(file, this.overlayImportService.buildImportFrontmatter(result, {
-        name: noteName,
-        path,
-      }));
-      new Notice(`Created new note: ${file.basename}`);
-    } catch (error) {
-      logger.import.error("Error creating new note", error);
-      new Notice(`Failed to create new note: ${getErrorMessage(error)}`);
-    }
-  }
-
-  private async updateFrontmatter(file: TFile, values: Record<string, unknown>, preserveExistingIcon = false): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-      const existingIcon = preserveExistingIcon && scalarToString(frontmatter.icon).trim() !== ''
-        ? frontmatter.icon
-        : undefined;
+      const icon = scalarToString(frontmatter.icon).trim() !== "" ? frontmatter.icon : undefined;
 
-      assignFrontmatter(frontmatter, values);
-      if (existingIcon !== undefined) frontmatter.icon = existingIcon;
+      replaceOverlayFields(frontmatter, values);
+      updateTrackStatistics(frontmatter, values);
+      if (icon !== undefined) frontmatter.icon = icon;
+    });
+    markOverlayChanged(file);
+  }
+
+  private async updateFrontmatter(file: TFile, values: Record<string, unknown>): Promise<void> {
+    await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
+      updateTrackStatistics(frontmatter, values);
     });
   }
 }

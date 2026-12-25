@@ -1,16 +1,34 @@
+import { PlaceholderResolver, SimpleContextProvider, dateShorthands } from 'placeholder-resolver/core';
 import { placeNoteName } from "./map/PlaceNoteContent";
 import { type GeocodedPlaceNoteRequest, type LocationPlaceNoteRequest, type PoiPlaceNoteRequest } from "places-shared/map";
 import { Utilities } from 'places-shared/utils';
-import { TemplateService } from './TemplateService';
 
-export function formatPlaceNoteName(name: string, values: Record<string, unknown>, format?: string, originalValues = new Map<string, string>()): string {
+export function resolveNoteName(format: string, values: Record<string, unknown>): string {
+  const resolver = new PlaceholderResolver(new SimpleContextProvider(values), { escapeValue: value => Utilities.sanitizeFilename(value) });
+  const resolved = resolver.resolveSyncWithDetails(format);
+  let name = resolved.result;
+
+  for (const diagnostic of resolved.diagnostics) name = name.split(diagnostic.placeholder).join('');
+
+  return Utilities.sanitizeFilename(tidyNoteName(name));
+}
+
+function tidyNoteName(name: string): string {
+  return name
+    .replace(/\(\s*\)|\[\s*\]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/(^|\s)([-–—_/|,])(?:\s*\2)+(\s|$)/g, '$1$2$3')
+    .replace(/^[\s\-–—_/|,]+/, '')
+    .replace(/[\s\-–—_/|,]+$/, '')
+    .trim();
+}
+
+export function formatPlaceNoteName(name: string, values: Record<string, unknown>, format?: string): string {
   const fallback = Utilities.sanitizeFilename(name) || 'New Place';
 
   if (!format) return fallback;
-  const fields = Object.fromEntries(TemplateService.extractPlaceholders(format).map(key => [key, undefined]));
-  const rendered = TemplateService.replaceDollar(format, { ...fields, placeLabel: name, ...values }, originalValues);
 
-  return Utilities.sanitizeFilename(rendered) || fallback;
+  return resolveNoteName(format, { ...dateShorthands(new Date()), placeLabel: name, originalName: name, ...values }) || fallback;
 }
 
 export function formatPlaceNoteRequestName(request: PoiPlaceNoteRequest | LocationPlaceNoteRequest | GeocodedPlaceNoteRequest, format?: string): string {

@@ -1,10 +1,10 @@
 import { scalarToString, serializeUnknown } from "places-shared/utils";
-import { QueryParameterDefinition, QueryParameterValue } from 'places/core';
+import type { ParameterDefinition, ParameterValue } from 'vaultquery/api';
 import { PreparedParameterDebug } from '../services/PlacesRenderPreparer';
 
 export interface ParameterDebugViewInputs {
-  definitions: QueryParameterDefinition[];
-  values: Record<string, QueryParameterValue>;
+  definitions: readonly ParameterDefinition[];
+  values: Readonly<Record<string, ParameterValue>>;
   trace: PreparedParameterDebug;
 }
 
@@ -117,7 +117,7 @@ function renderMarkerFilterSection(section: HTMLElement, trace: PreparedParamete
   });
 }
 
-function describeOptions(definition: QueryParameterDefinition): string {
+function describeOptions(definition: ParameterDefinition): string {
   if (definition.options && definition.options.length > 0) {
     return definition.optionsQuery ? `${definition.options.join(', ')} (from optionsQuery)` : definition.options.join(', ');
   }
@@ -125,7 +125,7 @@ function describeOptions(definition: QueryParameterDefinition): string {
   return definition.optionsQuery ? '(from optionsQuery, resolved by the controls)' : '';
 }
 
-function displayValue(value: QueryParameterValue | undefined): string {
+function displayValue(value: ParameterValue | undefined): string {
   if (value === undefined || value === null) return '(unset)';
   if (Array.isArray(value)) return value.length === 0 ? '(empty list)' : value.map(entry => scalarToString(entry)).join(', ');
   if (typeof value === 'string' && value === '') return '(empty)';

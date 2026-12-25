@@ -7,11 +7,11 @@ import { createPlaceLabelResolver } from "./PlaceLabelTemplate";
 
 const logger = rootLogger.scope("Places");
 
-export interface IconImageResult {
+export interface IconPreparationResult {
   errors: string[];
 }
 
-export async function applyIconImages(app: App, places: MapPlace[], iconImage: string | undefined): Promise<IconImageResult> {
+export async function applyIconImages(app: App, places: MapPlace[], iconImage: string | undefined): Promise<IconPreparationResult> {
   const errors: string[] = [];
   let reported = 0;
 
@@ -37,7 +37,7 @@ export async function applyIconImages(app: App, places: MapPlace[], iconImage: s
       }
 
       place.iconImageUrl = url;
-      place.iconStyle = { ...(place.iconStyle ?? { inlineCss: '', classes: [] }), shape: place.iconImageStyle?.shape ?? defaultPictureShape() };
+      place.iconStyle = { ...(place.iconStyle ?? { inlineCss: '', classes: [] }), saturation: place.iconImageStyle?.saturation ?? place.iconStyle?.saturation, shape: place.iconImageStyle?.shape ?? defaultPictureShape() };
     } catch (error) {
       if (reported < 3) {
         errors.push(`iconImage: "${template}" failed for ${place.name || place.filePath || 'a place'}: ${getErrorMessage(error)}`);

@@ -1,12 +1,12 @@
 import { SuggestModal } from "obsidian";
 import { Place } from "places-shared/place";
 
-type SuggestModalWithInternalUpdate<T> = SuggestModal<T> & {
-  updateSuggestions(): void;
-};
-
 export function refreshSuggestModal<T>(modal: SuggestModal<T>): void {
-  (modal as SuggestModalWithInternalUpdate<T>).updateSuggestions();
+  modal.updateSuggestions();
+}
+
+export function highlightSuggestion<T>(modal: SuggestModal<T>, index: number): void {
+  modal.chooser.setSelectedItem(index, null);
 }
 
 const textNavigationInstalled = new WeakSet<SuggestModal<unknown>>();

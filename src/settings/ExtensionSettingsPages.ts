@@ -1,5 +1,12 @@
-import type { SettingDefinitionItem, SettingDefinitionPage, SettingGroupItem } from 'obsidian';
+import type { SettingDefinitionGroup, SettingDefinitionItem, SettingDefinitionPage, SettingGroupItem } from 'obsidian';
+import { getIcon } from 'obsidian';
 import type { ExtensionSettingsGroup } from "places-shared/obsidian/services";
+
+declare global {
+  interface HTMLElementTagNameMap {
+    'places-provider-icon': HTMLElement;
+  }
+}
 
 export const EXTENSION_KEY_PREFIX = 'extension:';
 
@@ -15,13 +22,9 @@ export function parseExtensionKey(key: string): { plugin: string; localKey: stri
   return { plugin: rest.slice(0, separator), localKey: rest.slice(separator + 1) };
 }
 
-export function namespaceExtensionItem(plugin: string, item: SettingDefinitionItem): SettingDefinitionItem {
+function namespaceGroupItem(plugin: string, item: SettingGroupItem): SettingGroupItem {
   if ('control' in item && item.control) {
     return { ...item, control: { ...item.control, key: `${EXTENSION_KEY_PREFIX}${plugin}:${item.control.key}` } };
-  }
-
-  if ('type' in item && (item.type === 'group' || item.type === 'list')) {
-    return { ...item, items: item.items?.map(child => namespaceExtensionItem(plugin, child) as SettingGroupItem) };
   }
 
   if ('type' in item && item.type === 'page' && item.items) {
@@ -29,6 +32,60 @@ export function namespaceExtensionItem(plugin: string, item: SettingDefinitionIt
   }
 
   return item;
+}
+
+function isSettingGroup(item: SettingDefinitionItem): item is SettingDefinitionGroup {
+  return 'type' in item && (item.type === 'group' || item.type === 'list');
+}
+
+export function namespaceExtensionItem(plugin: string, item: SettingDefinitionItem): SettingDefinitionItem {
+  if (isSettingGroup(item)) {
+    return { ...item, items: item.items?.map(child => namespaceGroupItem(plugin, child)) };
+  }
+
+  return namespaceGroupItem(plugin, item);
+}
+
+function pageDescription(plugin: string, group: ExtensionSettingsGroup): ExtensionSettingsGroup['desc'] {
+  if (group.category === 'feature') return group.desc;
+  const icon = getIcon(group.icon ?? `places-${plugin}`) ?? getIcon(plugin) ?? getIcon('map-pin');
+
+  if (!icon) return group.desc;
+
+  const fragment = createFragment();
+
+  icon.classList.add('places-provider-setting-icon');
+  icon.setAttribute('aria-hidden', 'true');
+  const win = icon.ownerDocument.defaultView;
+  const tag = 'places-provider-icon';
+
+  if (win?.customElements && !win.customElements.get(tag)) {
+    win.customElements.define(tag, class extends win.HTMLElement {
+      private info?: Element | null;
+      private description?: Element | null;
+
+      connectedCallback(): void {
+        this.info = this.closest('.setting-item-info');
+        this.description = this.closest('.setting-item-description');
+        this.info?.classList.add('places-provider-info');
+        this.description?.classList.toggle('places-icon-only', this.matches(':only-child'));
+      }
+
+      disconnectedCallback(): void {
+        this.info?.classList.remove('places-provider-info');
+        this.description?.classList.remove('places-icon-only');
+      }
+    });
+  }
+  fragment.createEl(tag).append(icon);
+
+  if (group.desc) {
+    const description = fragment.createSpan();
+
+    description.append(typeof group.desc === 'string' ? group.desc : group.desc.cloneNode(true));
+  }
+
+  return fragment;
 }
 
 export function buildExtensionSettingsPages(groups: Readonly<Record<string, ExtensionSettingsGroup>>): ExtensionSettingsPageEntry[] {
@@ -39,10 +96,10 @@ export function buildExtensionSettingsPages(groups: Readonly<Record<string, Exte
       page: {
         type: 'page',
         name: group.heading,
-        desc: group.desc,
+        desc: pageDescription(plugin, group),
         displayValue: group.displayValue,
         status: group.status,
-        items: (group.pageItems ?? group.items).map(item => namespaceExtensionItem(plugin, item)),
+        items: group.items.map(item => namespaceExtensionItem(plugin, item)),
       },
     }));
 }

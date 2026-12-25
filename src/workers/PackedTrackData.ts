@@ -2,7 +2,7 @@ import type { TrackData, TrackPoint } from 'places-shared/geo';
 import { km, kph, meters, minPerKm } from 'places-shared/units';
 import { sleep } from 'places-shared/utils';
 
-const keys = ['latitude', 'longitude', 'distanceKm', 'elevationMeters', 'speedKph', 'paceMinPerKm', 'heartRateBpm', 'cadenceRpm', 'powerWatts', 'temperatureCelsius'] as const satisfies readonly (keyof TrackPoint)[];
+const keys = ['latitude', 'longitude', 'distanceKm', 'elevationMeters', 'speedKph', 'paceMinPerKm', 'heartRateBpm', 'cadenceRpm', 'powerWatts', 'temperatureCelsius', 'deviceDistanceKm', 'deviceSpeedKph'] as const satisfies readonly (keyof TrackPoint)[];
 const stride = keys.length + 1;
 
 export interface PackedTrackData {
@@ -13,10 +13,14 @@ export interface PackedTrackData {
   waypoints: TrackData['waypoints'];
   metadata: TrackData['metadata'];
   hasSegments: boolean;
+  sharedSegments?: number[];
 }
 
 export function packTrackData(track: TrackData): PackedTrackData {
-  const paths = [track.points, ...track.segments ?? []];
+  let cursor = 0;
+  const shared = track.segments?.every(run => run.every(point => point === track.points[cursor++])) && cursor === track.points.length;
+  const sharedSegments = shared ? track.segments?.map(run => run.length) : undefined;
+  const paths = shared ? [track.points] : [track.points, ...track.segments ?? []];
   const count = paths.reduce((n, points) => n + points.length, 0);
   const values = new Float64Array(count * stride);
   const present = new Uint16Array(count);
@@ -39,7 +43,7 @@ export function packTrackData(track: TrackData): PackedTrackData {
     index++;
   }
 
-  return { values, present, lengths: paths.map(points => points.length), hasSegments: track.segments !== undefined,
+  return { values, present, sharedSegments, lengths: paths.map(points => points.length), hasSegments: track.segments !== undefined,
     metrics: track.metrics, waypoints: track.waypoints, metadata: track.metadata };
 }
 
@@ -77,13 +81,24 @@ export async function unpackTrackData(packed: PackedTrackData, signal: AbortSign
         cadenceRpm: mask & 128 ? values[offset + 7] : undefined,
         powerWatts: mask & 256 ? values[offset + 8] : undefined,
         temperatureCelsius: mask & 512 ? values[offset + 9] : undefined,
-        time: mask & 1024 ? new Date(values[offset + 10]) : undefined,
+        deviceDistanceKm: mask & 1024 ? km(values[offset + 10]) : undefined,
+        deviceSpeedKph: mask & 2048 ? kph(values[offset + 11]) : undefined,
+        time: mask & (1 << keys.length) ? new Date(values[offset + keys.length]) : undefined,
       });
     }
   }
 
   signal.throwIfAborted();
 
-  return { points: paths[0], segments: packed.hasSegments ? paths.slice(1) : undefined,
+  let start = 0;
+  const segments = packed.sharedSegments?.map(length => {
+    const run = paths[0].slice(start, start + length);
+
+    start += length;
+
+    return run;
+  });
+
+  return { points: paths[0], segments: segments ?? (packed.hasSegments ? paths.slice(1) : undefined),
     metrics: packed.metrics, waypoints: packed.waypoints, metadata: packed.metadata };
 }

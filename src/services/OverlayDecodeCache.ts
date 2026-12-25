@@ -1,5 +1,6 @@
+import { readGpxGeometry, queueGpxGeometry, type GpxCacheLookup } from './GpxGeometryCache';
 import { fnvHash64 } from "places-shared/utils";
-import { type OverlayLoadMetrics } from "../core/OverlayLoadMetrics";
+import { convertOverlaySourceToGeoJson, type OverlayLoadMetrics } from "places/core";
 import { MapPlaceOverlay } from "places-shared/place";
 import { buildOverlayFromFieldsDetailed } from "./OverlayFieldUtils";
 import { geoJsonFootprint } from "places-shared/geo";
@@ -58,13 +59,21 @@ function forget(path: string): void {
   if (probationPath === path) probationPath = undefined;
 }
 
-export function decodeOverlayFieldsDetailedCached(path: string | undefined, overlaySource?: string | Uint8Array, overlayCache?: string, stat?: { mtime: number; size: number }, metrics?: OverlayLoadMetrics): { overlay?: MapPlaceOverlay; errors: string[] } {
+export const GPX_PREVIEW_INTERVAL_MS = 300;
+
+export async function lookupStandaloneGpx(path: string, xml: string): Promise<GpxCacheLookup | undefined> {
+  const hit = decodedByPath.get(path);
+  if (hit && hit.contentHash === contentHashOf(xml, undefined)) return undefined;
+  return readGpxGeometry(xml);
+}
+
+export function decodeOverlayFieldsDetailedCached(path: string | undefined, overlaySource?: string | Uint8Array, overlayCache?: string, stat?: { mtime: number; size: number }, metrics?: OverlayLoadMetrics, disk?: GpxCacheLookup): { overlay?: MapPlaceOverlay; errors: string[] } {
   if (!overlaySource && !overlayCache) return { errors: [] };
 
   if (!path || (overlaySource !== undefined && typeof overlaySource !== 'string')) {
     if (metrics) metrics.counts.cacheBypasses++;
 
-    return buildOverlayFromFieldsDetailed(overlaySource, overlayCache, path, undefined, metrics);
+    return buildOverlayFromFieldsDetailed(overlaySource, overlayCache, path, metrics);
   }
 
   const contentHash = contentHashOf(overlaySource, overlayCache);
@@ -80,7 +89,19 @@ export function decodeOverlayFieldsDetailedCached(path: string | undefined, over
   }
 
   if (metrics) metrics.counts.cacheMisses++;
-  const result = buildOverlayFromFieldsDetailed(overlaySource, overlayCache, path, undefined, metrics);
+  let result: ReturnType<typeof buildOverlayFromFieldsDetailed> | undefined;
+  if (disk?.json) {
+    try {
+      const overlay = convertOverlaySourceToGeoJson(disk.json, 'geojson', { deferTrackData: true, metrics });
+      result = { overlay, errors: [] };
+    } catch {
+      if (metrics) metrics.counts.cacheFallbacks++;
+    }
+  }
+  if (!result) {
+    result = buildOverlayFromFieldsDetailed(overlaySource, overlayCache, path, metrics);
+    if (disk && result.overlay && !result.errors.length) queueGpxGeometry(disk.key, result.overlay.geojson);
+  }
 
   forget(path);
   const footprint = result.overlay?.geojson ? geoJsonFootprint(result.overlay.geojson) : undefined;

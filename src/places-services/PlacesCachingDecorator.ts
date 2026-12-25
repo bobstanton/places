@@ -1,15 +1,21 @@
 import { Place } from "places-shared/place";
 import { Coordinate, PlacesBoundingBox } from "places-shared/geo";
 import { IPlacesService } from "places-shared/services";
-import { ServiceCachingDecoratorBase, ICacheStorage } from "places-shared/utils";
-import type { PartialPlacesResultsCallback } from "places-shared/services";
+import { ServiceCachingDecoratorBase, type SessionCacheStorage } from "../services/ServiceCache";
+import { formatCoordinate, hashString36 } from "places-shared/utils";
+import type { BoundedSearchOptions, PartialPlacesResultsCallback, PlaceSearchOptions } from "places-shared/services";
 
 export class PlacesCachingDecorator
-  extends ServiceCachingDecoratorBase
+  extends ServiceCachingDecoratorBase<Place[]>
   implements IPlacesService
 {
-  constructor(private wrappedService: IPlacesService, private serviceName: string, cacheStorage: ICacheStorage, onCacheHit?: () => void) {
-    super(cacheStorage, undefined, onCacheHit);
+  private readonly cacheNamespace: string;
+
+  constructor(private wrappedService: IPlacesService, serviceName: string, cacheStorage: SessionCacheStorage<Place[]>, onCacheHit?: () => void, settings?: Readonly<Record<string, string>>) {
+    super(cacheStorage, onCacheHit);
+    this.cacheNamespace = settings
+      ? `${serviceName}:${hashString36(JSON.stringify(Object.entries(settings).sort(([left], [right]) => left.localeCompare(right))))}`
+      : serviceName;
   }
 
   private normalizeQuery(query: string): string {
@@ -17,15 +23,12 @@ export class PlacesCachingDecorator
   }
 
   private generateQueryCacheKey(query: string): string {
-    return `${this.serviceName}:query:${this.normalizeQuery(query)}`;
+    return `${this.cacheNamespace}:query:${this.normalizeQuery(query)}`;
   }
 
   private generateCoordCacheKey(coord: Coordinate): string {
     // Round coordinates to 5 decimal places (~1m precision)
-    const lat = coord.latitude.toFixed(5);
-    const lng = coord.longitude.toFixed(5);
-
-    return `${this.serviceName}:coord:${lat},${lng}`;
+    return `${this.cacheNamespace}:coord:${formatCoordinate(coord.latitude, coord.longitude, 5)}`;
   }
 
   private generateBoundsCacheKey(query: string, bounds: PlacesBoundingBox): string {
@@ -33,16 +36,19 @@ export class PlacesCachingDecorator
     // Round bounds to 3 decimal places (~100m precision)
     const boundsKey = `${bounds.minLat.toFixed(3)},${bounds.minLng.toFixed(3)},${bounds.maxLat.toFixed(3)},${bounds.maxLng.toFixed(3)}`;
 
-    return `${this.serviceName}:bounds:${normalizedQuery}:${boundsKey}`;
+    return `${this.cacheNamespace}:bounds:${normalizedQuery}:${boundsKey}`;
   }
 
-  async lookupPlace(query: string, onPartialResults?: PartialPlacesResultsCallback): Promise<Place[]> {
-    const cacheKey = this.generateQueryCacheKey(query);
-    const results = await this.executeWithCache(cacheKey, () =>
-      this.wrappedService.lookupPlace(query, onPartialResults)
-    );
+  get supportsUnboundedSearch(): boolean {
+    return this.wrappedService.supportsUnboundedSearch !== false;
+  }
 
-    onPartialResults?.(results);
+  async lookupPlace(query: string, onPartialResults?: PartialPlacesResultsCallback, options?: PlaceSearchOptions): Promise<Place[]> {
+    if (!this.supportsUnboundedSearch) return [];
+    const cacheKey = this.generateQueryCacheKey(query) + JSON.stringify(options ?? {});
+    const results = await this.executeWithCache(cacheKey, () =>
+      this.wrappedService.lookupPlace(query, onPartialResults, options)
+    );
 
     return results;
   }
@@ -55,22 +61,16 @@ export class PlacesCachingDecorator
     );
   }
 
-  async lookupPlaceInBounds(query: string, bounds: PlacesBoundingBox, onPartialResults?: PartialPlacesResultsCallback): Promise<Place[]> {
+  async lookupPlaceInBounds(query: string, bounds: PlacesBoundingBox, onPartialResults?: PartialPlacesResultsCallback, options?: BoundedSearchOptions): Promise<Place[]> {
     if (!this.wrappedService.lookupPlaceInBounds) {
       return [];
     }
 
-    const cacheKey = this.generateBoundsCacheKey(query, bounds);
+    const cacheKey = this.generateBoundsCacheKey(query, bounds) + JSON.stringify(options ?? {});
     const results = await this.executeWithCache(cacheKey, () =>
-      this.wrappedService.lookupPlaceInBounds!(query, bounds, onPartialResults)
+      this.wrappedService.lookupPlaceInBounds!(query, bounds, onPartialResults, options)
     );
 
-    onPartialResults?.(results);
-
     return results;
-  }
-
-  clearCache(): void {
-    void this.clear();
   }
 }

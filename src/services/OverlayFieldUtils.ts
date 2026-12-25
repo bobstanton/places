@@ -1,17 +1,12 @@
 import { getErrorMessage, logger as rootLogger } from "places-shared/utils";
-import { type OverlayLoadMetrics } from "../core/OverlayLoadMetrics";
+import { type OverlayLoadMetrics } from "places/core";
 import { MapPlaceOverlay } from "places-shared/place";
-import { convertOverlaySourceToGeoJson } from '../core/gpx/OverlaySourceConverter';
+import { convertOverlaySourceToGeoJson } from 'places/core';
 import { StringCompressor } from "places-shared/utils";
-import type { ScopedDebugLogger } from 'obsidian-debug-logger';
 
-const defaultLogger = rootLogger.scope('Places');
+const logger = rootLogger.scope('Places');
 
-export function buildOverlayFromFields(overlaySource?: string | Uint8Array, overlayCache?: string, path?: string, logger: ScopedDebugLogger = defaultLogger): MapPlaceOverlay | undefined {
-  return buildOverlayFromFieldsDetailed(overlaySource, overlayCache, path, logger).overlay;
-}
-
-export function buildOverlayFromFieldsDetailed(overlaySource?: string | Uint8Array, overlayCache?: string, path?: string, logger: ScopedDebugLogger = defaultLogger, metrics?: OverlayLoadMetrics): { overlay?: MapPlaceOverlay; errors: string[] } {
+export function buildOverlayFromFieldsDetailed(overlaySource?: string | Uint8Array, overlayCache?: string, path?: string, metrics?: OverlayLoadMetrics): { overlay?: MapPlaceOverlay; errors: string[] } {
   const errors: string[] = [];
 
   if (overlayCache) {
@@ -31,7 +26,7 @@ export function buildOverlayFromFieldsDetailed(overlaySource?: string | Uint8Arr
       if (typeof overlaySource !== 'string' && metrics) metrics.counts.binaryBytes += overlaySource.byteLength;
       const decompressed = typeof overlaySource === 'string' ? decodeOverlayField(overlaySource, metrics) : overlaySource;
 
-      return { overlay: convertOverlaySourceToGeoJson(decompressed, undefined, { metrics, deferTrackData: true }), errors };
+      return { overlay: convertOverlaySourceToGeoJson(decompressed, undefined, { metrics, deferTrackData: true, primaryPathsOnly: true }), errors };
     } catch (error) {
       logger.warn(`Error building overlay from Overlay Source for ${path}`, error);
       errors.push(`Invalid Overlay Source: ${getErrorMessage(error)}`);

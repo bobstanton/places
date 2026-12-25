@@ -1,6 +1,7 @@
+import { resolveMarkerRuleText } from 'places/core';
 import { App, normalizePath } from 'obsidian';
-import { PlaceholderResolver, SimpleContextProvider } from 'placeholder-resolver';
-import { serializeUnknown } from "places-shared/utils";
+import { PlaceholderResolver, SimpleContextProvider } from 'placeholder-resolver/core';
+import { isRecord, serializeUnknown } from "places-shared/utils";
 
 // `{note.*}` - the containing note's frontmatter, substituted into a block's
 // settings.
@@ -48,17 +49,27 @@ export function settingsUseNoteProperties(settings: Record<string, unknown>): bo
     if (typeof value === 'string') return containsNotePlaceholder(value);
     if (Array.isArray(value)) return value.some(item => scan(item, key));
 
-    if (value && typeof value === 'object') {
-      return Object.entries(value as Record<string, unknown>).some(([childKey, child]) => scan(child, childKey));
+    if (isRecord(value)) {
+      return Object.entries(value).some(([childKey, child]) => scan(child, childKey));
     }
 
     return false;
   };
 
-  return scan(settings, undefined);
+  return scan(settings, undefined) || ['name', 'style'].some(key =>
+    typeof settings[key] === 'string' && containsNotePlaceholder(mapNoteText(key, settings[key])));
 }
 
-// The note's frontmatter, or an empty record when it has none.
+export function mapNoteProperties(path: string, frontmatter?: Record<string, unknown>): Record<string, unknown> {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+
+  return { name, title: name.replace(/\.md$/i, ''), ...frontmatter };
+}
+
+function mapNoteText(key: string, value: string): string {
+  return key === 'name' || key === 'style' ? value.replace(/\{this(?=[.[])/g, '{note') : value;
+}
+
 export function readNoteProperties(app: App, sourcePath: string | undefined): Record<string, unknown> {
   if (!sourcePath) return {};
 
@@ -67,7 +78,7 @@ export function readNoteProperties(app: App, sourcePath: string | undefined): Re
 
     if (!file) return {};
 
-    return app.metadataCache.getFileCache(file)?.frontmatter ?? {};
+    return mapNoteProperties(file.path, app.metadataCache.getFileCache(file)?.frontmatter);
   } catch {
     return {};
   }
@@ -129,22 +140,33 @@ export async function resolveSettingsNoteProperties(settings: Record<string, unk
   const errors: string[] = [];
   const used: Record<string, string> = {};
 
+  const typedContext = Object.fromEntries(Object.entries(properties).map(([key, value]) =>
+    [key, value instanceof Date ? formatNoteValue(value) : value]));
+  const literalResolver = new PlaceholderResolver(new SimpleContextProvider(typedContext), {
+    prefix: NOTE_PREFIX, escapeValue: text => JSON.stringify(text), formatArray: items => JSON.stringify(items),
+  });
+
   const resolveValue = async (value: unknown, path: string): Promise<unknown> => {
     if (typeof value === 'string') {
       if (!containsNotePlaceholder(value)) return value;
-      const result = await resolver.resolveWithDetails(value);
 
-      for (const diagnostic of result.diagnostics) {
-        errors.push(diagnostic.kind === 'unresolved-placeholder'
-          ? `The ${path} setting references ${diagnostic.placeholder} but this note has no such property.`
-          : `Failed to resolve ${diagnostic.placeholder} in ${path}: ${diagnostic.message ?? 'unknown error'}`);
-      }
+      const resolve = async (text: string, formatter: PlaceholderResolver): Promise<string> => {
+        const resolved = await formatter.resolveWithDetails(text);
+
+        for (const diagnostic of resolved.diagnostics) {
+          errors.push(diagnostic.kind === 'unresolved-placeholder'
+            ? `The ${path} setting references ${diagnostic.placeholder} but this note has no such property.`
+            : `Failed to resolve ${diagnostic.placeholder} in ${path}: ${diagnostic.message ?? 'unknown error'}`);
+        }
+
+        return resolved.result;
+      };
 
       for (const name of Object.keys(context)) {
         if (referencesProperty(value, name)) used[name] = String(context[name]);
       }
 
-      return result.result;
+      return resolveMarkerRuleText(value, path, NOTE_PREFIX, text => resolve(text, resolver), text => resolve(text, literalResolver));
     }
 
     if (Array.isArray(value)) {
@@ -155,10 +177,10 @@ export async function resolveSettingsNoteProperties(settings: Record<string, unk
       return items;
     }
 
-    if (value && typeof value === 'object') {
+    if (isRecord(value)) {
       const resolvedEntries: Record<string, unknown> = {};
 
-      for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      for (const [key, child] of Object.entries(value)) {
         resolvedEntries[key] = QUERY_KEYS.has(key) ? child : await resolveValue(child, key);
       }
 
@@ -171,7 +193,7 @@ export async function resolveSettingsNoteProperties(settings: Record<string, unk
   const resolved: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(settings)) {
-    resolved[key] = QUERY_KEYS.has(key) ? value : await resolveValue(value, key);
+    resolved[key] = QUERY_KEYS.has(key) ? value : await resolveValue(typeof value === 'string' ? mapNoteText(key, value) : value, key);
   }
 
   return { settings: resolved, errors, used };

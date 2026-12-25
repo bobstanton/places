@@ -1,8 +1,8 @@
 import { logger as rootLogger } from "places-shared/utils";
-import { applyBlockWidth, createLoadingIndicator } from "places-shared/obsidian/ui";
+import { RenderStalenessGuard, applyBlockWidth, createLoadingIndicator } from "places-shared/obsidian/ui";
 import { App, MarkdownPostProcessorContext } from "obsidian";
 import { formatKmInSystem, formatMetersInSystem, km, meters, Meters, UnitsSystem } from "places-shared/units";
-import { parseBoolean, parseBooleanOptional, parseShortDistanceAsMeters, conditionalProps } from "places-shared/settings";
+import { parseBoolean, parseShortDistanceAsMeters, conditionalProps } from "places-shared/settings";
 import { renderError, renderErrorWithHelp, formatDisplayCoordinate, getErrorMessage } from "places-shared/utils";
 import PlacesPlugin from "../main";
 import { BlockParameterSupport } from "../services/BlockParameters";
@@ -10,9 +10,8 @@ import { ParsedCodeBlock, optionalStringSetting, parseCodeBlock } from 'places/c
 import { TrackDataService, TrackData } from "../services/TrackDataService";
 import { TrackComparisonService, TrackComparisonResult, DirectionRelationship } from "../services/TrackComparisonService";
 import { renderTrackPreviewMap } from "./TrackMapPreview";
-import { registerRefreshableCodeBlock, createTrackFileRefreshGuard } from "./RefreshableCodeBlock";
+import { registerRefreshableCodeBlock, clearBlockOutput, createTrackFileRefreshGuard } from "./RefreshableCodeBlock";
 import { renderHoverPlaceholder } from "places-shared/obsidian/ui";
-import { BlockRefreshRegistry } from "../services/BlockRefreshRegistry";
 
 const logger = rootLogger.scope('places-compare');
 
@@ -20,22 +19,17 @@ interface CompareTracksBlockSettings {
   track1: string;
   track2: string;
   toleranceMeters: Meters;
-  height: string;
-  width: string;
-  mapProvider: string;
+  units: UnitsSystem;
+  presentation: Record<string, unknown>;
   showMiniMap: boolean;
   showMetrics: boolean;
-  style?: string;
-  poiDiscovery?: boolean;
 }
 
-const DEFAULT_COMPARE_SETTINGS: CompareTracksBlockSettings = {
+const DEFAULT_COMPARE_SETTINGS: Omit<CompareTracksBlockSettings, 'units'> = {
   track1: "",
   track2: "",
   toleranceMeters: meters(50),
-  height: "300px",
-  width: "100%",
-  mapProvider: "",
+  presentation: {},
   showMiniMap: true,
   showMetrics: true
 };
@@ -43,12 +37,10 @@ const DEFAULT_COMPARE_SETTINGS: CompareTracksBlockSettings = {
 export class CompareTracksBlockProcessor {
   private trackDataService: TrackDataService;
   private comparisonService: TrackComparisonService;
-  private units: UnitsSystem;
 
   constructor(private app: App, trackDataService: TrackDataService, private blockParameters: BlockParameterSupport) {
     this.trackDataService = trackDataService;
     this.comparisonService = new TrackComparisonService();
-    this.units = PlacesPlugin.settings.units;
   }
 
   async processCodeBlock(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
@@ -57,25 +49,16 @@ export class CompareTracksBlockProcessor {
     const parsed = parseCodeBlock(source);
     const autoRefresh = parsed.settings.autorefresh;
     const parameters = await this.blockParameters.apply(parsed, el, ctx);
+    const lifetime = new RenderStalenessGuard(el, ctx.sourcePath);
 
-    registerRefreshableCodeBlock({
-      autoRefresh,
-      source,
-      el,
-      ctx,
-      process: (src, container, context) => this.processCodeBlock(src, container, context),
-      shouldAutoRefresh: createTrackFileRefreshGuard(source, ctx.sourcePath,
-        [parsed.settings.track1, parsed.settings.track2].filter((value): value is string => typeof value === 'string' && value.trim() !== ''),
-        (input, sourcePath) => this.trackDataService.resolveTrackFile(input, sourcePath)),
-      ariaLabel: 'Refresh comparison',
-      onError: error => logger.error('Refresh comparison failed:', error),
-      usesParameters: parameters !== null,
-    });
+    ctx.addChild(lifetime);
+
+    let loading: ReturnType<typeof createLoadingIndicator> | undefined;
 
     try {
       const settings = this.parseSettings(parsed);
 
-      applyBlockWidth(el, settings.width);
+      applyBlockWidth(el, optionalStringSetting(parsed.settings, 'width') ?? '100%');
 
       if (!settings.track1 || !settings.track2) {
         renderError(el, {
@@ -83,8 +66,8 @@ export class CompareTracksBlockProcessor {
           title: "Missing Track Files",
           message: "Both track1 and track2 must be specified."
         });
-        el.createEl("p", {
-          text: "Example: track1: [[path/to/track1.md]]",
+        el.createEl("pre", {
+          text: 'track1: "[[Morning Run - Monday]]"\ntrack2: "[[Steamtown Evening Run]]"',
           cls: "places-muted"
         });
 
@@ -114,7 +97,8 @@ export class CompareTracksBlockProcessor {
         return;
       }
 
-      const loading = createLoadingIndicator(el, "Loading track data...");
+      loading = createLoadingIndicator(el);
+      lifetime.register(loading.remove);
 
       let track1Data: TrackData;
       let track2Data: TrackData;
@@ -150,23 +134,14 @@ export class CompareTracksBlockProcessor {
         return;
       }
 
-      const track1Coords = track1Data.points;
-      const track2Coords = track2Data.points;
-
-      loading.setText("Analyzing tracks...");
-
-      const result = this.comparisonService.compare(
-        track1Coords, track1File,
-        track2Coords, track2File,
-        settings.toleranceMeters,
-        track1Data.points,
-        track2Data.points
-      );
+      const result = this.comparisonService.compare(track1Data, track1File, track2Data, track2File, settings.toleranceMeters);
 
       result.track1Name = this.app.metadataCache.fileToLinktext(track1File, ctx.sourcePath, true);
       result.track2Name = this.app.metadataCache.fileToLinktext(track2File, ctx.sourcePath, true);
 
       loading.remove();
+
+      clearBlockOutput(el);
 
       await this.renderOutput(el, result, settings, ctx);
     } catch (error) {
@@ -177,26 +152,35 @@ export class CompareTracksBlockProcessor {
         message: getErrorMessage(error)
       });
     } finally {
-      await parameters?.renderStrip();
+      loading?.remove();
+      parameters?.renderStrip();
+      registerRefreshableCodeBlock({
+        autoRefresh,
+        source,
+        el,
+        ctx,
+        process: (src, container, context) => this.processCodeBlock(src, container, context),
+        shouldAutoRefresh: createTrackFileRefreshGuard(source, ctx.sourcePath,
+          [parsed.settings.track1, parsed.settings.track2].filter((value): value is string => typeof value === 'string' && value.trim() !== ''),
+          (input, sourcePath) => this.trackDataService.resolveTrackFile(input, sourcePath)),
+        ariaLabel: 'Refresh comparison',
+        onError: error => logger.error('Refresh comparison failed:', error),
+      });
     }
   }
 
   private parseSettings(parsed: ParsedCodeBlock): CompareTracksBlockSettings {
     const pairs = parsed.settings;
-    const settings: CompareTracksBlockSettings = { ...DEFAULT_COMPARE_SETTINGS };
+    const settings: CompareTracksBlockSettings = { ...DEFAULT_COMPARE_SETTINGS, units: PlacesPlugin.settings.units };
 
-    settings.mapProvider = PlacesPlugin.resolveMapProvider(optionalStringSetting(pairs, 'mapProvider'));
+    settings.presentation = pairs;
     settings.showMiniMap = parseBoolean(pairs.showMiniMap, settings.showMiniMap);
     settings.showMetrics = parseBoolean(pairs.showMetrics, settings.showMetrics);
 
     Object.assign(settings, conditionalProps({
       track1: optionalStringSetting(pairs, 'track1'),
       track2: optionalStringSetting(pairs, 'track2'),
-      toleranceMeters: parseShortDistanceAsMeters(pairs.tolerance, this.units),
-      height: optionalStringSetting(pairs, 'height'),
-      width: optionalStringSetting(pairs, 'width'),
-      style: optionalStringSetting(pairs, 'style'),
-      poiDiscovery: parseBooleanOptional(pairs.poiDiscovery),
+      toleranceMeters: parseShortDistanceAsMeters(pairs.tolerance, settings.units),
     }));
 
     return settings;
@@ -205,18 +189,18 @@ export class CompareTracksBlockProcessor {
   private async renderOutput(container: HTMLElement, result: TrackComparisonResult, settings: CompareTracksBlockSettings, ctx: MarkdownPostProcessorContext): Promise<void> {
     const outputContainer = container.createDiv({ cls: "places-compare" });
 
-    this.renderHeader(outputContainer, result);
+    this.renderHeader(outputContainer, result, settings.units);
 
     if (settings.showMiniMap) {
-      await this.renderMiniMap(outputContainer, result, settings, ctx);
+      await this.renderMiniMap(container, outputContainer, result, settings, ctx);
     }
 
     if (settings.showMetrics) {
-      this.renderMetrics(outputContainer, result);
+      this.renderMetrics(outputContainer, result, settings.units);
     }
   }
 
-  private renderHeader(container: HTMLElement, result: TrackComparisonResult): void {
+  private renderHeader(container: HTMLElement, result: TrackComparisonResult, units: UnitsSystem): void {
     const header = container.createDiv({ cls: "places-compare-header" });
 
     header.createEl("h3", {
@@ -226,10 +210,10 @@ export class CompareTracksBlockProcessor {
 
     const summary = header.createEl("p");
 
-    summary.textContent = this.generateSummary(result);
+    summary.textContent = this.generateSummary(result, units);
   }
 
-  private generateSummary(result: TrackComparisonResult): string {
+  private generateSummary(result: TrackComparisonResult, units: UnitsSystem): string {
     const directionText = result.direction === 'same' ? 'same direction' :
                           result.direction === 'opposite' ? 'opposite directions' : 'mixed directions';
 
@@ -256,28 +240,24 @@ export class CompareTracksBlockProcessor {
 
       case 'partial-overlap':
       default:
-        return `Tracks share ${formatKmInSystem(result.sharedDistanceKm, this.units, 1)} of route (${Math.round(result.track1OverlapPercent)}% / ${Math.round(result.track2OverlapPercent)}% overlap, ${directionText}).`;
+        return `Tracks share ${formatKmInSystem(result.sharedDistanceKm, units, 1)} of route (${Math.round(result.track1OverlapPercent)}% / ${Math.round(result.track2OverlapPercent)}% overlap, ${directionText}).`;
     }
   }
 
-  private async renderMiniMap(container: HTMLElement, result: TrackComparisonResult, settings: CompareTracksBlockSettings, ctx: MarkdownPostProcessorContext): Promise<void> {
+  private async renderMiniMap(block: HTMLElement, container: HTMLElement, result: TrackComparisonResult, settings: CompareTracksBlockSettings, ctx: MarkdownPostProcessorContext): Promise<void> {
     await renderTrackPreviewMap({
       host: container,
       mapContainerClass: "places-compare-map",
       ctx,
-      onRerenderRequested: () => BlockRefreshRegistry.refreshForElement(container).then(() => undefined),
-      mapProviderName: settings.mapProvider,
-      height: settings.height,
-      style: settings.style,
+      block, settings: settings.presentation, height: '300px',
       tracks: [
         { name: result.track1Name, icon: "🔵", coordinates: result.track1Coordinates.map(c => [c.longitude, c.latitude]), color: '#2196F3', lineStyle: 'solid', filePath: result.track1Path },
         { name: result.track2Name, icon: "🟠", coordinates: result.track2Coordinates.map(c => [c.longitude, c.latitude]), color: '#FF9800', lineStyle: 'solid', filePath: result.track2Path },
       ],
-      poiDiscovery: settings.poiDiscovery ?? false,
     });
   }
 
-  private renderMetrics(container: HTMLElement, result: TrackComparisonResult): void {
+  private renderMetrics(container: HTMLElement, result: TrackComparisonResult, units: UnitsSystem): void {
     const metricsContainer = container.createDiv({ cls: "places-compare-metrics" });
 
     const overlapSection = metricsContainer.createDiv({ cls: "places-compare-section" });
@@ -302,7 +282,7 @@ export class CompareTracksBlockProcessor {
     line2.createEl("code", { text: result.track1Name });
     line2.appendText(`'s route`);
 
-    overlapContent.createDiv({ text: `Shared distance: ${formatKmInSystem(result.sharedDistanceKm, this.units, 2)}` });
+    overlapContent.createDiv({ text: `Shared distance: ${formatKmInSystem(result.sharedDistanceKm, units, 2)}` });
     overlapContent.createDiv({ text: "Direction: " + this.getDirectionLabel(result.direction) });
     overlapContent.createDiv({ text: `Shape similarity (Fréchet): ${Math.round(result.frechetSimilarity * 100)}%` });
 
@@ -310,7 +290,7 @@ export class CompareTracksBlockProcessor {
 
     comparisonSection.createEl("h4", { text: "Track comparison", cls: "places-compare-section-title" });
 
-    const lengthDiff = Math.abs((result.track1LengthKm as number) - (result.track2LengthKm as number));
+    const lengthDiff = Math.abs((result.track1LengthKm) - (result.track2LengthKm));
     const maxLength = Math.max(result.track1LengthKm, result.track2LengthKm);
     const lengthSignificant = maxLength > 0 && (lengthDiff / maxLength) > 0.1;
 
@@ -321,12 +301,12 @@ export class CompareTracksBlockProcessor {
     let lossDiff = 0;
 
     if (hasElevation) {
-      gainDiff = Math.abs((result.elevation.track1.gainMeters as number) - (result.elevation.track2.gainMeters as number));
+      gainDiff = Math.abs((result.elevation.track1.gainMeters) - (result.elevation.track2.gainMeters));
       const maxGain = Math.max(result.elevation.track1.gainMeters, result.elevation.track2.gainMeters);
 
       gainSignificant = maxGain > 0 && (gainDiff / maxGain) > 0.1;
 
-      lossDiff = Math.abs((result.elevation.track1.lossMeters as number) - (result.elevation.track2.lossMeters as number));
+      lossDiff = Math.abs((result.elevation.track1.lossMeters) - (result.elevation.track2.lossMeters));
       const maxLoss = Math.max(result.elevation.track1.lossMeters, result.elevation.track2.lossMeters);
 
       lossSignificant = maxLoss > 0 && (lossDiff / maxLoss) > 0.1;
@@ -348,21 +328,21 @@ export class CompareTracksBlockProcessor {
     const track1Row = table.createEl("tr", { cls: "places-similar-row" });
 
     track1Row.createEl("td", { text: result.track1Name, cls: "places-similar-cell" });
-    track1Row.createEl("td", { text: formatKmInSystem(result.track1LengthKm, this.units, 2), cls: "places-similar-cell places-compare-value" });
+    track1Row.createEl("td", { text: formatKmInSystem(result.track1LengthKm, units, 2), cls: "places-similar-cell places-compare-value" });
 
     if (hasElevation) {
-      track1Row.createEl("td", { text: formatMetersInSystem(result.elevation.track1.gainMeters, this.units), cls: "places-similar-cell places-compare-value" });
-      track1Row.createEl("td", { text: formatMetersInSystem(result.elevation.track1.lossMeters, this.units), cls: "places-similar-cell places-compare-value" });
+      track1Row.createEl("td", { text: formatMetersInSystem(result.elevation.track1.gainMeters, units), cls: "places-similar-cell places-compare-value" });
+      track1Row.createEl("td", { text: formatMetersInSystem(result.elevation.track1.lossMeters, units), cls: "places-similar-cell places-compare-value" });
     }
 
     const track2Row = table.createEl("tr", { cls: "places-similar-row" });
 
     track2Row.createEl("td", { text: result.track2Name, cls: "places-similar-cell" });
-    track2Row.createEl("td", { text: formatKmInSystem(result.track2LengthKm, this.units, 2), cls: "places-similar-cell places-compare-value" });
+    track2Row.createEl("td", { text: formatKmInSystem(result.track2LengthKm, units, 2), cls: "places-similar-cell places-compare-value" });
 
     if (hasElevation) {
-      track2Row.createEl("td", { text: formatMetersInSystem(result.elevation.track2.gainMeters, this.units), cls: "places-similar-cell places-compare-value" });
-      track2Row.createEl("td", { text: formatMetersInSystem(result.elevation.track2.lossMeters, this.units), cls: "places-similar-cell places-compare-value" });
+      track2Row.createEl("td", { text: formatMetersInSystem(result.elevation.track2.gainMeters, units), cls: "places-similar-cell places-compare-value" });
+      track2Row.createEl("td", { text: formatMetersInSystem(result.elevation.track2.lossMeters, units), cls: "places-similar-cell places-compare-value" });
     }
 
     const diffRow = table.createEl("tr", { cls: "places-similar-row" });
@@ -370,15 +350,15 @@ export class CompareTracksBlockProcessor {
     diffRow.createEl("td", { text: "Difference", cls: "places-similar-cell" });
     const distDiffCls = lengthSignificant ? "places-similar-cell places-compare-value places-compare-value-significant" : "places-similar-cell places-compare-value";
 
-    diffRow.createEl("td", { text: formatKmInSystem(km(lengthDiff), this.units, 2), cls: distDiffCls });
+    diffRow.createEl("td", { text: formatKmInSystem(km(lengthDiff), units, 2), cls: distDiffCls });
 
     if (hasElevation) {
       const gainDiffCls = gainSignificant ? "places-similar-cell places-compare-value places-compare-value-significant" : "places-similar-cell places-compare-value";
 
-      diffRow.createEl("td", { text: formatMetersInSystem(meters(gainDiff), this.units), cls: gainDiffCls });
+      diffRow.createEl("td", { text: formatMetersInSystem(meters(gainDiff), units), cls: gainDiffCls });
       const lossDiffCls = lossSignificant ? "places-similar-cell places-compare-value places-compare-value-significant" : "places-similar-cell places-compare-value";
 
-      diffRow.createEl("td", { text: formatMetersInSystem(meters(lossDiff), this.units), cls: lossDiffCls });
+      diffRow.createEl("td", { text: formatMetersInSystem(meters(lossDiff), units), cls: lossDiffCls });
     }
 
     if (result.divergencePoints.length > 0) {
@@ -406,7 +386,7 @@ export class CompareTracksBlockProcessor {
 
       const approachTable = this.createTable(approachSection);
 
-      this.addTableRow(approachTable, "Distance", formatMetersInSystem(meters(result.closestApproachMeters), this.units));
+      this.addTableRow(approachTable, "Distance", formatMetersInSystem(meters(result.closestApproachMeters), units));
 
       if (result.closestApproachLocation) {
         this.addTableRow(approachTable, "Location", formatDisplayCoordinate(result.closestApproachLocation));

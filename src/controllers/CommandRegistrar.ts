@@ -11,7 +11,9 @@ import { PlaceSearchModal } from "../modals/PlaceSearchModal";
 import { ReverseGeocodeModal } from "../modals/ReverseGeocodeModal";
 import { AggregatorApiService } from "../places-services/AggregatorApiService";
 import { OverlayRecompressor } from "../services/OverlayRecompression";
-import { TrackImportController } from "./TrackImportController";
+import { TrackImportController, type TrackImportOptions } from "./TrackImportController";
+import * as ImportErrorHandler from "../services/ImportErrorHandler";
+import type { OverlayImportResult } from "places/core";
 
 // A palette command plus the help line the main help page renders for it.
 export interface CommandHelpEntry {
@@ -76,24 +78,16 @@ export class CommandRegistrar {
 
           new ImportTrackModal(
             this.plugin.app,
-            (results, mode, folder, filename) => void this.tracks.importTracks(results, mode, activeFile, folder, filename),
+            (results, mode, filename, waypointsNote) => void this.importTracks(results, {
+              filename: filename ?? activeFile?.basename ?? "Track",
+              target: mode === "current" ? activeFile ?? undefined : undefined,
+              waypointsNote,
+            }),
             Boolean(activeFile),
             settings.gpxImportMode === "one-per-track" ? "separate" : "combined",
             settings.geoJsonImportMode === "one-per-feature" ? "separate" : "combined",
           ).open();
         },
-      },
-      {
-        id: "export-gpx-file",
-        name: "Export to GPX file",
-        description: "save the current track note's data as a GPX file",
-        editorCallback: async (_editor, context) => { if (context.file) await this.tracks.exportGpx(context.file); },
-      },
-      {
-        id: "export-geojson-file",
-        name: "Export to GeoJSON file",
-        description: "save the current track note's data as a GeoJSON file",
-        editorCallback: async (_editor, context) => { if (context.file) await this.tracks.exportGeoJson(context.file); },
       },
       {
         id: "recalculate-track-stats",
@@ -195,6 +189,16 @@ export class CommandRegistrar {
 
     new PlaceSearchModal(this.plugin.app, this.placesFor(file.path), selection || file.basename, (place) => {
       void this.syncFileWithPlace(file, place);
-    }).open();
+    }, this.getSettings().defaultSearchArea).open();
+  }
+
+  private async importTracks(results: OverlayImportResult[], options: TrackImportOptions): Promise<void> {
+    try {
+      const outcome = await this.tracks.importTracks(results, options);
+
+      ImportErrorHandler.handleBatchImportResult(outcome.created.length + outcome.updated.length, 0, []);
+    } catch (error) {
+      ImportErrorHandler.handleImportError(options.filename, error, "import track data");
+    }
   }
 }

@@ -1,5 +1,6 @@
-import { Chart, LineController, LineElement, PointElement, LinearScale, Filler, Legend, Tooltip, Title, Decimation, ChartDataset, type ChartOptions } from 'chart.js';
-import { ColorUtilities } from './ColorUtilities';
+import { Chart, DomPlatform, LineController, LineElement, PointElement, LinearScale, Filler, Legend, Tooltip, Title, Decimation, ChartDataset, type ChartEvent, type ChartOptions, type Plugin } from 'chart.js';
+import type { ScriptableContext, TooltipItem } from 'chart.js';
+import * as ColorUtilities from './ColorUtilities';
 import {
   convertDistance,
   convertElevation,
@@ -14,17 +15,35 @@ import {
   Kilometers,
   km,
   kph,
-  Meters,
   meters,
   minPerKm,
   UnitsSystem,
 } from 'places-shared/units';
 import { GradeCalculator, type TrackData, type TrackPoint } from 'places-shared/geo';
 import { ColorSchemes } from 'places-shared/track';
-import { MetricWindow, type NormalizedChartBlockSettings } from 'places-shared/settings';
+import { MetricWindow } from 'places-shared/settings';
+import { type NormalizedChartBlockSettings } from '../settings/CodeBlockSettings';
 import { clamp, createElement, emptyElement } from 'places-shared/utils';
 
 Chart.register(LineController, LineElement, PointElement, LinearScale, Filler, Legend, Tooltip, Title, Decimation);
+
+const attachedChartPlugin: Plugin<'line'> = {
+  id: 'attachedChart',
+  beforeEvent: chart => chart.attached && chart.canvas.isConnected,
+  beforeDraw: chart => chart.attached && chart.canvas.isConnected,
+};
+
+class SectionChartPlatform extends DomPlatform {
+  override addEventListener(chart: Chart, type: string, listener: (event: ChartEvent) => void): void {
+    super.addEventListener(chart, type, type === 'attach' ? event => {
+      listener(event);
+
+      if (chart.data.datasets.some((_, index) => !chart.getDatasetMeta(index).controller)) {
+        chart.update('none');
+      }
+    } : listener);
+  }
+}
 
 export interface NamedTrack {
   data: TrackData;
@@ -77,7 +96,10 @@ const CHART_STYLES = {
 };
 
 export class ChartService {
-  createChart(chartEl: HTMLElement, data: TrackData, blockSettings: NormalizedChartBlockSettings, units: UnitsSystem, onPointHover?: (point: TrackPoint) => void, onPointClick?: (point: TrackPoint) => void): Chart {
+  createChart(chartEl: HTMLElement, data: TrackData, blockSettings: NormalizedChartBlockSettings, units: UnitsSystem, interaction?: {
+    onPoint(index: number): void;
+    onLeave(): void;
+  }): Chart {
     emptyElement(chartEl);
 
     const canvas = createElement(chartEl, "canvas");
@@ -105,7 +127,7 @@ export class ChartService {
       }
     }
 
-    const datasets: ChartDataset[] = [];
+    const datasets: ChartDataset<'line'>[] = [];
     const yAxes: Record<string, unknown> = {};
 
     renderData.config.datasets.forEach((datasetType, index) => {
@@ -136,25 +158,44 @@ export class ChartService {
       }
     };
 
+    let start: PointerEvent | undefined;
+    const down = (event: PointerEvent) => {
+      start = event.isPrimary && event.button === 0 ? event : undefined;
+    };
+    const up = (event: PointerEvent) => {
+      const first = start;
+
+      start = undefined;
+      if (!first || first.pointerId !== event.pointerId || Math.hypot(first.clientX - event.clientX, first.clientY - event.clientY) > 8) return;
+      const chart = Chart.getChart(canvas);
+
+      if (!chart || !chart.isPointInArea({ x: event.offsetX, y: event.offsetY })) return;
+      const item = chart.getElementsAtEventForMode(event, 'index', { intersect: false, axis: 'x' }, false)[0];
+
+      if (item) interaction?.onPoint(item.index);
+    };
+    const pointEvents: Plugin<'line'> = {
+      id: 'trackPointInteraction',
+      afterInit() {
+        if (!interaction) return;
+        canvas.addEventListener('pointerdown', down);
+        canvas.addEventListener('pointerup', up);
+      },
+      afterDestroy() {
+        canvas.removeEventListener('pointerdown', down);
+        canvas.removeEventListener('pointerup', up);
+      },
+      afterEvent: (_chart, { event, replay }) => {
+        if (!replay && event.type === 'mouseout') interaction?.onLeave();
+      },
+    };
+
     return new Chart(ctx, {
       type: 'line',
-      data: { datasets: datasets as ChartDataset<'line'>[] },
-      options: {
-        ...this.createChartOptions(data, blockSettings, renderData, yAxes),
-        ...(onPointHover ? {
-          onHover: (_event, elements) => {
-            const index = elements[0]?.index;
-
-            if (index !== undefined) onPointHover(renderData.points[index]);
-          },
-          onClick: (_event, elements) => {
-            const index = elements[0]?.index;
-
-            if (index !== undefined) (onPointClick ?? onPointHover)(renderData.points[index]);
-          },
-        } : {}),
-      },
-      plugins: [gradeColoringPlugin]
+      platform: SectionChartPlatform,
+      data: { datasets },
+      options: this.createChartOptions(data, blockSettings, renderData, yAxes),
+      plugins: [attachedChartPlugin, gradeColoringPlugin, pointEvents]
     });
   }
 
@@ -182,7 +223,7 @@ export class ChartService {
     const resampled1 = this.resampleTrackToIntervals(track1.data.points, numSamples, intervalDisplay, units);
     const resampled2 = this.resampleTrackToIntervals(track2.data.points, numSamples, intervalDisplay, units);
 
-    const datasets: ChartDataset[] = [
+    const datasets: ChartDataset<'line'>[] = [
       {
         label: track1.name,
         data: resampled1,
@@ -218,7 +259,9 @@ export class ChartService {
 
     return new Chart(ctx, {
       type: 'line',
-      data: { datasets: datasets as ChartDataset<'line'>[] },
+      platform: SectionChartPlatform,
+      data: { datasets },
+      plugins: [attachedChartPlugin],
       options: {
         responsive: true,
         maintainAspectRatio: false,
@@ -240,15 +283,13 @@ export class ChartService {
           },
           tooltip: {
             callbacks: {
-              title: (context: unknown[]) => {
-                const item = context[0] as { parsed: { x: number | null } };
+              title: (context: TooltipItem<'line'>[]) => {
+                const item = context[0];
                 const xValue = item.parsed.x ?? 0;
 
                 return `Distance: ${xValue.toFixed(2)} ${distUnit}`;
               },
-              label: (context: unknown) => {
-                const item = context as { dataset: { label?: string }; parsed: { y: number | null } };
-
+              label: (item: TooltipItem<'line'>) => {
                 return `${item.dataset.label}: ${(item.parsed.y ?? 0).toFixed(0)} ${elevUnit}`;
               }
             }
@@ -319,11 +360,11 @@ export class ChartService {
     };
   }
 
-  private createElevationDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings): ChartDataset {
+  private createElevationDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings): ChartDataset<'line'> {
     const color = blockSettings.elevationColor;
     const colorBy = blockSettings.colorBy;
 
-    let backgroundColor: string | ((context: unknown) => string | CanvasGradient) = 'transparent';
+    let backgroundColor: string | ((context: ScriptableContext<'line'>) => string | CanvasGradient) = 'transparent';
 
     if (renderData.fillArea) {
       if (colorBy === 'grade') {
@@ -354,7 +395,7 @@ export class ChartService {
     };
   }
 
-  private createGradeDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings, yAxisId: string): ChartDataset {
+  private createGradeDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings, yAxisId: string): ChartDataset<'line'> {
     const color = blockSettings.gradeColor;
 
     return {
@@ -377,7 +418,7 @@ export class ChartService {
     };
   }
 
-  private createSpeedDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings, yAxisId: string): ChartDataset {
+  private createSpeedDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings, yAxisId: string): ChartDataset<'line'> {
     const color = blockSettings.speedColor;
 
     return this.createGenericDataset(renderData, blockSettings, {
@@ -388,7 +429,7 @@ export class ChartService {
     });
   }
 
-  private createPaceDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings, yAxisId: string): ChartDataset {
+  private createPaceDataset(renderData: ChartRenderData, blockSettings: NormalizedChartBlockSettings, yAxisId: string): ChartDataset<'line'> {
     const color = blockSettings.paceColor;
 
     return this.createGenericDataset(renderData, blockSettings, {
@@ -408,7 +449,7 @@ export class ChartService {
       color: string;
       yAxisId: string;
     }
-  ): ChartDataset {
+  ): ChartDataset<'line'> {
     return {
       label: config.label,
       data: renderData.points.map((point, index) => ({
@@ -460,12 +501,7 @@ export class ChartService {
     });
   }
 
-  private createGenericYAxis(config: {
-    title: string;
-    isSecondary: boolean;
-    showGrid: boolean;
-    reverse?: boolean;
-  }): unknown {
+  private createGenericYAxis(config: { title: string; isSecondary: boolean; showGrid: boolean; reverse?: boolean }): unknown {
     return {
       type: 'linear',
       display: true,
@@ -608,10 +644,9 @@ export class ChartService {
     }
   }
 
-  private createElevationGradient(points: TrackPoint[]): (context: unknown) => CanvasGradient | string {
-    return (context: unknown) => {
-      const ctx = context as { chart: { ctx: CanvasRenderingContext2D; chartArea: { left: number; right: number; top: number; bottom: number } | undefined } };
-      const chart = ctx.chart;
+  private createElevationGradient(points: TrackPoint[]): (context: ScriptableContext<'line'>) => CanvasGradient | string {
+    return (context: ScriptableContext<'line'>) => {
+      const chart = context.chart;
       const {ctx: canvasCtx, chartArea} = chart;
 
       if (!chartArea) {
@@ -630,17 +665,17 @@ export class ChartService {
         if (e > maxElevation) maxElevation = e;
       }
 
-      const totalDistance = points.length > 0 ? (points[points.length - 1].distanceKm as number) : 0;
+      const totalDistance = points.length > 0 ? (points[points.length - 1].distanceKm) : 0;
 
       const maxStops = 100;
       const step = points.length > maxStops ? Math.floor(points.length / maxStops) : 1;
 
       for (let i = 0; i < points.length; i += step) {
         const position = totalDistance > 0
-          ? (points[i].distanceKm as number) / totalDistance
+          ? (points[i].distanceKm) / totalDistance
           : i / Math.max(1, points.length - 1);
         const elevation = points[i].elevationMeters ?? meters(0);
-        const color = ColorSchemes.getElevationColor(elevation, minElevation as Meters, maxElevation as Meters);
+        const color = ColorSchemes.getElevationColor(elevation, meters(minElevation), meters(maxElevation));
         const colorWithAlpha = ColorUtilities.convertColorToRgba(color, CHART_STYLES.FILL_OPACITY.ELEVATION_GRADIENT);
 
         gradient.addColorStop(position, colorWithAlpha);
@@ -648,9 +683,9 @@ export class ChartService {
 
       if (step > 1) {
         const lastIdx = points.length - 1;
-        const lastPos = totalDistance > 0 ? (points[lastIdx].distanceKm as number) / totalDistance : 1;
+        const lastPos = totalDistance > 0 ? (points[lastIdx].distanceKm) / totalDistance : 1;
         const lastElev = points[lastIdx].elevationMeters ?? meters(0);
-        const lastColor = ColorSchemes.getElevationColor(lastElev, minElevation as Meters, maxElevation as Meters);
+        const lastColor = ColorSchemes.getElevationColor(lastElev, meters(minElevation), meters(maxElevation));
 
         gradient.addColorStop(lastPos, ColorUtilities.convertColorToRgba(lastColor, CHART_STYLES.FILL_OPACITY.ELEVATION_GRADIENT));
       }

@@ -1,10 +1,30 @@
+import { scanMarkdownFences, fenceBody } from 'places/core';
 import { MarkdownPostProcessorContext } from "obsidian";
 import { logger } from "places-shared/utils";
-import { createRefreshContext } from '../services/SourcePathRenames';
+import type { RenderStalenessGuard } from 'places-shared/obsidian/ui';
+import PlacesPlugin from '../main';
+import { createRefreshContext, resolveCurrentSourcePath } from '../services/SourcePathRenames';
 
 export interface MapRefreshRenderInputs {
   source: string;
   ctx: MarkdownPostProcessorContext;
+}
+
+export function watchBlockTemplates(el: HTMLElement, source: string, ctx: MarkdownPostProcessorContext,
+  settings: Record<string, unknown>, guard: RenderStalenessGuard,
+  render: (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) => Promise<void>): void {
+  const notes = PlacesPlugin.templateNotes;
+
+  if (!notes) return;
+  const inputs = createMapRefreshInputResolver(el, source, ctx);
+
+  guard.register(notes.watch(el, settings, ctx.sourcePath, PlacesPlugin.settings.defaultTemplate, () => {
+    if (guard.superseded) return;
+    guard.supersede();
+    const current = inputs(resolveCurrentSourcePath(ctx.sourcePath));
+
+    void render(current.source, el, current.ctx).catch(error => logger.error('Template refresh failed', error));
+  }));
 }
 
 // Builds a resolver that reconstructs the inputs Obsidian would hand a
@@ -52,26 +72,8 @@ function resolveCurrentSource(container: HTMLElement, ctx: MarkdownPostProcessor
   }
 
   // sectionInfo.text is the full document, not the section.
-  const allLines = sectionInfo.text.replace(/\r\n/g, '\n').split('\n');
-  const sectionLines = allLines.slice(sectionInfo.lineStart, sectionInfo.lineEnd + 1).join('\n');
+  const lines = sectionInfo.text.split(/\r?\n/).slice(sectionInfo.lineStart, sectionInfo.lineEnd + 1);
+  const fence = scanMarkdownFences(lines).find(({ language }) => /^places(?:-heatmap)?$/i.test(language));
 
-  return extractCodeBlockSource(sectionLines) ?? lastSource;
-}
-
-function extractCodeBlockSource(sectionText: string): string | null {
-  const lines = sectionText.replace(/\r\n/g, '\n').split('\n');
-  const openingIndex = lines.findIndex(line => /^(```|~~~)\s*places(?:\s|$)/i.test(line.trim()));
-
-  if (openingIndex < 0) {
-    return null;
-  }
-
-  const fence = lines[openingIndex].trim().startsWith('~~~') ? '~~~' : '```';
-  const closingIndex = lines.findIndex((line, index) => index > openingIndex && line.trim().startsWith(fence));
-
-  if (closingIndex < 0) {
-    return null;
-  }
-
-  return lines.slice(openingIndex + 1, closingIndex).join('\n');
+  return fence && fence.end < lines.length ? fenceBody(lines, fence) : lastSource;
 }

@@ -1,14 +1,14 @@
-import { App, MarkdownPostProcessorContext, TFile } from "obsidian";
+import { MarkdownPostProcessorContext, TFile } from "obsidian";
 import { applyBlockWidth, createLoadingIndicator } from "places-shared/obsidian/ui";
 import { UnitsSystem, formatMetersInSystem, meters } from "places-shared/units";
-import { normalizeChartBlockSettings } from "places-shared/settings";
+import { normalizeChartBlockSettings } from 'places/core';
 import { IElevationService, type ApiUsageOrigin } from "places-shared/services";
 import { getErrorMessage, renderErrorWithHelp, logger as rootLogger } from "places-shared/utils";
 import PlacesPlugin from "../main";
 import { ChartService } from 'places/core/charts';
 import { optionalStringSetting, parseCodeBlock } from 'places/core';
 import { TrackData, TrackDataService } from "../services/TrackDataService";
-import { registerRefreshableCodeBlock, createOwnNoteEditRefreshGuard } from "./RefreshableCodeBlock";
+import { registerRefreshableCodeBlock, clearBlockOutput, createOwnNoteEditRefreshGuard } from "./RefreshableCodeBlock";
 import { renderHoverPlaceholder } from "places-shared/obsidian/ui";
 import { disposeManagedChart, registerManagedChart } from "./ManagedChartRenderChild";
 import { renderTrackActionBar } from "./TrackActionBar";
@@ -32,7 +32,7 @@ interface ElevationBlockSettings {
 export class ElevationBlockProcessor {
   private chartService = new ChartService();
 
-  constructor(private app: App, private trackDataService: TrackDataService, private blockParameters: BlockParameterSupport) {}
+  constructor(private trackDataService: TrackDataService, private blockParameters: BlockParameterSupport) {}
 
   private get units(): UnitsSystem {
     return PlacesPlugin.settings.units;
@@ -50,6 +50,36 @@ export class ElevationBlockProcessor {
     const shouldRefreshOwnNote = createOwnNoteEditRefreshGuard(source, ctx.sourcePath);
     let trackFile = this.trackDataService.resolveTrackFile(trackInput, ctx.sourcePath);
 
+    const elevationService = this.resolveElevationService(settings.provider, { sourcePath: ctx.sourcePath, blockType: 'places-elevation' });
+
+    if (!elevationService.service) {
+      renderErrorWithHelp(el, { icon: "⚠️", title: "Elevation provider unavailable", message: elevationService.error });
+      parameters?.renderStrip();
+
+      return;
+    }
+
+    const loading = createLoadingIndicator(el);
+
+    try {
+      const original = await this.trackDataService.loadTrackFromPath(trackInput, ctx.sourcePath, { skipCache: true });
+
+      if (original.points.length < 2) {
+        throw new Error("The track needs at least two points to fetch an elevation profile");
+      }
+
+      const candidate = await this.trackDataService.populateWithElevation(original, elevationService.service);
+
+      loading.remove();
+      clearBlockOutput(el);
+      this.renderPreview(el, ctx, settings, trackInput, original, candidate, elevationService.service);
+    } catch (error) {
+      loading.remove();
+      logger.error("Elevation preview failed:", error);
+      renderErrorWithHelp(el, { icon: "⚠️", title: "Elevation preview failed", message: getErrorMessage(error) });
+    }
+
+    parameters?.renderStrip();
     registerRefreshableCodeBlock({
       autoRefresh,
       source,
@@ -65,38 +95,7 @@ export class ElevationBlockProcessor {
       },
       ariaLabel: "Recalculate elevation",
       onError: error => logger.error("Recalculate elevation failed:", error),
-      usesParameters: parameters !== null,
     });
-
-    const elevationService = this.resolveElevationService(settings.provider, { sourcePath: ctx.sourcePath, blockType: 'places-elevation' });
-
-    if (!elevationService.service) {
-      renderErrorWithHelp(el, { icon: "⚠️", title: "Elevation provider unavailable", message: elevationService.error });
-      await parameters?.renderStrip();
-
-      return;
-    }
-
-    const loading = createLoadingIndicator(el, "Fetching elevation profile...");
-
-    try {
-      const original = await this.trackDataService.loadTrackFromPath(trackInput, ctx.sourcePath, { skipCache: true });
-
-      if (original.points.length < 2) {
-        throw new Error("The track needs at least two points to fetch an elevation profile");
-      }
-
-      const candidate = await this.trackDataService.populateWithElevation(original, elevationService.service, { replaceExisting: true });
-
-      loading.remove();
-      this.renderPreview(el, ctx, settings, trackInput, original, candidate, elevationService.service);
-    } catch (error) {
-      loading.remove();
-      logger.error("Elevation preview failed:", error);
-      renderErrorWithHelp(el, { icon: "⚠️", title: "Elevation preview failed", message: getErrorMessage(error) });
-    }
-
-    await parameters?.renderStrip();
   }
 
   private parseSettings(pairs: Record<string, unknown>): ElevationBlockSettings {
@@ -175,7 +174,6 @@ export class ElevationBlockProcessor {
 
     this.renderSummary(container, original, candidate, elevationService, hasOriginalElevation, targetFile, existingLabel, replacementLabel);
     renderTrackActionBar({
-      app: this.app,
       container,
       trackDataService: this.trackDataService,
       sourcePath: ctx.sourcePath,

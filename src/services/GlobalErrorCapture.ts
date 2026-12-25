@@ -12,10 +12,7 @@ interface CapturedRuntimeError {
   column?: number;
 }
 
-interface WrappedError {
-  error: Error;
-  attributable: boolean;
-}
+type WrappedError = Pick<CapturedRuntimeError, 'error' | 'attributable'>;
 
 function asError(value: unknown, fallback: string): WrappedError {
   if (value instanceof Error) return { error: value, attributable: true };

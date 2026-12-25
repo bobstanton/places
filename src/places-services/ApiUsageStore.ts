@@ -1,11 +1,10 @@
 import { DateParser } from "places-shared/settings";
 import type { ApiUsageEvent, ApiUsageRecorder } from "places-shared/services";
-import { emptyDailyStats, emptyOriginStats, emptyUsageStats, normalizeServiceOrigins, normalizeUsageStats, type IOriginStats, type IPlacesUsageStats } from "./PlacesUsageStats";
+import { emptyDailyStats, emptyOriginStats, emptyUsageStats, normalizeServiceOrigins, normalizeUsageStats, type IServiceOrigins, type IOriginStats, type IPlacesUsageStats } from "./PlacesUsageStats";
 
 export const API_STATS_RETENTION_DAYS = 90;
 
 export const ORIGIN_RETENTION_DAYS = 30;
-export const MAX_NOTE_ORIGINS_PER_SERVICE = 200;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -19,6 +18,7 @@ export interface ApiUsageState {
 }
 
 export class ApiUsageStore implements ApiUsageRecorder {
+  private readonly originBuckets = new Map<string, { origins: IServiceOrigins; day: string }>();
   private readonly normalized = new Map<string, IPlacesUsageStats>();
 
   constructor(private readonly state: () => ApiUsageState, private readonly onChanged: () => void) {}
@@ -31,6 +31,7 @@ export class ApiUsageStore implements ApiUsageRecorder {
     }
 
     this.normalized.clear();
+    this.originBuckets.clear();
     this.onChanged();
   }
 
@@ -40,7 +41,7 @@ export class ApiUsageStore implements ApiUsageRecorder {
     const today = DateParser.formatDateISO(new Date(now));
 
     this.recordServiceStats(key, event, now, today);
-    this.recordOrigins(key, event, now);
+    this.recordOrigins(key, event, now, today);
     this.onChanged();
   }
 
@@ -81,19 +82,24 @@ export class ApiUsageStore implements ApiUsageRecorder {
     }
   }
 
-  private recordOrigins(key: string, event: ApiUsageEvent, now: number): void {
+  private recordOrigins(key: string, event: ApiUsageEvent, now: number, today: string): void {
     const { sourcePath, blockType } = event.origin ?? {};
 
     if (!sourcePath && !blockType) return;
 
     const state = this.state();
-    const origins = normalizeServiceOrigins(state.origins[key]);
+    const cached = this.originBuckets.get(key);
+    const origins = cached && cached.origins === state.origins[key] ? cached.origins : normalizeServiceOrigins(state.origins[key]);
+
+    if (cached?.origins !== origins || cached.day !== today) {
+      this.pruneOrigins(origins.notes, now);
+      this.pruneOrigins(origins.blocks, now);
+      this.originBuckets.set(key, { origins, day: today });
+    }
 
     if (sourcePath) this.applyOrigin(origins.notes, sourcePath, event, now);
     if (blockType) this.applyOrigin(origins.blocks, blockType, event, now);
 
-    this.pruneOrigins(origins.notes, now, MAX_NOTE_ORIGINS_PER_SERVICE);
-    this.pruneOrigins(origins.blocks, now);
     state.origins[key] = origins;
   }
 
@@ -107,21 +113,11 @@ export class ApiUsageStore implements ApiUsageRecorder {
     bucket[key] = entry;
   }
 
-  private pruneOrigins(bucket: Record<string, IOriginStats>, now: number, maxEntries?: number): void {
+  private pruneOrigins(bucket: Record<string, IOriginStats>, now: number): void {
     const oldest = now - ORIGIN_RETENTION_DAYS * DAY_MS;
 
     for (const [key, entry] of Object.entries(bucket)) {
       if (entry.lastCall < oldest) delete bucket[key];
     }
-
-    if (maxEntries === undefined) return;
-    const keys = Object.keys(bucket);
-
-    if (keys.length <= maxEntries) return;
-
-    keys
-      .sort((left, right) => bucket[left].lastCall - bucket[right].lastCall)
-      .slice(0, keys.length - maxEntries)
-      .forEach(key => delete bucket[key]);
   }
 }

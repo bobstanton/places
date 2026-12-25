@@ -65,7 +65,7 @@ export function renderImagePopup(app: App, request: PopupDomRendererRequest): vo
     showImageFileMenu(app, image, event, openFullScreen);
   });
 
-  const fields = parsePopupRendererOptions(request.options, `${IMAGE_POPUP_RENDERER_ID}.options`).fields as readonly string[] | undefined;
+  const fields = parsePopupRendererOptions(request.options, `${IMAGE_POPUP_RENDERER_ID}.options`).fields;
 
   if (fields === undefined) {
     if (description) root.createDiv({ cls: 'places-image-popup-description', text: description });
@@ -105,15 +105,15 @@ function resolveImageTarget(app: App, context: Readonly<Record<string, unknown>>
 }
 
 function aspectRatio(context: Readonly<Record<string, unknown>>): string | null {
-  const width = finiteNumber(context.oriented_width) ?? finiteNumber(context.width);
-  const height = finiteNumber(context.oriented_height) ?? finiteNumber(context.height);
+  const width = toFiniteNumber(context.oriented_width) ?? toFiniteNumber(context.width);
+  const height = toFiniteNumber(context.oriented_height) ?? toFiniteNumber(context.height);
 
   return width && height && width > 0 && height > 0 ? `${width} / ${height}` : null;
 }
 
 function capturedText(context: Readonly<Record<string, unknown>>): string | undefined {
   const local = textValue(context.captured_local);
-  const date = local ? new Date(local.replace(' ', 'T')) : new Date(finiteNumber(context.captured) ?? NaN);
+  const date = local ? new Date(local.replace(' ', 'T')) : new Date(toFiniteNumber(context.captured) ?? NaN);
 
   if (Number.isNaN(date.getTime())) return local;
 
@@ -128,10 +128,10 @@ function cameraText(context: Readonly<Record<string, unknown>>): string | undefi
 }
 
 function exposureText(context: Readonly<Record<string, unknown>>): string | undefined {
-  const aperture = finiteNumber(context.f_number);
-  const exposure = textValue(context.exposure_time_text) ?? formatSeconds(finiteNumber(context.exposure_time));
-  const iso = finiteNumber(context.iso);
-  const focalLength = finiteNumber(context.focal_length) ?? finiteNumber(context.focal_length_35mm);
+  const aperture = toFiniteNumber(context.f_number);
+  const exposure = textValue(context.exposure_time_text) ?? formatSeconds(toFiniteNumber(context.exposure_time));
+  const iso = toFiniteNumber(context.iso);
+  const focalLength = toFiniteNumber(context.focal_length) ?? toFiniteNumber(context.focal_length_35mm);
 
   return joinParts([
     aperture === undefined ? undefined : `f/${trimNumber(aperture, 1)}`,
@@ -143,13 +143,13 @@ function exposureText(context: Readonly<Record<string, unknown>>): string | unde
 
 function appendMeta(container: HTMLElement, text: string | undefined): void {
   if (!text) return;
-  container.createDiv({ cls: 'places-image-popup-meta', text });
+  container.createDiv({ cls: 'places-image-popup-meta places-popup-meta', text });
 }
 
 function joinParts(parts: readonly (string | undefined)[]): string | undefined {
   const present = parts.filter((part): part is string => Boolean(part));
 
-  return present.length > 0 ? present.join(' · ') : undefined;
+  return present.length > 0 ? present.join(', ') : undefined;
 }
 
 function formatSeconds(value: number | undefined): string | undefined {
@@ -162,10 +162,10 @@ function trimNumber(value: number, precision: number): string {
   return value.toFixed(precision).replace(/\.?0+$/, '');
 }
 
-function finiteNumber(value: unknown): number | undefined {
-  const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+function toFiniteNumber(value: unknown): number | undefined {
+  const number = typeof value === 'number' || typeof value === 'bigint' || typeof value === 'string' && value.trim() ? Number(value) : NaN;
 
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return Number.isFinite(number) ? number : undefined;
 }
 
 function textValue(value: unknown): string | undefined {

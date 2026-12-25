@@ -6,7 +6,14 @@ export function parseTagFilterPatterns(value: string): string[] {
 }
 
 export function sanitizePlaceTag(tag: string): string {
-  return tag.trim().replace(/^#/, '').replace(/\./g, '-');
+  const cleaned = tag.trim().replace(/^#/, '').split('/').map(part => part
+    .replace(/&/g, '-and-')
+    .replace(/[^\p{L}\p{M}\p{N}\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200D_-]+/gu, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+  ).filter(Boolean).join('/');
+
+  return /[\p{L}\p{Extended_Pictographic}\p{Regional_Indicator}_/-]/u.test(cleaned) ? cleaned : '';
 }
 
 function normalizeTagForComparison(tag: string): string {

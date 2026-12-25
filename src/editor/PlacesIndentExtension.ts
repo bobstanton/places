@@ -3,14 +3,14 @@ import { getIndentUnit, indentService, indentString, type IndentContext } from "
 import { EditorSelection, Prec, type Extension } from "@codemirror/state";
 import { keymap, type Command } from "@codemirror/view";
 import { CodeBlockRegistry } from "../services/CodeBlockRegistry";
-import { getListParentKey, getPlacesFenceAtPos, getPlacesYamlLine, getPreviousMeaningfulLine, getYamlEmptyKey } from "./PlacesEditorContext";
-import { getYamlColumn, STYLE_RULE_KEYS } from "places-shared/settings";
+import { placesFenceIndex, getListParentKey, getPlacesFenceAtPos, getPlacesYamlLine, getPreviousMeaningfulLine, getYamlEmptyKey } from "./PlacesEditorContext";
+import { getYamlColumn, MAP_RULE_KEYS } from "places-shared/settings";
 
 const YAML_LIST_ITEM = /^(\s*)-(?:[ \t]+(.*)|$)/u;
 const YAML_BLOCK_SCALAR_VALUE = /^[A-Za-z][\w-]*\s*:\s*[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*$/u;
 
 export function isYamlChildBlockKey(blockType: string, key: string): boolean {
-  return STYLE_RULE_KEYS.has(key) || CodeBlockRegistry.instance.hasChildBlockKeys(blockType, key);
+  return MAP_RULE_KEYS.has(key) || CodeBlockRegistry.instance.hasChildBlockKeys(blockType, key);
 }
 
 function getPlacesIndent(context: IndentContext, pos: number): number | null | undefined {
@@ -64,13 +64,14 @@ export const continuePlacesYamlList: Command = (view) => {
 
     const line = state.doc.lineAt(range.from);
     const beforeCursor = line.text.slice(0, range.from - line.from);
-    const listItem = beforeCursor.match(YAML_LIST_ITEM);
+    const prefix = beforeCursor.startsWith(fence.prefix) ? fence.prefix : '';
+    const listItem = beforeCursor.slice(prefix.length).match(YAML_LIST_ITEM);
 
     if (!listItem) {
       return { range };
     }
 
-    const indent = listItem[1];
+    const indent = prefix + listItem[1];
     const contentBeforeCursor = (listItem[2] ?? "").trim();
     const afterCursor = line.text.slice(range.from - line.from);
 
@@ -93,7 +94,7 @@ export const continuePlacesYamlList: Command = (view) => {
     if (/^[A-Za-z][\w. -]*:/u.test(contentBeforeCursor)
       && getListParentKey(state, fence, line.number) === 'places') {
       const keyColumn = getYamlColumn(line.text, getPlacesYamlLine(state, fence, line.number).keyOffset);
-      const insert = `\n${indent}${' '.repeat(keyColumn - getYamlColumn(indent))}`;
+      const insert = `\n${indent}${' '.repeat(keyColumn - getYamlColumn(indent, indent.length))}`;
 
       return { changes: { from: range.from, to: range.to, insert }, range: EditorSelection.cursor(range.from + insert.length) };
     }
@@ -116,6 +117,7 @@ export const continuePlacesYamlList: Command = (view) => {
 };
 
 export const placesIndentExtension: Extension = [
+  placesFenceIndex,
   indentService.of(getPlacesIndent),
   Prec.highest(keymap.of([{ key: "Enter", run: continuePlacesYamlList }])),
 ];

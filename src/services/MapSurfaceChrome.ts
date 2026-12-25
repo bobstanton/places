@@ -1,15 +1,22 @@
+import { combineMapPlaces, searchWaypoints } from './MarkerCollection';
+import { archiveExportData, createMapExportButton, mapExportData } from './MapExportMenu';
+import { readSearchArea, resolveSearchResult } from '../modals/PlaceSearchArea';
+import { CREATE_NOTE_ACTION, CREATE_NOTE_ACTION_ID } from 'places-shared/map';
 import { resolveOverlayTrackData } from "places-shared/track";
-import { Notice, Platform, type MarkdownPostProcessorContext } from "obsidian";
+import { mapControlSettings } from "places-shared/settings";
+import { Notice, type MarkdownPostProcessorContext } from "obsidian";
 import { createElevationLegend, createGradeLegend, getElevationRange, getLegendPosition } from 'places/core/charts';
 import type { MapPlace } from "places-shared/overlay";
-import type { Place } from "places-shared/place";
+import { hasTrackData, type Place } from "places-shared/place";
 import type { Meters } from "places-shared/units";
 import type { MapRenderPlan } from "places-shared/render";
 import type { IMapBlockProcessor, MapControlHandle } from "places-shared/services";
-import { createFloatingRefreshButton } from "places-shared/obsidian/ui";
-import { logger, renderError, createPerformanceMonitor } from "places-shared/utils";
+import { beginLoading } from "places-shared/obsidian/ui";
+import { getErrorMessage, logger, readNormalizedProperty, renderError, createPerformanceMonitor } from "places-shared/utils";
 import PlacesPlugin from "../main";
-import { createDevicePositionButton, createFloatingButtonContainer, createGeocodingSearchButton, createMarkerSearchButton, createMarkerSearchToggle, CREATE_NOTE_ACTION_ID, type GeocodingSearchButtonHandle, type MarkerSearchHandle } from "./MapFloatingControls";
+import type { SurfaceOverlayAction } from "./ManagedOverlayController";
+import { createMapRefreshButton, createDevicePositionButton, createFloatingButtonContainer, createOverlayActionButton, createGeocodingSearchButton, createMarkerSearchButton, createMarkerSearchToggle, type GeocodingSearchButtonHandle, type MarkerSearchHandle } from "./MapFloatingControls";
+
 
 export interface MapSurfaceChromeOptions {
   host: HTMLElement;
@@ -17,6 +24,7 @@ export interface MapSurfaceChromeOptions {
   getProvider: () => IMapBlockProcessor | null;
   ctx?: MarkdownPostProcessorContext;
   onRefresh: () => Promise<unknown>;
+  overlayActions?: () => readonly SurfaceOverlayAction[];
 }
 
 export interface MapSurfaceChrome {
@@ -29,11 +37,20 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
   let buttons: HTMLElement | null = null;
   let controls: MapControlHandle | null = null;
   let controlProvider: IMapBlockProcessor | null = null;
-  let showDevicePosition = false;
+  let toolbarKey = '';
+  let exportButton: HTMLElement | undefined;
+  let exportPlan: MapRenderPlan | undefined;
   let disposed = false;
   let source: MapRenderPlan['runtime']['source'] | undefined;
   let markerSearch: MarkerSearchHandle | undefined;
   let geocoding: GeocodingSearchButtonHandle | null = null;
+
+  let loadMarkers: (() => Promise<MapPlace[] | undefined>) | undefined;
+  let markerRead: AbortController | undefined;
+
+  function isMarker(place: MapPlace): boolean {
+    return !place.metadata?.boundsAnchor && place.markerEnabled !== false;
+  }
 
   const disposeButtons = (): void => {
     markerSearch?.destroy();
@@ -45,6 +62,7 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
     controlProvider = null;
     buttons?.remove();
     buttons = null;
+    exportButton = undefined;
   };
 
   const removeLegends = (): void => {
@@ -66,13 +84,54 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
 
   const renderButtons = (plan: MapRenderPlan): void => {
     source = plan.runtime.source;
-    const places = plan.places.filter(place => !place.metadata?.boundsAnchor && place.markerEnabled !== false);
+    const places = plan.places.filter(isMarker);
+    const loaders = new Set(plan.overlays.flatMap(overlay =>
+      overlay.type === 'vector-tile' && overlay.loadQueryPlaces ? [overlay.loadQueryPlaces] : []));
+
+    markerRead?.abort();
+    markerRead = undefined;
+    let pending: Promise<MapPlace[] | undefined> | undefined;
+    loadMarkers = loaders.size ? () => {
+      if (pending) return pending;
+      markerRead = new AbortController();
+      const { signal } = markerRead;
+      const loading = beginLoading(host);
+
+      pending = Promise.all(Array.from(loaders, load => load(signal)))
+        .then(groups => signal.aborted ? undefined : combineMapPlaces(plan.places, groups.flat()))
+        .catch((error: unknown) => {
+          if (!signal.aborted) new Notice(getErrorMessage(error));
+          return undefined;
+        }).finally(() => {
+          loading.remove();
+          pending = undefined;
+        });
+
+      return pending;
+    } : undefined;
+
+    const load = loadMarkers;
+    const hasGeometry = plan.places.some(place => place.overlay) || plan.overlays.some(overlay => overlay.type === 'geojson');
+    const searchMarkers = load || hasGeometry ? async () => {
+      const rows = load ? await load() : plan.places;
+
+      if (!rows) return;
+      const markers = load ? rows.filter(isMarker) : places;
+
+      return hasGeometry ? markers.concat(searchWaypoints(rows, plan.overlays)) : markers;
+    } : undefined;
+
+    exportPlan = !plan.dataState && (loaders.size || places.length || hasGeometry) ? plan : undefined;
     const provider = options.getProvider();
     const controlHandle = provider?.getMapControlHandle?.(mapContainer) ?? null;
-    const nextDevicePosition = Boolean(plan.config.showCurrentDevicePosition && Platform.isMobileApp && controlHandle?.setDevicePositionControl);
+    const showDevicePosition = plan.config.showCurrentDevicePosition && !!mapContainer.ownerDocument.defaultView?.navigator.geolocation;
 
-    if (buttons?.parentElement === host && controlProvider === provider && controls === controlHandle && showDevicePosition === nextDevicePosition) {
-      markerSearch?.setPlaces(places);
+    const overlayActions = plan.config.showOverlayActions ? options.overlayActions?.() ?? [] : [];
+    const nextToolbarKey = JSON.stringify([mapControlSettings(plan.config), overlayActions.map(action => [action.key, action.label, action.icon])]);
+
+    if (buttons?.parentElement === host && controlProvider === provider && controls === controlHandle && toolbarKey === nextToolbarKey) {
+      if (exportButton) exportButton.hidden = !exportPlan;
+      markerSearch?.setPlaces(places, searchMarkers);
 
       return;
     }
@@ -80,14 +139,14 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
     disposeButtons();
     controls = controlHandle;
     controlProvider = provider;
-    showDevicePosition = nextDevicePosition;
+    toolbarKey = nextToolbarKey;
     const buttonContainer = createFloatingButtonContainer({ host });
 
     buttons = buttonContainer;
     const getCurrentControls = (): MapControlHandle | null => !disposed && buttons === buttonContainer
       && options.getProvider() === provider && provider?.getMapControlHandle?.(mapContainer) === controlHandle
       ? controlHandle : null;
-    const searchToggle = createMarkerSearchToggle(host, getCurrentControls, places);
+    const searchToggle = plan.config.showFindMarker ? createMarkerSearchToggle(host, getCurrentControls, places, searchMarkers) : undefined;
 
     markerSearch = searchToggle;
 
@@ -118,7 +177,7 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
 
     const getMapBounds = controlHandle?.getBounds;
 
-    if (getMapBounds) {
+    if (plan.config.showSearchPlaces && getMapBounds) {
       geocoding = createGeocodingSearchButton({
         buttonContainer,
         container: host,
@@ -141,7 +200,34 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
       });
     }
 
-    createFloatingRefreshButton({
+    for (const action of overlayActions) createOverlayActionButton({ buttonContainer, label: action.label, icon: action.icon, run: () => action.run() });
+
+    exportButton = plan.config.showMapExport ? createMapExportButton(buttonContainer, () => {
+      const app = PlacesPlugin.getApp();
+
+      if (!app || !exportPlan || disposed || buttons !== buttonContainer) return;
+      const { path, lineStart } = exportPlan.runtime.source;
+      const name = path?.split('/').pop()?.replace(/\.[^.]+$/, '') || 'Places';
+
+      const plan = exportPlan;
+      const info = { app, path, name: lineStart === undefined ? name : `${name} - ${lineStart + 1}`,
+        camera: getCurrentControls()?.getViewState?.() };
+
+      const load = loadMarkers;
+
+      return { ...info, data: async format => {
+        const rows = load ? await load() : plan.places;
+
+        if (!rows || plan !== exportPlan || disposed) return;
+        const input = { ...plan, places: rows };
+
+        return format === 'PMTiles' ? archiveExportData(input) : mapExportData(input);
+      } };
+    }) : undefined;
+
+    if (exportButton) exportButton.hidden = !exportPlan;
+
+    createMapRefreshButton(plan.config.showMapRefresh, {
       buttonContainer,
       ctx: options.ctx,
       ariaLabel: 'Refresh map',
@@ -161,7 +247,10 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
     dispose: () => {
       if (disposed) return;
       disposeButtons();
+      markerRead?.abort();
+      loadMarkers = undefined;
       disposed = true;
+      exportPlan = undefined;
       removeLegends();
     },
   };
@@ -212,22 +301,49 @@ export function renderMapContentErrors(host: HTMLElement, errors: readonly MapCo
 }
 
 export function createOverlayLoadProgress(host: HTMLElement): { remove: () => void } {
-  host.querySelector(':scope > .places-overlay-load-progress')?.remove();
-  host.addClass('places-refresh-progress-host');
-  const bar = host.createDiv({ cls: 'places-refresh-progress places-overlay-load-progress' });
+  return beginLoading(host);
+}
+
+function queryPlace(place: MapPlace): (Place & { sourceId?: string }) | undefined {
+  const row = place.queryRow;
+
+  if (!row || place.filePath || place.overlay || ![row.title, row.name].some(value => typeof value === 'string' && value.trim())) return undefined;
+  const field = (key: string) => {
+    const value = readNormalizedProperty(row, key);
+
+    return typeof value === 'string' ? value.trim() : '';
+  };
 
   return {
-    remove: () => {
-      bar.remove();
-
-      if (!host.querySelector('.places-refresh-progress')) {
-        host.removeClass('places-refresh-progress-host');
-      }
-    },
+    name: place.name, latitude: place.latitude, longitude: place.longitude, tags: place.tags ?? [],
+    address: field('address'), city: field('city'), state: field('state') || field('region'),
+    postalCode: field('postal_code'), country: field('country'), website: field('website'),
+    source: field('source'), sourceId: field('source_id') || undefined, attribution: field('attribution'),
   };
 }
 
-function searchResultNoteRequest(place: Place, sourcePath?: string) {
+export const SET_SELECTION_ACTION_ID = 'set-selection-parameter';
+
+export function preparePlaceActions(place: MapPlace, selectionParameter: string | undefined, sourcePath: string): void {
+  if (place.queryRow) prepareQueryMarker(place, sourcePath);
+  if (!selectionParameter?.trim() || place.actions?.some(action => action.id === SET_SELECTION_ACTION_ID)) return;
+  place.actions = [...(place.actions ?? []), { id: SET_SELECTION_ACTION_ID, label: hasTrackData(place) ? '📌 Select this track' : '📌 Select this place' }];
+}
+
+export function prepareQueryMarker(place: MapPlace, sourcePath: string): void {
+  if (place.actions?.some(action => action.id === CREATE_NOTE_ACTION_ID)) return;
+  const result = queryPlace(place);
+
+  if (!result) return;
+  if (!readNormalizedProperty(place.queryRow, 'icon') && !place.iconImage && !place.iconImageUrl) {
+    place.icon = PlacesPlugin.placeNoteHost.resolveIcon(searchResultNoteRequest(result, sourcePath));
+  }
+  const createNote = place.queryRow?.create_note;
+
+  if (createNote !== 0 && createNote !== false) place.actions = [...(place.actions ?? []), CREATE_NOTE_ACTION];
+}
+
+export function searchResultNoteRequest(place: Place, sourcePath?: string) {
   return {
     ...place,
     sourcePath,
@@ -241,20 +357,22 @@ function searchResultNoteRequest(place: Place, sourcePath?: string) {
   };
 }
 
-export async function createNoteFromSearchResult(place: Place, sourcePath?: string): Promise<void> {
+async function createNoteFromSearchResult(place: Place, sourcePath?: string): Promise<void> {
   try {
-    const resolved = place.resolvePlace ? await place.resolvePlace() : place;
-
-    await PlacesPlugin.placeNoteHost.createNote(searchResultNoteRequest(resolved, sourcePath));
+    await PlacesPlugin.placeNoteHost.createNote(searchResultNoteRequest(place, sourcePath));
   } catch (error) {
-    logger.error('Failed to resolve place for note creation:', error);
+    logger.error('Failed to create a place note:', error);
     new Notice('Failed to create note');
   }
 }
 
 export function handleSearchResultAction(place: MapPlace, actionId: string, sourcePath?: string): void {
   if (actionId !== CREATE_NOTE_ACTION_ID) return;
-  const searchResult = place.metadata?.geocodingSearchResult as Place | undefined;
+  const searchResult = place.queryRow ? queryPlace(place) : place.metadata?.geocodingSearchResult;
 
-  if (searchResult) void createNoteFromSearchResult(searchResult, sourcePath);
+  if (searchResult) {
+    void resolveSearchResult(searchResult, readSearchArea(place.metadata?.searchArea)).then(resolved => {
+      if (resolved) return createNoteFromSearchResult(resolved, sourcePath);
+    });
+  }
 }

@@ -9,11 +9,9 @@ Generate an overlay indicating the reachable areas around one or more centers.
 
 {{dynamic:routeProviders}}
 
-## Basic Usage
+## Basic usage
 
 ~~~places
-mapProvider: leaflet
-routeProvider: openrouteservice
 isochrones:
   - mode: walk
     ranges:
@@ -21,24 +19,17 @@ isochrones:
       - 20 min
     centers:
       - {this.location}
-  - name: stadia comparison
-    provider: stadia
-    mode: walk
-    ranges:
-      - 10 min
-      - 20 min
-    centers:
-      - {this.location}
 ~~~
 
-`ranges` is a YAML list where every value has a time or distance unit. Supported examples include `30 min`, `2 hr`, `500 m`, `5 km`, `3 mile`, and `1000 ft`. Time and distance values may be mixed in the same group. Centers are a list of note links, `{this}`, `{this.location}`, wikilinks or coordinates. `{this}` uses the current note's `Location`; `{this.location}` names that property explicitly and property matching is case-insensitive. Quotes around a brace placeholder are optional. A list item that is exactly one `{parameter.*}` placeholder expands to one center per entry of the referenced `list` parameter. See `places-queryparameters-help`.
+Places uses the map provider's route service when available, then the first available service. Override with `routeProvider` per block or `provider` per group. Installed providers: {{dynamic:routeProviderNames}}.
+
+`ranges` can mix times and distances. Include units with every value (`30 min`, `2 hr`, `500 m`, `5 km`, `3 mile` or `1000 ft`). Centers accept note links, coordinates, `{this}` or `{this.location}`. Both placeholders use the current note's Location, ignoring case. Quotes are optional. A standalone `{parameter.*}` list item expands to one center per entry. See `places-queryparameters-help`.
 
 `showOnMap: true`, `icon`, or `icons` in the query-parameter definition display markers for the selected centers. See Location parameters in `places-queryparameters-help`.
 
 Add `minZoom` and `maxZoom` inside a group to show that generated overlay only at specific map zoom levels. 
 
 ~~~places
-mapProvider: mapbox
 height: 500px
 isochrones:
   - mode: walk
@@ -51,7 +42,7 @@ isochrones:
     centers:
       - "{this}"
       - "[[Steamtown Mall]]"
-      - "Downtown Scranton: 41.4084, -75.6624"
+      - "Downtown Scranton: 41.408, -75.662"
     polygons: true
     style:
       colors:
@@ -66,7 +57,6 @@ isochrones:
 Multiple groups can be listed when each needs its own mode, centers, ranges, colors, or optional `name`:
 
 ~~~places
-mapProvider: mapbox
 height: 500px
 isochrones:
   - name: walking reach
@@ -93,10 +83,9 @@ isochrones:
         - "#0891b2"
 ~~~
 
-Distance ranges specify their unit directly:
+Distance ranges specify their unit directly. Installed providers that measure reach by distance: {{dynamic:routeCapability:distanceIsochrones}}.
 
 ~~~places
-mapProvider: stadia
 isochrones:
   - mode: bike
     ranges:
@@ -107,12 +96,15 @@ isochrones:
       - "[[Schrute Farms]]"
 ~~~
 
+## Area and population
+
+Click a contour for `area_text` in square miles or square kilometers and `population_text` when available. Installed providers that report area: {{dynamic:routeCapability:isochroneArea}}. Population providers: {{dynamic:routeCapability:isochronePopulation}}.
+
 ## Traffic-aware driving isochrones
 
 By default isochrones use free-flow road speeds. Add `traffic: true` to a driving group to fold typical traffic conditions into the reachable area. 
 
 ~~~places
-mapProvider: mapbox
 height: 500px
 isochrones:
   - mode: drive
@@ -124,11 +116,11 @@ isochrones:
       - "[[Dunder Mifflin Scranton]]"
 ~~~
 
-Traffic support is provider-specific. Mapbox uses its `driving-traffic` profile and Geoapify approximates traffic; every other route provider ignores it and returns free-flow contours. Walking and cycling ignore the setting. `traffic: true` always fetches fresh data instead of using the overlay cache.
+`traffic: true` bypasses the overlay cache. Driving providers with traffic: {{dynamic:routeCapability:trafficIsochrones}}. Others return free-flow contours. Walking and cycling ignore traffic.
 
 ## Styling
 
-`colors` is a YAML list of quoted contour colors; the list repeats when there are more contours than colors. Tune polygons with `fillOpacity`, `strokeOpacity`, and `strokeWidth`; opacity accepts decimals such as `0.14` or percentages such as `14%`. Generated features use these simplestyle properties:
+`colors` cycles through a list of quoted colors. Set `fillOpacity` and `strokeOpacity` as decimals or percentages (`0.14` or `14%`). Use `strokeWidth` for the outline. Generated features use these simplestyle properties.
 
 | Setting         | GeoJSON property | Description                          |
 | --------------- | ---------------- | ------------------------------------ |

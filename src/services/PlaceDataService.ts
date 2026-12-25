@@ -1,20 +1,26 @@
-import { normalizeFrontmatterTags } from "places-shared/map";
+import { getPlaceId } from 'places-shared/track';
+import { readOverlayFields } from 'places-shared/services';
+import type { GpxCacheLookup } from './GpxGeometryCache';
+import { GPX_PREVIEW_INTERVAL_MS, lookupStandaloneGpx } from './OverlayDecodeCache';
+import { hasPlaceMarker, normalizeFrontmatterTags } from "places-shared/map";
+import type { ParameterScope } from 'vaultquery/api';
 import { getErrorMessage, isRecord, logger, sleep, type PerformanceMonitor } from "places-shared/utils";
 import { App, MarkdownPostProcessorContext, TFile, normalizePath } from "obsidian";
-import { km, miles, feet, milesToKm, metersToKm, feetToMeters, Kilometers } from "places-shared/units";
+import { getLocationStringFromFrontmatter } from "places-shared/obsidian/utils";
 import { DistanceCalculator, Coordinate, parseNamedCoordinate } from "places-shared/geo";
 import { MapPlace } from "places-shared/overlay";
-import { DEFAULT_MARKER_ICON, resolveWaypointIcon } from "places-shared/map";
+import { resolveMarkerIcon, resolveWaypointIcon } from "places-shared/map";
 import { extractFrontmatterTagsFromFile } from "./PlaceTagExtractor";
 import { Utilities, getError, getFileNameWithoutExtension, readNormalizedProperty, scalarToString } from "places-shared/utils";
-import { compactOverlayBlobs, createMapPlaceFromProperties } from "./MapPlaceFactory";
-import { MapBlockSettings, type PlaceSource, type MapPrepareSourceTiming } from "places-shared/settings";
+import { createMapPlaceFromProperties } from "./MapPlaceFactory";
+import { MapBlockSettings, parseLongDistanceAsKilometers, type PlaceSource, type MapPrepareSourceTiming } from "places-shared/settings";
 import { TrackDataService } from "./TrackDataService";
 import { QueryPreparationCanceled, VaultQueryService, type VaultQueryPlaceResult, type QueryConversionProgress } from "./VaultQueryService";
 import PlacesPlugin from "../main";
 import { overlayFormatFromPath } from 'places/core';
 import { readTrackFileContent } from './TrackFileReader';
 import { resolveCurrentSourcePath } from './SourcePathRenames';
+import { installedPlugins } from '../ObsidianInternals';
 
 interface DataviewTableData {
   headers: string[];
@@ -26,6 +32,8 @@ type DataviewQueryResult =
   | { type: 'list'; values: unknown[] }
   | { type: 'task' | 'calendar'; values: unknown };
 
+const GPX_READ_WINDOW = 4;
+
 interface DataviewApiAdapter {
   index?: { initialized?: boolean };
   tryQuery(source: string, originFile?: string): Promise<DataviewQueryResult>;
@@ -34,23 +42,32 @@ interface DataviewApiAdapter {
 // What obsidian-dataview's getAPI() returns. Importing the package would
 // bundle its DQL engine + Luxon (~150 KB); queries run inside the user's own
 // Dataview plugin.
-const getDataviewAPI = (app: App): DataviewApiAdapter | undefined =>
-  (app as unknown as { plugins?: { plugins?: { dataview?: { api?: DataviewApiAdapter } } } }).plugins?.plugins?.dataview?.api;
+function isDataviewApi(value: unknown): value is DataviewApiAdapter {
+  return isRecord(value) && typeof value.tryQuery === 'function';
+}
+
+function getDataviewAPI(app: App): DataviewApiAdapter | undefined {
+  const dataview = installedPlugins(app).dataview;
+
+  return isRecord(dataview) && isDataviewApi(dataview.api) ? dataview.api : undefined;
+}
 
 const vaultQueryLogger = logger.scope('VaultQuery');
 const dataviewLogger = logger.scope('Dataview');
 const DATAVIEW_INDEX_WAIT_MS = 10_000;
 
 type WorkspaceEventRef = ReturnType<App['workspace']['on']>;
-type DataviewWorkspaceEvents = {
-  on(name: 'dataview:refresh-views', callback: () => void): WorkspaceEventRef;
-};
-
-type RadiusUnit = 'miles' | 'km' | 'meters' | 'feet';
 
 type PlaceSourceId = 'vault-query' | 'dataview' | 'current-note' | 'places';
 
+interface PlaceCollectionProgress extends QueryConversionProgress {
+  pointVisible?: (place: MapPlace) => boolean;
+  parameterScope?: ParameterScope;
+  onEntriesRead?: (current: number, total: number) => void;
+}
+
 interface PlaceSourceResult {
+  vectorTiles?: VaultQueryPlaceResult['vectorTiles'];
   id: PlaceSourceId;
   places: MapPlace[];
   error?: Error;
@@ -59,31 +76,15 @@ interface PlaceSourceResult {
 }
 
 export interface CollectedPlaces {
+  vectorTiles?: VaultQueryPlaceResult['vectorTiles'];
   places: MapPlace[];
   sourcesUnreadable: boolean;
   queryErrors: VaultQueryPlaceResult['errors'];
 }
 
-const UNIT_ALIASES: Record<string, RadiusUnit> = {
-  mi: 'miles',
-  mile: 'miles',
-  miles: 'miles',
-  km: 'km',
-  kilometer: 'km',
-  kilometers: 'km',
-  m: 'meters',
-  meter: 'meters',
-  meters: 'meters',
-  ft: 'feet',
-  feet: 'feet',
-};
-
-const UNIT_CONVERSIONS: Record<RadiusUnit, { toKm: (distance: number) => Kilometers; label: string }> = {
-  miles: { toKm: (distance) => milesToKm(miles(distance)), label: 'miles' },
-  km: { toKm: (distance) => km(distance), label: 'km' },
-  meters: { toKm: (distance) => km(distance / 1000), label: 'meters' },
-  feet: { toKm: (distance) => metersToKm(feetToMeters(feet(distance))), label: 'feet' },
-};
+export function appendedPlacesStart(previous: readonly MapPlace[], current: readonly MapPlace[]): number {
+  return previous.length <= current.length && previous.every((row, index) => row === current[index]) ? previous.length : 0;
+}
 
 export class PlaceDataService {
   private dataviewReady: Promise<void> | null = null;
@@ -110,7 +111,9 @@ export class PlaceDataService {
         return Promise.resolve({ places: [], unreadable: true });
       }
 
-      if (frontmatter && !frontmatter["Location"] && frontmatter["Overlay Source"]) {
+      const fields = readOverlayFields(frontmatter);
+
+      if (!fields.location.value && fields.source.value) {
         if (!file) return Promise.resolve({ places: [], unreadable: false });
 
         return Promise.resolve({ places: this.extractWaypointsFromFile(file, ctx.sourcePath), unreadable: false });
@@ -148,13 +151,24 @@ export class PlaceDataService {
     return place;
   }
 
-  async collectAllPlaces(blockSettings: MapBlockSettings, ctx: MarkdownPostProcessorContext, perf?: PerformanceMonitor, sourceTimings?: MapPrepareSourceTiming[], progress?: QueryConversionProgress): Promise<CollectedPlaces> {
+  async collectAllPlaces(blockSettings: MapBlockSettings, ctx: MarkdownPostProcessorContext, perf?: PerformanceMonitor, sourceTimings?: MapPrepareSourceTiming[], progress?: PlaceCollectionProgress): Promise<CollectedPlaces> {
+    let previousRows: MapPlace[] = [];
+    const unique = new Map<string, MapPlace>();
+    let previousStream: object | undefined;
+    const collectSnapshot = (rows: MapPlace[], stream?: object) => {
+      const start = stream && stream === previousStream ? previousRows.length : appendedPlacesStart(previousRows, rows);
+      previousStream = stream;
+      if (!start) unique.clear();
+      for (let i = start; i < rows.length; i++) unique.set(getPlaceId(rows[i]), rows[i]);
+      previousRows = rows;
+      return this.applyRadius([...unique.values()], blockSettings, ctx);
+    };
     const queryProgress = progress ? {
       ...progress,
       isPriorityPlace: progress.isPriorityPlace ? (place: MapPlace) => progress.isPriorityPlace!(place)
-        && this.filterCollectedPlaces([place], blockSettings, ctx).length > 0 : undefined,
-      onBatch: progress.onBatch ? async (result: VaultQueryPlaceResult) => progress.onBatch!({
-        ...result, places: this.filterCollectedPlaces(result.places, blockSettings, ctx),
+        && this.applyRadius([place], blockSettings, ctx).length > 0 : undefined,
+      onBatch: progress.onBatch ? async (result: VaultQueryPlaceResult, stream?: object) => progress.onBatch!({
+        ...result, places: collectSnapshot(result.places, stream),
       }) : undefined,
     } : undefined;
     const sourceResults = await Promise.all(this.createPlaceSourceCollectors(blockSettings, ctx, queryProgress).map(async collector => {
@@ -178,13 +192,20 @@ export class PlaceDataService {
       throw queryError;
     }
 
-    const places = this.filterCollectedPlaces(sourceResults.flatMap(result => result.places), blockSettings, ctx);
+    const query = sourceResults.find(result => result.vectorTiles);
 
-    return { places, sourcesUnreadable: sourceResults.some(result => result.unreadable === true), queryErrors: sourceResults.flatMap(result => result.queryErrors ?? []) };
+    if (query?.vectorTiles && blockSettings.showLabels !== false && query.places.some(place => place.overlay && hasPlaceMarker(place))) {
+      query.places = await query.vectorTiles.loadPlaces(new AbortController().signal, query.places, () => {
+        if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+      });
+      query.vectorTiles = undefined;
+    }
+    const places = collectSnapshot(sourceResults.flatMap(result => result.places));
+
+    return { places, vectorTiles: query?.vectorTiles, sourcesUnreadable: sourceResults.some(result => result.unreadable === true), queryErrors: sourceResults.flatMap(result => result.queryErrors ?? []) };
   }
 
-  private filterCollectedPlaces(collected: MapPlace[], blockSettings: MapBlockSettings, ctx: MarkdownPostProcessorContext): MapPlace[] {
-    let places = this.dedupePlacesByIdentity(collected);
+  private applyRadius<T extends Coordinate>(places: T[], blockSettings: MapBlockSettings, ctx: MarkdownPostProcessorContext): T[] {
 
     if (blockSettings.radius) {
       let fallbackCenter: Coordinate | undefined;
@@ -195,7 +216,7 @@ export class PlaceDataService {
         }
 
         if (!fallbackCenter && ctx.sourcePath) {
-          fallbackCenter = this.extractFrontmatterLocation(ctx.sourcePath);
+          fallbackCenter = parseNamedCoordinate(getLocationStringFromFrontmatter(this.app, ctx.sourcePath)) ?? undefined;
         }
       }
 
@@ -205,12 +226,30 @@ export class PlaceDataService {
     return places;
   }
 
-  private createPlaceSourceCollectors(blockSettings: MapBlockSettings, ctx: MarkdownPostProcessorContext, progress?: QueryConversionProgress): Array<() => Promise<PlaceSourceResult>> {
+  private createPlaceSourceCollectors(blockSettings: MapBlockSettings, ctx: MarkdownPostProcessorContext, progress?: PlaceCollectionProgress): Array<() => Promise<PlaceSourceResult>> {
     const collectors: Array<() => Promise<PlaceSourceResult>> = [];
 
     if (blockSettings.query) {
       collectors.push(() => this.collectQuerySource('vault-query', async () => {
-        const { places, errors } = await this.vaultQueryService.extractFromQuery(blockSettings.query!, ctx.sourcePath, progress);
+        if (blockSettings.markerRenderer === 'tiled' && progress?.vector !== 'markers') {
+          if (blockSettings.radius || progress?.pointVisible) {
+            const { places, errors, vectorTiles } = await this.vaultQueryService.extractFromQuery(
+              blockSettings.query!, ctx.sourcePath, { ...progress, vector: 'tiles' }, progress?.parameterScope,
+            );
+
+            const selected = await vectorTiles?.selectPoints(rows => this.applyRadius(rows, blockSettings, ctx), progress?.pointVisible, () => {
+              if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+            });
+
+            return { places, queryErrors: errors, vectorTiles: selected };
+          }
+          const { places, errors, vectorTiles } = await this.vaultQueryService.extractVectorQuery(
+            blockSettings.query!, ctx.sourcePath, progress, progress?.parameterScope,
+          );
+
+          return { places, queryErrors: errors, vectorTiles };
+        }
+        const { places, errors } = await this.vaultQueryService.extractFromQuery(blockSettings.query!, ctx.sourcePath, progress, progress?.parameterScope);
 
         return { places, queryErrors: errors };
       }));
@@ -231,6 +270,7 @@ export class PlaceDataService {
         const { places, errors } = await this.extractFromPlaces(blockSettings.places!, ctx.sourcePath, {
           isCanceled: progress?.isCanceled,
           onBatch: !blockSettings.query && !blockSettings.dataview ? progress?.onBatch : undefined,
+          onEntriesRead: !blockSettings.query && !blockSettings.dataview ? progress?.onEntriesRead : undefined,
         });
 
         return { id: 'places', places, queryErrors: errors };
@@ -245,21 +285,61 @@ export class PlaceDataService {
       return { id, ...await collect() };
     } catch (error) {
       if (Utilities.isDataviewUnavailableError(error) || Utilities.isVaultQueryUnavailableError(error)) {
-        return { id, places: [], error: error as Error };
+        return { id, places: [], error: getError(error) };
       }
 
       throw error;
     }
   }
 
-  async extractFromPlaces(sources: readonly PlaceSource[], sourcePath: string, progress?: QueryConversionProgress): Promise<VaultQueryPlaceResult> {
+  async extractFromPlaces(sources: readonly PlaceSource[], sourcePath: string, progress?: PlaceCollectionProgress): Promise<VaultQueryPlaceResult> {
     const places: MapPlace[] = [];
     const errors: VaultQueryPlaceResult['errors'] = [];
     const seen = new Set<string>();
     let yieldedAt = performance.now(), publishedAt = yieldedAt, publicationDelay = 50;
+    let nextProgressAt = -Infinity;
+    let hasGpx = false;
+    let published = 0;
+    const loadGpx = async (file: TFile) => {
+      try {
+        const content = await readTrackFileContent(this.app, file);
+        const gpxCache = typeof content === 'string' && !progress?.isCanceled?.()
+          ? await lookupStandaloneGpx(file.path, content) : undefined;
+
+        return { content, gpxCache };
+      } catch (error) {
+        return { error };
+      }
+    };
+    const pending = new Map<number, { file: TFile; read: ReturnType<typeof loadGpx> }>();
+    let queuedUntil = 0;
+    const resolveLink = (link: string) => this.app.metadataCache.getFirstLinkpathDest(
+      resolveCurrentSourcePath(link), resolveCurrentSourcePath(sourcePath),
+    );
+    const queueFollowingTracks = (index: number) => {
+      queuedUntil = Math.max(queuedUntil, index + 1);
+      const end = Math.min(sources.length, index + GPX_READ_WINDOW);
+
+      while (queuedUntil < end) {
+        const next = sources[queuedUntil];
+
+        if (typeof next !== 'string' || !/\.gpx$/i.test(next)) return;
+        const target = resolveLink(next);
+
+        if (!target || seen.has(target.path) || overlayFormatFromPath(target.path) !== 'gpx') return;
+        for (const item of pending.values()) if (item.file.path === target.path) return;
+        pending.set(queuedUntil++, { file: target, read: loadGpx(target) });
+      }
+    };
 
     for (const [index, entry] of sources.entries()) {
       if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+
+      if (progress?.onEntriesRead && performance.now() >= nextProgressAt) {
+        progress.onEntriesRead(index, sources.length);
+        nextProgressAt = performance.now() + 250;
+      }
+
       let errorPath = `places[${index}]`;
 
       try {
@@ -267,7 +347,9 @@ export class PlaceDataService {
 
         if (typeof entry === 'string') {
           errorPath = entry;
-          const file = this.app.metadataCache.getFirstLinkpathDest(resolveCurrentSourcePath(entry), resolveCurrentSourcePath(sourcePath));
+          const queued = pending.get(index);
+          pending.delete(index);
+          const file = queued?.file ?? resolveLink(entry);
 
           if (!file) throw new Error('Linked file was not found.');
           if (seen.has(file.path)) continue;
@@ -278,15 +360,25 @@ export class PlaceDataService {
           if (format === 'md') {
             place = this.extractPlaceFromFile(file);
           } else if (format === 'gpx' || format === 'fit' || format === 'geojson' || format === 'csv') {
-            const content = await readTrackFileContent(this.app, file);
-
+            let content: string | Uint8Array;
+            let gpxCache: GpxCacheLookup | undefined;
+            if (format === 'gpx') {
+              const current = queued?.read ?? loadGpx(file);
+              queueFollowingTracks(index);
+              const result = await current;
+              if ('error' in result) throw result.error;
+              ({ content, gpxCache } = result);
+            } else {
+              content = await readTrackFileContent(this.app, file);
+            }
             if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
-            place = createMapPlaceFromProperties({ properties: { overlay_source: content }, name: file.basename, filePath: file.path });
+            place = createMapPlaceFromProperties({ gpxCache, properties: { overlay_source: content }, name: file.basename, filePath: file.path });
           } else {
             throw new Error('Linked file must be a place note, GPX, FIT, GeoJSON or coordinate CSV.');
           }
 
           if (!place) throw new Error('Linked file has no valid Location or overlay contents.');
+          hasGpx ||= format === 'gpx';
           place.metadata ??= {};
           place.metadata.sourceFile = file.path;
         } else {
@@ -305,47 +397,22 @@ export class PlaceDataService {
         errors.push({ path: errorPath, error: getErrorMessage(error) });
       }
 
-      if (progress?.onBatch && places.length && performance.now() - publishedAt >= publicationDelay) {
+      const firstGpxPreview = !published && hasGpx;
+      const previewDue = firstGpxPreview ? places.length > 1 : performance.now() - publishedAt >= publicationDelay;
+      if (progress?.onBatch && index + 1 < sources.length && places.length > published && previewDue) {
         await progress.onBatch({ places: [...places], errors: [...errors] });
         publishedAt = performance.now();
-        publicationDelay = Math.min(1000, publicationDelay * 2);
+        published = places.length;
+        publicationDelay = Math.min(1000, Math.max(hasGpx ? GPX_PREVIEW_INTERVAL_MS : 0, publicationDelay * 2));
       }
 
       if (performance.now() - yieldedAt >= 8) { await sleep(0); yieldedAt = performance.now(); }
     }
 
     if (progress?.isCanceled?.()) throw new QueryPreparationCanceled();
+    if (sources.length) progress?.onEntriesRead?.(sources.length, sources.length);
 
     return { places, errors };
-  }
-
-  private dedupePlacesByIdentity(places: MapPlace[]): MapPlace[] {
-    const deduped = new Map<string, MapPlace>();
-
-    for (const place of places) {
-      deduped.set(this.getPlaceIdentity(place), place);
-    }
-
-    return Array.from(deduped.values());
-  }
-
-  private getPlaceIdentity(place: MapPlace): string {
-    return place.id
-      ? ['id', place.id].join(':')
-      : place.filePath
-        ? ['file', place.filePath].join(':')
-        : ['coord', String(place.latitude), String(place.longitude)].join(':');
-  }
-
-  private extractFrontmatterLocation(filePath: string): Coordinate | undefined {
-    const file = this.app.vault.getFileByPath(normalizePath(filePath));
-
-    if (!file) return undefined;
-    const location: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.['Location'];
-
-    if (typeof location !== 'string') return undefined;
-
-    return parseNamedCoordinate(location) ?? undefined;
   }
 
   // A place within the radius of ANY center point is included.
@@ -355,7 +422,7 @@ export class PlaceDataService {
   //   "50mi from 41.408, -75.662"
   //   "15mi from 41.408, -75.662 or 41.573, -75.501"
   //   "80km from 41.408, -75.662 or 41.573, -75.501 or 40.986, -75.195"
-  private filterPlacesByRadius(places: MapPlace[], blockSettings: MapBlockSettings, fallbackCenter?: Coordinate): MapPlace[] {
+  private filterPlacesByRadius<T extends Coordinate>(places: T[], blockSettings: MapBlockSettings, fallbackCenter?: Coordinate): T[] {
     if (!blockSettings.radius) return places;
 
     const radiusStr = blockSettings.radius.toLowerCase();
@@ -365,9 +432,9 @@ export class PlaceDataService {
       ? radiusStr.substring(0, fromIndex).trim()
       : radiusStr.trim();
 
-    const { radiusKm } = this.parseDistanceWithUnit(distanceStr);
+    const radiusKm = parseLongDistanceAsKilometers(distanceStr, PlacesPlugin.settings.units);
 
-    if (radiusKm === null) {
+    if (radiusKm === undefined) {
       logger.warn('Invalid radius distance:', distanceStr);
 
       return places;
@@ -407,36 +474,9 @@ export class PlaceDataService {
           place.latitude, place.longitude
         );
 
-        return (distanceKm as number) <= (radiusKm as number);
+        return (distanceKm) <= (radiusKm);
       })
     );
-  }
-
-  private parseDistanceWithUnit(distanceStr: string): { distance: number; unitLabel: string; radiusKm: Kilometers | null } {
-    const match = distanceStr.match(/^([\d.]+)\s*(mi|miles?|km|kilometers?|m|meters?|ft|feet)?$/i);
-
-    if (!match) {
-      return { distance: 0, unitLabel: '', radiusKm: null };
-    }
-
-    const distance = parseFloat(match[1]);
-
-    if (isNaN(distance) || distance <= 0) {
-      return { distance: 0, unitLabel: '', radiusKm: null };
-    }
-
-    const unit = (match[2] || '').toLowerCase();
-    const canonicalUnit = UNIT_ALIASES[unit];
-    const conversion = canonicalUnit ? UNIT_CONVERSIONS[canonicalUnit] : undefined;
-
-    if (conversion) {
-      return { distance, unitLabel: conversion.label, radiusKm: conversion.toKm(distance) };
-    }
-
-    const units = PlacesPlugin.settings.units;
-    const defaultConversion = UNIT_CONVERSIONS[units === 'imperial' ? 'miles' : 'km'];
-
-    return { distance, unitLabel: defaultConversion.label, radiusKm: defaultConversion.toKm(distance) };
   }
 
   async extractFromDataviewQuery(query: string, sourcePath: string): Promise<MapPlace[]> {
@@ -565,7 +605,7 @@ export class PlaceDataService {
           name: getFileNameWithoutExtension(filePath, 'Unknown', /\.md$/i),
           filePath,
           tags: normalizeFrontmatterTags(frontmatter['tags']),
-          metadata: compactOverlayBlobs({ ...frontmatter, sourceFile: filePath }),
+          metadata: { ...frontmatter, sourceFile: filePath },
         });
 
         if (!place) continue;
@@ -592,7 +632,7 @@ export class PlaceDataService {
           latitude: waypoint.lat,
           longitude: waypoint.lon,
           name: waypoint.name,
-          icon: resolveWaypointIcon(waypoint) ?? DEFAULT_MARKER_ICON,
+          icon: resolveWaypointIcon(waypoint) ?? resolveMarkerIcon(),
           filePath: filePath
         };
 
@@ -623,7 +663,6 @@ export class PlaceDataService {
         properties: frontmatter,
         name: noteTitle,
         filePath,
-        metadata: compactOverlayBlobs({ ...frontmatter }),
       });
     } catch (error) {
       logger.error('Error extracting place from frontmatter:', error);
@@ -633,23 +672,16 @@ export class PlaceDataService {
   }
 
   private extractPlaceFromFile(file: TFile): MapPlace | null {
-    try {
-      const fileCache = this.app.metadataCache.getFileCache(file);
-      const frontmatter = fileCache?.frontmatter;
+    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
 
-      if (!frontmatter) return null;
+    if (!frontmatter) return null;
 
-      return this.extractPlaceFromFrontmatter(frontmatter, file.path);
-    } catch (error) {
-      logger.error('Error extracting place from file:', error);
-
-      return null;
-    }
+    return this.extractPlaceFromFrontmatter(frontmatter, file.path);
   }
 
-  async getFilesFromQuerySettings(settings: { dataview?: string; query?: string }, sourcePath: string): Promise<TFile[]> {
+  async getFilesFromQuerySettings(settings: { dataview?: string; query?: string }, sourcePath: string, parameterScope?: ParameterScope): Promise<TFile[]> {
     if (settings.query) {
-      return await this.getFilesFromVaultQuery(settings.query, sourcePath);
+      return await this.getFilesFromVaultQuery(settings.query, sourcePath, parameterScope);
     } else if (settings.dataview) {
       return await this.getFilesFromDataviewQuery(settings.dataview, sourcePath);
     }
@@ -703,9 +735,9 @@ export class PlaceDataService {
   }
 
   // `sourcePath` resolves placeholders like {this.outgoingLinks} against that note.
-  async getFilesFromVaultQuery(query: string, sourcePath?: string): Promise<TFile[]> {
+  async getFilesFromVaultQuery(query: string, sourcePath?: string, parameterScope?: ParameterScope): Promise<TFile[]> {
     try {
-      const results = await this.vaultQueryService.executeQuery(query, sourcePath);
+      const results = await this.vaultQueryService.executeQuery(query, sourcePath, parameterScope);
 
       if (!results || results.length === 0) {
         return [];
@@ -713,13 +745,15 @@ export class PlaceDataService {
 
       const files: TFile[] = [];
 
-      for (const row of results as Array<{ path?: string }>) {
-        if (!row.path) {
+      for (const row of results) {
+        const path = isRecord(row) ? row.path : undefined;
+
+        if (typeof path !== 'string' || !path) {
           vaultQueryLogger.warn('Skipping row: missing required "path" column');
           continue;
         }
 
-        const file = this.app.vault.getFileByPath(normalizePath(row.path));
+        const file = this.app.vault.getFileByPath(normalizePath(path));
 
         if (file) {
           files.push(file);
@@ -772,7 +806,7 @@ export class PlaceDataService {
 
       const timeout = window.setTimeout(() => resolveOnce(Boolean(dataview.index?.initialized), 'timeout'), DATAVIEW_INDEX_WAIT_MS);
 
-      refreshRef = (this.app.workspace as unknown as DataviewWorkspaceEvents).on('dataview:refresh-views', () => {
+      refreshRef = this.app.workspace.on('dataview:refresh-views', () => {
         if (dataview.index?.initialized) resolveOnce(true, 'dataview:refresh-views');
       });
     });

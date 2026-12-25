@@ -1,47 +1,65 @@
 import { scanYamlStructure, type YamlLine, type YamlScope } from "places-shared/settings";
-import type { EditorState } from "@codemirror/state";
+import { StateField, type EditorState, type Text } from '@codemirror/state';
+import { fenceMarker, pairFences, isPlacesCodeBlock, type FenceMarker } from 'places/core';
 
 export interface PlacesFence {
   language: string;
   startLine: number;
   endLine: number;
+  closed: boolean;
+  prefix: string;
 }
 
-export function isPlacesCodeBlock(language: string): boolean {
-  return language === "places" || language.startsWith("places-");
+function indexFences(doc: Text, markers = new Map<number, FenceMarker>(), first = 1, last = doc.lines) {
+  for (let line = first; line <= last; line++) {
+    const marker = fenceMarker(doc.line(line).text);
+
+    if (marker) markers.set(line - 1, marker);
+  }
+
+  return markers;
 }
+
+export const placesFenceIndex = StateField.define<Map<number, FenceMarker>>({
+  create: state => indexFences(state.doc),
+  update(previous, transaction) {
+    if (!transaction.docChanged) return previous;
+    const before = transaction.startState.doc;
+    const after = transaction.newDoc;
+    const markers = new Map<number, FenceMarker>();
+
+    for (const [index, marker] of previous) {
+      const pos = transaction.changes.mapPos(before.line(index + 1).from, 1);
+
+      markers.set(after.lineAt(pos).number - 1, marker);
+    }
+    transaction.changes.iterChangedRanges((_a, _b, from, to) => {
+      const first = after.lineAt(from).number;
+      const last = after.lineAt(to).number;
+
+      for (let line = first; line <= last; line++) markers.delete(line - 1);
+      indexFences(after, markers, first, last);
+    });
+
+    return new Map([...markers].sort(([a], [b]) => a - b));
+  },
+});
 
 export function getYamlEmptyKey(trimmedLine: string): string | null {
   return trimmedLine.match(/^([A-Za-z][\w.-]*)\s*:\s*(?:#.*)?$/u)?.[1] ?? null;
 }
 
 export function getPlacesFenceAtLine(state: EditorState, lineNumber: number): PlacesFence | null {
-  const doc = state.doc;
+  const markers = state.field(placesFenceIndex, false) ?? indexFences(state.doc);
 
-  for (let startLine = lineNumber; startLine >= 1; startLine--) {
-    const line = doc.line(startLine).text.trim();
+  for (const fence of pairFences(markers, state.doc.lines)) {
+    if (lineNumber <= fence.start + 1) break;
+    if (lineNumber > fence.end || !isPlacesCodeBlock(fence.language)) continue;
 
-    if (!line.startsWith("```")) {
-      continue;
-    }
-
-    if (startLine === lineNumber) {
-      return null;
-    }
-
-    const language = line.slice(3).trim().split(/\s+/u)[0] ?? "";
-
-    if (!isPlacesCodeBlock(language)) {
-      return null;
-    }
-
-    for (let endLine = startLine + 1; endLine <= doc.lines; endLine++) {
-      if (doc.line(endLine).text.trim().startsWith("```")) {
-        return endLine >= lineNumber ? { language, startLine, endLine } : null;
-      }
-    }
-
-    return { language, startLine, endLine: doc.lines };
+    return {
+      language: fence.language, startLine: fence.start + 1, endLine: Math.min(fence.end + 1, state.doc.lines),
+      closed: fence.end < state.doc.lines, prefix: fence.prefix,
+    };
   }
 
   return null;
@@ -75,9 +93,13 @@ export function getPlacesYamlLine(state: EditorState, fence: PlacesFence, lineNu
   let lines = blocks.get(fence.startLine);
 
   if (!lines) {
-    const last = state.doc.line(fence.endLine).text.trim().startsWith("```") ? fence.endLine - 1 : fence.endLine;
+    const last = fence.closed ? fence.endLine - 1 : fence.endLine;
 
-    lines = scanYamlStructure(Array.from({ length: last - fence.startLine }, (_, index) => state.doc.line(fence.startLine + index + 1).text));
+    lines = scanYamlStructure(Array.from({ length: last - fence.startLine }, (_, index) => {
+      const text = state.doc.line(fence.startLine + index + 1).text;
+
+      return text.startsWith(fence.prefix) ? ' '.repeat(fence.prefix.length) + text.slice(fence.prefix.length) : text;
+    }));
     blocks.set(fence.startLine, lines);
   }
 

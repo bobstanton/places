@@ -3,12 +3,11 @@ id: overlay-help
 title: Places Overlays and Tracks Help
 ---
 
-# Places Overlays and Tracks Help
+# Places overlays and tracks help
 
-## Basic Usage
+## Basic usage
 
 ~~~places
-mapProvider: leaflet
 overlays:
   - path: 02 - Overlays/scranton-neighborhoods.geojson
 height: 600px
@@ -17,38 +16,38 @@ dataview: FROM "Scranton" WHERE location
 
 ## Settings
 
-| Setting               | Description                                                                                                                       | Examples                                                                                                     |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| path                  | Geodata file (`.geojson`, `.gpx`, `.fit`, `.csv`), track note, or image file, as a note path or URL                               | 02 - Overlays/scranton-neighborhoods.geojson                                                                 |
-| labelTemplate         | Label template resolved against overlay features                                                                                  | {this.name}                                                                                                  |
-| waypointLabelTemplate | Label template for GPX `<wpt>` markers (defaults to the name; empty hides)                                                        | Stop: {this.name}                                                                                            |
-| popup                 | Popup body sections for a clicked feature; a vector tile overlay's features answer clicks only with one                           | `content:`<br>`  - renderer: knap`<br>`    options:`<br>`      templateFile: Places Templates/Popup.knap.md` |
-| hoverStyle            | Style overrides applied to the feature under the pointer (MapLibre providers); same keys as `style`                               |                                                                                                              |
-| minZoom               | Minimum map zoom where the overlay is visible                                                                                     | 9                                                                                                            |
-| maxZoom               | Maximum map zoom where the overlay is visible                                                                                     | 12                                                                                                           |
-| bounds                | Marks the entry as an image overlay; axis-aligned georeference as swLat,swLng,neLat,neLng                                         | 41.408,-75.663,41.409,-75.662                                                                                |
-| corners               | Marks the entry as an image overlay; four-corner georeference (rotated/skewed) as nwLat,nwLng,neLat,neLng,seLat,seLng,swLat,swLng | 41.409,-75.663,41.409,-75.662,41.408,-75.662,41.408,-75.663                                                  |
-| opacity               | Image entries: image opacity, 0-1                                                                                                 | 0.8                                                                                                          |
-| visible               | Renders the entry when true (default); false skips it                                                                             | {parameter.showTrails}                                                                                       |
-| preset                | A vector tileset an installed extension supplies, in place of `tiles` or `url`                                                    | mapillary                                                                                                    |
+| Setting               | Description                                                                                                                       | Examples                                                                                                                               |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| path                  | Geodata file (`.geojson`, `.gpx`, `.fit`, `.csv`), track note, or image file, as a note path or URL                               | 02 - Overlays/scranton-neighborhoods.geojson                                                                                           |
+| labelTemplate         | Label template resolved against overlay features                                                                                  | {this.name}                                                                                                                            |
+| waypointLabelTemplate | Text beside GPX waypoints                                                                                                         | `'Stop: {this.name}'`<br>`""` - hide labels                                                                                            |
+| popup                 | Popup body sections for a clicked feature; a vector tile overlay's features answer clicks only with one                           | `popup:`<br>`  content:`<br>`    - renderer: knap`<br>`      options:`<br>`        templateFile: 99 - Templates/Place Details.knap.md` |
+| hoverStyle            | Style overrides for the feature under the pointer. Uses the same keys as `style`                                                  |                                                                                                                                        |
+| minZoom               | Minimum map zoom where the overlay is visible                                                                                     | 9                                                                                                                                      |
+| maxZoom               | Maximum map zoom where the overlay is visible                                                                                     | 12                                                                                                                                     |
+| bounds                | West, south, east, north (longitude first)                                                                                        | -75.663,41.408,-75.662,41.409                                                                                                          |
+| corners               | Marks the entry as an image overlay; four-corner georeference (rotated/skewed) as nwLat,nwLng,neLat,neLng,seLat,seLng,swLat,swLng | 41.409,-75.663,41.409,-75.662,41.408,-75.662,41.408,-75.663                                                                            |
+| opacity               | Image entries: image opacity, 0-1                                                                                                 | 0.8                                                                                                                                    |
+| visible               | Whether to draw this entry                                                                                                        | **true** - draw, `false` - skip<br>{parameter.showTrails}                                                                              |
+| preset                | An overlay an installed extension supplies, in place of `tiles`, `url`, or `path`                                                 | {{dynamic:overlayPresetNames}}                                                                                                         |
+| parameters            | Selections for the named preset. See its provider help for accepted keys and values                                               | `parameters:`<br>`  period: 24h`                                                                                                       |
+| cache                 | Cache lifetime for a preset with parameters                                                                                       | **true** - use the default lifetime<br>`false` - bypass the cache<br>`1h` - one hour                                                   |
 
 Vector tile entries take `tiles` or a TileJSON `url`, plus `sourceLayer` (or `sourceLayers`), `layerType`, `filter`, `bounds`, and the style, label, and icon fields. 
 
-### Multiple Overlays
+### Multiple overlays
 
 ~~~places
-mapProvider: leaflet
 overlays:
   - path: 02 - Overlays/scranton-neighborhoods.geojson
   - path: https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_week.geojson
 ~~~
 
-### Zoom-Specific Overlays
+### Zoom-specific overlays
 
 Add `minZoom` and `maxZoom` options after the overlay path to swap datasets as the map zoom changes.
 
 ~~~places
-mapProvider: leaflet
 overlays:
   - path: https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_week.geojson
     maxZoom: 8
@@ -56,18 +55,17 @@ overlays:
     minZoom: 9
 ~~~
 
-### Interactive Overlay Visibility
+### Interactive overlay visibility
 
 `visible:` takes `{parameter.*}` placeholders: query parameter controls show and hide overlays. See the "Parameters in other settings" section of `places-queryparameters-help` for the toggle-per-overlay and multiselect examples.
 
-### Overlay Label Templates
+### Overlay label templates
 
 Add `labelTemplate` after a geodata overlay path to draw labels from feature properties.
 
 The template belongs to that overlay only. `{this.propertyName}` reads simple names; anything with spaces or punctuation needs bracket access, as in `{this['district name']}`.
 
 ~~~places
-mapProvider: openfreemap
 overlays:
   - path: 02 - Overlays/scranton-neighborhoods.geojson
     labelTemplate: "{this.Name}"
@@ -102,7 +100,7 @@ overlays:
 If the same overlay also has `labelTemplate`, GPX waypoints use `waypointLabelTemplate` while the
 general template applies to its other features.
 
-### Waypoint Icons
+### Waypoint icons
 
 Places settings includes **Waypoint icons**. Each line maps an exact waypoint name, symbol, or type to an emoji, ignoring capitalization and surrounding whitespace:
 
@@ -112,9 +110,9 @@ Trailhead => 🥾
 Waterfall => 🌊
 ~~~
 
-These mappings are included by default. Add `name:`, `sym:`, or `type:` before a value to match just that field, such as `sym: Overlook => 👀`. Symbol mappings take priority, followed by a literal symbol emoji, type mappings, and name mappings. Later mappings for the same field and value replace earlier ones.
+Prefix a mapping with `name:`, `sym:` or `type:` to restrict the match. Priority is symbol mapping, literal symbol emoji, type mapping, then name mapping. Later mappings replace earlier ones for the same field and value.
 
-### Popup Content
+### Popup content
 
 Use `popup.content` to choose and order the body sections:
 
@@ -123,14 +121,14 @@ popup:
   content:
     - renderer: knap
       options:
-        templateFile: Places Templates/Popup.knap.md
+        templateFile: 99 - Templates/Place Details.knap.md
     - note
     - renderer: environment.weather-summary
 ~~~
 
-`renderer: knap` renders an external Markdown template with the clicked place or feature data. `note` renders the note body without embedded maps. Interactive renderers include the built-in `image.preview` for photo rows from `image_files`, and those supplied by installed extensions. Omit `popup` to display the note body. Use `content: none` to show only the popup header.
+Popups default to the note body without embedded maps (`note`). Use `renderer: knap` for an external Markdown template, `image.preview` for `image_files` photos or an installed extension renderer. Set `content: none` for the header alone.
 
-Notes and query results can override this block content using individual properties or columns such as `popup.content.renderer`, `popup.content.options.templateFile`, or `popup.content: none`. Query columns take precedence over note properties, then the block. See `places-style-help` for their syntax and the full inventory.
+Query columns override note properties, then block settings. See `places-style-help` for dotted names such as `popup.content.renderer` and `popup.content.options.templateFile`.
 
 ### Knap popup templates
 
@@ -141,10 +139,10 @@ popup:
   content:
     - renderer: knap
       options:
-        templateFile: Places Templates/Popup.knap.md
+        templateFile: 99 - Templates/Place Details.knap.md
 ~~~
 
-Save the template in `Places Templates/Popup.knap.md`:
+A popup template can use the clicked place's name, address, and tags:
 
 ~~~markdown
 ### {{ name | escape_md }}
@@ -177,11 +175,11 @@ Place-marker popups pass the following variables to the template. Query-backed m
 
 Built-in variables in the table take precedence over metadata and query fields with the same name. For other exact-name conflicts, metadata takes precedence over query columns. `frontmatter` and `row` retain the original values.
 
-Aliases include lowercase keys and lowercase keys with spaces replaced by underscores: `Last Visited` adds `last visited` and `last_visited`. Lowercase keys and keys containing underscores or hyphens also receive a title-case alias: `rating_value` adds `Rating Value`. Aliases fill unused names, with query aliases added first.
+`Last Visited` adds aliases `last visited` and `last_visited`. Lowercase, underscored or hyphenated keys also gain title-case aliases, such as `Rating Value` for `rating_value`. Query aliases fill unused names first.
 
 #### Overlay-feature data
 
-Overlay-feature popups pass a different set of variables. Property names retain their original spelling without the place-marker aliases. `properties`, `geometry`, `feature`, and `source` take precedence over properties with those names. A supplied feature index takes precedence over a property named `index`.
+Overlay properties retain their spelling without aliases. Reserved variables `properties`, `geometry`, `feature`, `source` and a supplied `index` take precedence over same-named properties.
 
 | Variable               | Value supplied                                                                                                      |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -194,7 +192,7 @@ Overlay-feature popups pass a different set of variables. Property names retain 
 | `role`                 | Feature property when present; otherwise `waypoint` for a GPX waypoint, or empty.                                   |
 | `role_label`           | Feature property when present; otherwise empty. Generated route endpoints supply labels such as `Start` and `End`.  |
 
-Missing values render as empty text. Invalid templates restore the normal popup content. Links and embeds resolve from the popup's Markdown source path. Knap renders the popup body; actions and interactive renderers remain separate sections. Regex searches in Knap filters are disabled.
+Missing values display as empty text. Invalid templates restore the default body. Links and embeds resolve from the popup's Markdown source path. Actions and interactive renderers stay separate. Knap filters cannot use regex searches.
 
 Installed popup renderers:
 
@@ -225,13 +223,12 @@ Omit a geodata overlay's `popup` to keep its existing feature details. A `note` 
 ### External GeoJSON URLs
 
 ~~~places
-mapProvider: leaflet
 overlays:
   - path: https://data.cityofnewyork.us/api/geospatial/arq3-7z49?method=export&format=GeoJSON
 height: 500px
 ~~~
 
-## GeoJSON Styling Properties
+## GeoJSON styling properties
 
 Places reads the following styling properties from each GeoJSON feature:
 
@@ -249,9 +246,9 @@ Places reads the following styling properties from each GeoJSON feature:
 
 MapLibre uses the first line's dash pattern for an entire track or GeoJSON overlay. Use separate overlays for different dash patterns. In GeoJSON, dash lengths are in pixels; overlay `style.dashArray` uses multiples of line width.
 
-### Example: Styled LineString
+### Example: styled LineString
 
-```json
+~~~json
 {
   "type": "Feature",
   "geometry": {
@@ -265,11 +262,11 @@ MapLibre uses the first line's dash pattern for an entire track or GeoJSON overl
     "stroke-dasharray": "10,5"
   }
 }
-```
+~~~
 
-### Example: Styled Polygon with Fill
+### Example: styled Polygon with fill
 
-```json
+~~~json
 {
   "type": "Feature",
   "geometry": {
@@ -287,19 +284,19 @@ MapLibre uses the first line's dash pattern for an entire track or GeoJSON overl
     "fill-opacity": 0.4
   }
 }
-```
+~~~
 
-### Example: Complete Styled File
+### Example: complete styled file
 
 Save as a .geojson file in the vault:
 
-```json
+~~~json
 {
   "type": "FeatureCollection",
   "features": [
     {
       "type": "Feature",
-      "geometry": { "type": "LineString", "coordinates": [...] },
+      "geometry": { "type": "LineString", "coordinates": [ [-75.662, 41.408], [-75.661, 41.409] ] },
       "properties": {
         "name": "Morning Run",
         "stroke": "#e63946",
@@ -309,7 +306,7 @@ Save as a .geojson file in the vault:
     },
     {
       "type": "Feature",
-      "geometry": { "type": "Polygon", "coordinates": [[...]] },
+      "geometry": { "type": "Polygon", "coordinates": [ [ [-75.662, 41.408], [-75.660, 41.408], [-75.660, 41.410], [-75.662, 41.408] ] ] },
       "properties": {
         "name": "Park Boundary",
         "stroke": "#2a9d8f",
@@ -320,35 +317,33 @@ Save as a .geojson file in the vault:
     }
   ]
 }
-```
+~~~
 
 - Exported heatmap analysis files include styling automatically
 
-## Image Overlays
+## Image overlays
 
 An `overlays:` entry with `bounds` or `corners` places a georeferenced image on the map.
 
-### Axis-Aligned Rectangle (4 coordinates)
+### Axis-aligned rectangle (4 coordinates)
 
-`bounds` uses `swLat,swLng,neLat,neLng`.
+`bounds` uses `west,south,east,north` (longitude first).
 
 ~~~places
-mapProvider: leaflet
 overlays:
   - path: 02 - Overlays/scranton-1889-usgs-topo.jpg
-    bounds: 41.25,-75.75,41.5,-75.5
+    bounds: -75.75,41.25,-75.5,41.5
     style:
       opacity: 0.8
 ~~~
 
-### Rotated/Skewed Image (8 coordinates)
+### Rotated/skewed image (8 coordinates)
 
-MapLibre/Mapbox only. `corners` uses `nwLat,nwLng,neLat,neLng,seLat,seLng,swLat,swLng`.
+Needs a map provider that places images by corners: {{dynamic:mapCapability:imageCorners}}. `corners` uses `nwLat,nwLng,neLat,neLng,seLat,seLng,swLat,swLng`.
 
 Corners specified clockwise from northwest.
 
 ~~~places
-mapProvider: mapbox
 overlays:
   - path: 02 - Overlays/scranton-1889-usgs-topo.jpg
     corners: 41.5,-75.75,41.5,-75.5,41.25,-75.5,41.25,-75.75
@@ -358,16 +353,54 @@ overlays:
 
 Paths may be vault-relative, external URLs (http/https), or data URLs. Set an optional 0-1 opacity under a nested `style:` node.
 
-## Vector Tile Overlays
+## Offline maps
 
-Vector tile entries draw Mapbox Vector Tile (MVT) sources. Each entry needs a tile URL template, a TileJSON `url`, or a `path` to a `.pmtiles` archive in the vault (`tileJson: true` marks a `tiles` address as a TileJSON document when it does not end in `.json`), plus `sourceLayer` (or `sourceLayers`); `layerType` selects the rendering. Vector overlays render only on a MapLibre-based map provider, not Leaflet.
+Use a vault archive as the background with a provider that supports local PMTiles. The background loads from the vault. Online overlays and other services still require their own connections.
+
+~~~places
+basemap: Maps/World.pmtiles
+~~~
+
+Choose **Basemap** in the archive viewer to use the archive without an online background. Choose **Overlay** to see it over the provider map. The viewer remembers this choice on this device. Copied blocks use `basemap: none` with an overlay when layer selection or raster settings need to be preserved.
+
+Raster archives supply the background images. Vector archives have basic polygon, line and point styling. For a custom background, add `style: Maps/World.json`. Use a version 8 style document with one matching source. Places connects that source to the archive and ignores its original address. Use relative vault paths for glyphs and sprites, stored beside the style or in its subfolders. Remote asset addresses are rejected.
+
+A vector overlay can use its own JSON document. Set `style` on the overlay instead of specifying individual layers. Define the filters, source layers, layer order, paint and layout in the document. Overlay styles share the map's fonts and sprites and must omit background layers and asset declarations.
+
+~~~places
+overlays:
+  - path: Maps/World.pmtiles
+    style: Maps/Countries.json
+~~~
+
+## Vector tile overlays
+
+For ordinary vector tiles, specify a tile URL template or TileJSON `url` and choose `sourceLayer` or `sourceLayers`. Set `tileJson: true` for TileJSON `tiles` addresses without a `.json` suffix. Supported providers include {{dynamic:mapCapability:vectorTileOverlays}}.
+
+Open a `.pmtiles` file in the vault to preview its map. Expand **Archive details** to see bounds, zoom levels, physical source layers and attribution. Use the copy icon beside a source layer to copy its name. **Layers** appears for multiple datasets. Toggle individual datasets or **All layers** without moving the map. **Copy map block** includes the visible datasets and current map position.
+
+For image archives, choose **Raster** or **Hillshade**, adjust tile size and opacity, and choose the elevation encoding for hillshade. Copying the map block includes these settings. Check the archive publisher's documentation for the elevation encoding. The viewer reads one image if tile dimensions are missing from metadata.
+
+Choose **Show archive data**. Available sections depend on the archive.
+
+- **Metadata** and **Header** show the archive settings. In v3 archives, edit metadata or change `centerLat`, `centerLon` and `centerZoom`. Select **Save** or press Ctrl+S (Cmd+S on macOS).
+- **Layers** lists the layers in one MVT or MLT tile. **Features** shows one layer at a time in tile coordinates.
+- **Images** previews individual raster tiles.
+- **Tiles** lists tile addresses, offsets and sizes. Enter `z/x/y` to inspect one tile.
+
+Select **Copy or export** on a map. Choose **Save as PMTiles** for points, tracks and areas. Export all loaded features or clip them to the current map bounds. Turn on **Save to vault** to choose a vault path.
+
+By default, exports store points in `places`, lines in `tracks` and polygons in `areas`. **Group points by** creates up to 64 point layers from a field such as category. Missing values go in `places`. The grouping field is included in the archive. Dense layers can span several physical parts that appear together in **Layers**.
+
+**Additional fields** preserves selected text, numbers and booleans from query results or feature properties. Review the fields before sharing an archive. Track links and image thumbnails are optional. PMTiles uses tiled geometry, so keep the original data for editing.
+
+**Line color** uses saved samples. Set `colorField` to `stroke-none`, `stroke-grade`, `stroke-elevation`, `stroke-speed` or `stroke-pace`. A linked track selects a chart point in the same note and channel. The chart requires the original track. Viewport queries export only loaded results. Exports exclude tile overlays and basemaps.
 
 ### Basic usage
 
 A vector overlay is visible only where the tileset has features at the current zoom. With no places to frame the map, `initialCenter` and `initialZoom` position it over that data:
 
 ~~~places
-mapProvider: openfreemap
 initialCenter: 41.408, -75.662
 initialZoom: 13
 overlays:
@@ -386,10 +419,16 @@ overlays:
 
 ### Local archives
 
-Set `path` to the `.pmtiles` archive's vault path. Source layers and zoom range are read from the archive.
+Set `path` to the archive's vault path. A path alone displays all datasets with automatic styling. A remote archive uses `url` and requires a server that supports byte ranges.
 
 ~~~places
-mapProvider: openfreemap
+overlays:
+  - path: Maps/parks.pmtiles
+~~~
+
+Use `sourceLayer` for one dataset or `sourceLayers` for several. If the archive has multiple datasets, select the intended layers when applying a style or filter. A single dataset is selected automatically. In the following example, the archive contains several datasets and the map only shows roads.
+
+~~~places
 initialCenter: 41.408, -75.662
 initialZoom: 13
 overlays:
@@ -401,12 +440,35 @@ overlays:
       width: 2
 ~~~
 
-Use `sourceLayers` when several source layers should share one style; it renders one MapLibre layer per source layer:
+Raster archives display as images automatically. To adjust transparency, use `style.opacity`. Use `tileSize: 512` for 512-pixel imagery when the archive omits its tile size. Use hillshade only with elevation tiles. Set `encoding` to `terrarium` or `mapbox` to match the elevation data when the archive omits its encoding.
 
 ~~~places
-mapProvider: openfreemap
 overlays:
-  - url: https://api.maptiler.com/tiles/v3/tiles.json?key=YOUR_KEY
+  - path: Maps/Aerial.pmtiles
+    layerType: raster
+    style:
+      opacity: 0.7
+  - path: Maps/Elevation.pmtiles
+    layerType: hillshade
+    encoding: terrarium
+~~~
+
+Use `layerType: heatmap` for point density. Use `fill` for polygons or `fill-extrusion` for buildings, with `heightField` naming a height in meters. The default height field is `height`.
+
+~~~places
+overlays:
+  - path: Maps/parks.pmtiles
+    sourceLayer: campsites
+    layerType: heatmap
+    style:
+      circleRadius: 24
+~~~
+
+Use `sourceLayers` to share a style across several source layers.
+
+~~~places
+overlays:
+  - url: https://tiles.openfreemap.org/planet
     sourceLayers:
       - transportation
       - waterway
@@ -418,19 +480,20 @@ overlays:
 
 ### Finding the layers in a tileset
 
-A vector tileset's source layer names, and the properties available to filter on, are not guessable. When an entry has a TileJSON `url:`, Places reads the tileset's `vector_layers` and completes both: `sourceLayer:` offers the tileset's own layers (with their field count and zoom range), and `filter:` offers that layer's property names with the type each is declared as. Turn on `debug: true` to see the same list for every tileset in the block, alongside the properties of whatever feature is clicked.
+TileJSON `vector_layers` supplies `sourceLayer` suggestions with field counts and zoom ranges, plus `filter` suggestions with property types. Use `debug: true` to inspect layers and clicked feature properties.
 
-Not every tileset declares `vector_layers`, an optional part of TileJSON, and a raw `tiles:` template has no metadata at all. Completion falls back to a format hint in that case.
+Without `vector_layers`, completion shows a format hint.
 
-A TileJSON `url:` carries the tileset's zoom range and attribution: tiles beyond the tileset's maximum zoom overzoom instead of failing, and versioned tile paths resolve automatically. A raw `tiles:` template carries neither. `layerType` accepts `line` (default), `fill`, `circle`, and `symbol`. Put paint and sizing options under `style:`: `color`, `opacity`, `width`, `dashArray`, `fillColor`, `fillOpacity`, `circleRadius`, `strokeColor`, `strokeWidth`, `strokeOpacity`, and the text/icon sizing and color options. `dashArray` takes comma-separated dash and gap lengths in multiples of line width. For example, `width: 3` with `dashArray: "2,5"` draws 6-pixel dashes and 15-pixel gaps. Use exactly one of `sourceLayer` or `sourceLayers`.
+TileJSON `url` supplies zoom limits, attribution and versioned tile paths. Above maximum zoom, Places enlarges the last available tiles. Raw `tiles` templates omit this metadata.
+
+Vector features support `line`, `fill`, `circle`, `symbol`, `heatmap` and `fill-extrusion`. Ordinary tile templates default to `line`. Under `style`, set `color`, `opacity`, `width`, `dashArray`, `fillColor`, `fillOpacity`, `circleRadius`, `strokeColor`, `strokeWidth`, `strokeOpacity` and text or icon options. `dashArray` alternates dash and gap lengths in line widths. With `width: 3`, `dashArray: "2,5"` gives 6-pixel dashes and 15-pixel gaps.
 
 ### Zoom-scaled styling
 
-`width`, `opacity`, and `textSize` accept a zoom curve of `@z` stops (the same syntax as marker styling and terrain exaggeration), interpolating linearly between stops and clamping outside the range. Index contours that widen with zoom:
+`width`, `opacity` and `textSize` interpolate linearly between `@z` stops and clamp outside the range.
 
 ~~~places
-mapProvider: openfreemap
-initialCenter: 41.383, -75.633
+initialCenter: 41.408, -75.662
 initialZoom: 12
 overlays:
   - url: https://tiles.openstreetmap.us/vector/contours-feet.json
@@ -444,22 +507,23 @@ overlays:
 
 ### Filtering features
 
-`filter` renders only matching features. One source layer can drive several styled overlays. A YAML array is a MapLibre filter expression, applied to the layer unchanged. A string is a shorthand: it compares a feature property to a literal (`==`, `!=`, `>`, `<`, `>=`, `<=`), joins clauses with `AND`, and treats a bare property name as a has-property test.
+`filter` accepts a MapLibre expression as a YAML array or a string of comparisons joined by `AND`. Compare properties to literals with `==`, `!=`, `>`, `<`, `>=` or `<=`. A bare name tests whether the property exists. Several overlays can filter the same layer.
 
 ~~~places
-mapProvider: mapbox
+initialCenter: 41.408, -75.662
+initialZoom: 12
 overlays:
-  - tiles: https://api.mapbox.com/v4/mapbox.mapbox-terrain-v2/{z}/{x}/{y}.mvt?access_token=TOKEN
-    sourceLayer: contour
+  - url: https://tiles.openstreetmap.us/vector/contours-feet.json
+    sourceLayer: contours
     layerType: line
-    filter: index == 1
+    filter: idx == 1
     style:
       color: "#a06a3a"
       width: 1.4
-  - tiles: https://api.mapbox.com/v4/mapbox.mapbox-terrain-v2/{z}/{x}/{y}.mvt?access_token=TOKEN
-    sourceLayer: contour
+  - url: https://tiles.openstreetmap.us/vector/contours-feet.json
+    sourceLayer: contours
     layerType: line
-    filter: index != 1 AND ele >= 500
+    filter: idx != 1 AND ele >= 1500
     style:
       color: "#c8a878"
       width: 0.6
@@ -468,7 +532,6 @@ overlays:
 A MapLibre filter expression supports operators the shorthand omits, including `in`, `any`, `!`, and `within` (which matches point and line features). An array value is passed to the layer unchanged, and MapLibre reports an invalid expression below the map.
 
 ~~~places
-mapProvider: openfreemap
 initialCenter: 41.408, -75.662
 initialZoom: 13
 overlays:
@@ -486,12 +549,13 @@ overlays:
 `layerType: symbol` labels features with `textField` (a feature property). Labels follow line geometry by default (`symbolPlacement: line`), which suits contours. Style with `textSize`, `textColor`, `textHaloColor`, and `textHaloWidth`.
 
 ~~~places
-mapProvider: mapbox
+initialCenter: 41.408, -75.662
+initialZoom: 12
 overlays:
-  - tiles: https://api.mapbox.com/v4/mapbox.mapbox-terrain-v2/{z}/{x}/{y}.mvt?access_token=TOKEN
-    sourceLayer: contour
+  - url: https://tiles.openstreetmap.us/vector/contours-feet.json
+    sourceLayer: contours
     layerType: symbol
-    filter: index == 1
+    filter: idx == 1
     textField: ele
     style:
       textSize: 11
@@ -504,11 +568,12 @@ Symbol labels require the map style to provide fonts (glyphs); most vector style
 
 ### Icons (symbol layers)
 
-`icon` renders a sprite image at each symbol feature; `iconSize` under `style` scales it (1 is the sprite's own size). A bare name references an image in the base style's own sprite; `sprite` registers an external sprite sheet (its base URL, without the `.json` or `.png` suffix) and resolves `icon` against it. `style.iconSize` scales the icon. `icon` and `textField` combine on one entry; a symbol entry requires at least one of them. External sprites require a MapLibre GL engine; the mapbox provider renders such an entry without the icon.
+Use `iconField: icon` to draw the emoji stored in each feature's `icon` property. Add `textField: name` to show names beside the icons where space permits. The archive must contain the selected property.
+
+Symbols require `textField`, `iconField` or `icon`. Combine `icon` and `textField` for labeled icons. `style.iconSize` scales the sprite from its original size (`1`). Bare icon names use the basemap sprite. For external sprites, set `sprite` to the base URL without `.json` or `.png`. Supported providers: {{dynamic:mapCapability:externalSprites}}. Others omit the external icon.
 
 ~~~places
-mapProvider: openfreemap
-initialCenter: 41.383, -75.633
+initialCenter: 41.408, -75.662
 initialZoom: 13
 overlays:
   - url: https://tiles.openstreetmap.us/vector/trails.json
@@ -521,20 +586,20 @@ overlays:
 
 ### Overlay presets
 
-An installed extension can supply a vector tileset by name. The entry needs no `tiles` or `url`, and any access token stays in that extension's settings rather than in the note:
+Set `preset` to the name supplied by an installed extension. Put the preset's search area, time, or product selection under `parameters`. Keep `visible`, `minZoom`, `maxZoom`, `style`, and `popup` on the overlay entry. Presets with a `parameters` mapping also accept `cache` on the entry.
 
 ~~~places
 overlays:
-  - preset: mapillary
+  - preset: <preset name>
 ~~~
 
-`sourceLayers` draws only some of the preset's layers, and `minZoom`, `maxZoom`, `filter`, `style`, and `popup` replace the preset's own:
+For a vector tileset, use `sourceLayers` to select layers and `filter` to select features. Set `style` to override individual paint settings.
 
 ~~~places
 overlays:
-  - preset: mapillary
-    sourceLayers: [sequence, image]
-    filter: is_pano == true
+  - preset: <preset name>
+    sourceLayers: [<source layer>]
+    filter: <property> == true
     style:
       color: "#7c3aed"
 ~~~
@@ -545,76 +610,19 @@ Installed overlay presets:
 
 A preset's features that open a popup appear in the map's click stack along with markers and tracks under the same point.
 
-### Providers with vector tiles
+### Provider tilesets
 
-Accepts any MVT source. These providers publish vector tilesets. Source-layer names and filterable attributes differ per provider; consult each tileset schema.
+Vector presets read the API key from provider settings. Layers appear at or above their minimum zoom.
 
-| Provider    | Vector tiles                        | Contours                                             | Key     |
-| ----------- | ----------------------------------- | ---------------------------------------------------- | ------- |
-| Mapbox      | Terrain v2, Streets v8              | `contour` (attr `index`), `hillshade`                | token   |
-| MapTiler    | Contours, Streets (OpenMapTiles)    | `contour` / `contour_ft` (attr `height`, `nth_line`) | key     |
-| Stadia      | Landcover, Bathymetry, OpenMapTiles | none                                                 | api_key |
-| OpenFreeMap | OpenMapTiles planet                 | none                                                 | none    |
-| Geoapify    | OpenMapTiles vector                 | none                                                 | apiKey  |
+### Combining overlay types
 
-#### MapTiler contours
+Combine images, vector tiles and geodata in one `overlays:` list. Image and vector tile bounds both use longitude first.
 
 ~~~places
-mapProvider: maptiler
-initialCenter: 41.573, -75.501
-initialZoom: 13
-overlays:
-  - tiles: https://api.maptiler.com/tiles/contours-v2/{z}/{x}/{y}.pbf?key=YOUR_KEY
-    sourceLayer: contour
-    layerType: line
-    filter: nth_line >= 5
-    style:
-      color: "#a06a3a"
-      width: 1
-~~~
-
-#### OpenFreeMap
-
-OpenMapTiles schema; source layers include `transportation`, `building`, `water`, `landcover`, `landuse`, `place`. Reference the tiles with the TileJSON `url:` (`https://tiles.openfreemap.org/planet`), not a raw `{z}/{x}/{y}.pbf` template. Each source layer has its own zoom range: `building` carries features only from zoom 13 up. Position the map over a built-up area at that zoom or higher (here downtown Scranton at zoom 16). Below zoom 13 the layer is empty and the fill has nothing to draw:
-
-~~~places
-mapProvider: openfreemap
-initialCenter: 41.408, -75.662
-initialZoom: 16
-overlays:
-  - url: https://tiles.openfreemap.org/planet
-    sourceLayer: building
-    layerType: fill
-    style:
-      fillColor: "#c0392b"
-      fillOpacity: 0.3
-~~~
-
-#### Stadia land cover
-
-~~~places
-mapProvider: stadia
-initialCenter: 41.408, -75.662
-initialZoom: 7
-overlays:
-  - tiles: https://tiles.stadiamaps.com/data/global_landcover_v1/{z}/{x}/{y}.pbf?api_key=YOUR_KEY
-    sourceLayer: global_landcover
-    layerType: fill
-    style:
-      fillColor: "#2e7d32"
-      fillOpacity: 0.25
-~~~
-
-### Combining Overlay Types
-
-One `overlays:` list can carry every kind at once. An entry with `bounds:` or `corners:` (or a raster extension) is an image; an entry with `tiles:` or a TileJSON `url:` plus `sourceLayer` is a vector tile source; everything else is geodata.
-
-~~~places
-mapProvider: mapbox
 overlays:
   - path: 02 - Overlays/scranton-neighborhoods.geojson
   - path: 02 - Overlays/scranton-1889-usgs-topo.jpg
-    bounds: 41.25,-75.75,41.5,-75.5
+    bounds: -75.75,41.25,-75.5,41.5
     style:
       opacity: 0.7
   - url: https://tiles.openfreemap.org/planet
@@ -625,55 +633,52 @@ overlays:
       width: 2
 ~~~
 
-### Interactive Alignment Tool
+### Interactive alignment tool
 
 Use `places-image-align-help` to learn about the interactive image alignment tool. It requires a map provider with alignment support (installed: {{dynamic:imageAlignmentProviderNames}}).
 
-## Generated Route and Isochrone Overlays
+## Generated route and isochrone overlays
 
 `directions` and `isochrones` generate GeoJSON route and reachable-area overlays from an installed route provider. See `places-directions-help` and `places-isochrones-help` for the full guides, including traffic-aware routing and provider selection.
 
-## Track Coloring
+## Track coloring
 
-Color tracks by elevation, grade, speed, or pace.
+Color tracks by elevation, grade, speed, or pace. Tracks without the selected data appear as plain lines.
 
-For tracks imported with an older version, **Rebuild overlay cache** refreshes the cached data from `Overlay Source`. **Rebuild all overlay caches** updates all cached overlays. A coloring mode with missing data displays a plain line.
+Cached GPX imports preserve full coordinate precision. To update existing caches from `Overlay Source`, use **Rebuild overlay cache** for one note or **Rebuild all overlay caches** for the vault.
 
 Speed and pace use each track's range for the blue-to-red scale, with faster sections at the red end. `speedWindow` sets the averaging distance or time.
 
-MapLibre-based maps show direction arrows at detailed zoom levels and mark each rendered track segment's start and end. Clicking a trail opens source-backed details; when Places Utilities playback is enabled without a fixed `track`, the same click selects that trail for playback.
+MapLibre maps mark segment endpoints and show direction arrows at detailed zooms. Clicking a trail opens its details and selects it for Places Utilities playback unless `track` is fixed.
 
 Set `track.details: panel` to show those details in a fixed map panel instead of a popup. The panel follows the playback position while playing, scrubbing, or dragging. The default is `popup`.
 
-| Setting             | Description                                                                                                          | Examples                                |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| `colorBy`           | Color tracks by elevation, grade, speed, pace, or a single color (dashed by default)                                 | **none**, elevation, grade, speed, pace |
-| `style`             | Width, solid/dashed, color, opacity; optional outline after a semicolon. Unspecified components inherit              | `"4 solid red; 8 solid black 0.3"`      |
-| `gradeWindow`       | Span the rolling grade is measured over. Larger = smoother lines, less GPS noise                                     | **100ft**, 50m, 0.1mi                   |
-| `defaultVisibility` | Initial track visibility. When omitted, a single unclustered track shows automatically; multiple tracks start hidden | visible, hidden                         |
-| `directionArrows`   | Direction arrow scale on MapLibre tracks. 0 hides them                                                               | **1**, 0.7, 0                           |
-| `speedWindow`       | Span speed and pace are averaged over: a distance, or a time that reads better across stops                          | **200m**, 0.25mi, 30s                   |
-| `outline`           | Outline around track lines. Unset, colored tracks get one and single-color tracks do not                             | true, false                             |
-| `details`           | Clicked-point details presentation                                                                                   | **popup**, panel                        |
-| `labels`            | Track start, midpoint, and end labels; see Track Labels below                                                        | `visibility: all`                       |
-| `selection`         | Parameters written by track and point selection; see `places-queryparameters-help`                                   | `trackParameter: selected`              |
+| Setting             | Description                                                                                             | Examples                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `colorBy`           | Metric used to color track segments                                                                     | **none** - one color, dashed by default<br>elevation, grade, speed, pace                  |
+| `style`             | Width, solid/dashed, color, opacity; optional outline after a semicolon. Unspecified components inherit | `"4 solid red; 8 solid black 0.3"`                                                        |
+| `gradeWindow`       | Rolling grade distance                                                                                  | **100ft**<br>Larger intervals smooth the profile                                          |
+| `defaultVisibility` | Initial track visibility                                                                                | `visible`, `hidden`<br>Omitted - show a single unclustered track and hide multiple tracks |
+| `directionArrows`   | Scale of arrows along the track                                                                         | **1**, `0` - hide arrows                                                                  |
+| `speedWindow`       | Distance or time for averaging speed and pace                                                           | **200m**                                                                                  |
+| `outline`           | Border around track lines                                                                               | `true` - always draw a border<br>`false` - hide the border<br>Omitted - outline tracks colored by a measurement |
+| `details`           | Clicked-point details presentation.                                                                     | **popup**, panel                                                                          |
+| `labels`            | Track start, midpoint, and end labels; see Track Labels below                                           | `labels:`<br>`  visibility: all`                                                          |
 
-These options are nested under `track:` in code blocks. The per-place subset also works as individual note properties and query columns: `track.colorBy`, `track.style`, `track.defaultVisibility`, `track.outline`, and `track.labels.visibility`/`start`/`midpoint`/`end`. Query rows override note settings, which override the code block. See `places-style-help` for the full inventory and syntax.
+Nest block options under `track`. See `places-style-help` for per-place note properties and query columns such as `track.colorBy`, `track.style`, `track.defaultVisibility`, `track.outline` and `track.labels.visibility`.
 
-### Grade-Colored Tracks
+### Grade-colored tracks
 
 ~~~places
-mapProvider: leaflet
 track:
   colorBy: grade
   gradeWindow: 100ft
 height: 400px
 ~~~
 
-### Show All Tracks by Default
+### Show all tracks by default
 
 ~~~places
-mapProvider: leaflet
 track:
   defaultVisibility: visible
 dataview: FROM "91 - Random Routes for Heatmaps"
@@ -684,7 +689,7 @@ All tracks from the query will be visible on initial map load. Click markers to 
 
 A drawn track is itself a click target: clicking opens its place popup and leaves the line visible. 
 
-## Track Labels
+## Track labels
 
 Track overlays (from `Overlay Source` or `Overlay Cache`) can show text labels at the **start**, **midpoint**, and **end** of the line. Labels appear while their track is visible and hide when they would overlap.
 
@@ -695,12 +700,12 @@ Labels are templates resolved against the **track note's frontmatter**, using th
 - built-ins like `{this.title}`, `{this.tags}`, and helpers like `{h.wikilink(this.path)}` are also supported
 - `{h.round(this.Distance)}` rounds a number to at most 2 decimals, keeping any unit (e.g. `3.7476` -> `3.75`, `6.38 mi` -> `6.38 mi`)
 
-For a single continuous track, labels use the note's frontmatter values as stored. For a track with separate segments, each segment gets its own labels: `Distance` and available elevation figures are calculated from that segment, and `{this.Segment}` and `{this['Segment Count']}` identify it. Note-wide time and speed figures are blank in those segment labels.
+Continuous tracks use frontmatter values. Separate segments get individual labels with segment distance, available elevation figures, `{this.Segment}` and `{this['Segment Count']}`. Note-wide time and speed fields stay blank.
 
-Use `track.labels.visibility: all`, `none`, or a comma-separated selection of `start`, `midpoint`, and `end`. `mid` and `middle` also select `midpoint`. Set templates under `track.labels.start`, `midpoint`, and `end`. Use these dotted names as individual query columns or note properties; an empty template disables that label. Templates inherit separately for each slot.
+Set `track.labels.visibility` to `all`, `none` or a comma-separated list of `start`, `midpoint` (`mid` or `middle`) and `end`. Each `track.labels` template inherits independently. An empty template disables that label. Use dotted names in queries and note properties.
 
-## Importing Tracks
+## Importing tracks
 
 Drag and drop GPX/FIT/GeoJSON/CSV files to the folder tree or use the `Import track data` command.
 
-To copy files into your vault without creating track notes, hold **Option on macOS** or **Ctrl on Windows/Linux** while dropping them onto a folder in the file explorer. Dropping an external file into a note with this shortcut creates a link to the original file.
+To copy files into the vault without creating track notes, hold **Option on macOS** or **Ctrl on Windows/Linux** while dropping them onto a folder in the file explorer. Dropping an external file into a note with this shortcut creates a link to the original file.

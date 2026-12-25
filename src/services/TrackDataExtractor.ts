@@ -1,5 +1,8 @@
+import { overlayRevision } from './OverlayRevision';
+import { scanMarkdownFences, fenceBody } from 'places/core';
+import { readOverlayFields } from 'places-shared/services';
 import { logger } from "places-shared/utils";
-import { App, TFile, normalizePath } from "obsidian";
+import { App, TFile } from "obsidian";
 import { Coordinate, parseCoordinate } from "places-shared/geo";
 import { TrackDataService } from "./TrackDataService";
 import { speedWindowCacheToken } from 'places/core';
@@ -7,11 +10,13 @@ import { BlockSyntaxError, parseCodeBlock } from 'places/core';
 import { parsePlaceSources } from "places-shared/settings";
 import { readNormalizedProperty } from "places-shared/utils";
 
-interface CachedTrack {
+import type { MatchingTrack } from 'places/core/strategies';
+
+interface CachedTrack extends MatchingTrack {
   path: string;
   mtime: number;
   size: number;
-  coordinates: Coordinate[];
+  revision: number;
 }
 
 export class TrackDataExtractor {
@@ -22,51 +27,54 @@ export class TrackDataExtractor {
   constructor(private app: App, private trackDataService: TrackDataService) {}
 
   async extractTrackFromFile(file: TFile): Promise<Coordinate[]> {
+    return (await this.loadTrack(file)).coordinates;
+  }
+
+  async extractTrackSegmentsFromFile(file: TFile): Promise<Coordinate[][]> {
+    const { coordinates, segments } = await this.loadTrack(file);
+
+    return segments?.length ? segments : [coordinates];
+  }
+
+  async loadTrack(file: TFile): Promise<CachedTrack> {
     const cacheKey = `${file.path}|${speedWindowCacheToken()}`;
     const cached = TrackDataExtractor.trackCache.get(cacheKey);
+    const revision = overlayRevision(file);
 
-    if (cached && cached.mtime === file.stat.mtime && cached.size === file.stat.size) {
-      return cached.coordinates;
+    if (cached && cached.revision === revision && cached.mtime === file.stat.mtime && cached.size === file.stat.size) {
+      return cached;
     }
 
-    const coordinates = await this.extractTrackFromFileUncached(file);
+    const data = await this.extractTrackFromFileUncached(file);
+    const track = { revision, path: file.path, mtime: file.stat.mtime, size: file.stat.size, ...data };
 
-    TrackDataExtractor.trackCache.set(cacheKey, { path: file.path, mtime: file.stat.mtime, size: file.stat.size, coordinates });
+    TrackDataExtractor.trackCache.set(cacheKey, track);
 
-    return coordinates;
+    return track;
   }
 
-  private async extractTrackFromFileUncached(file: TFile): Promise<Coordinate[]> {
+  private async extractTrackFromFileUncached(file: TFile): Promise<MatchingTrack> {
     const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
 
-    if (frontmatter?.['Overlay Cache'] || frontmatter?.['Overlay Source'] || frontmatter?.['Location']) {
+    const { cache, source, location } = readOverlayFields(frontmatter);
+
+    if (cache.value || source.value || location.value) {
       const trackData = this.trackDataService.extractTrackFromNote(file);
 
-      if (trackData.points.length > 0) return trackData.points;
+      if (trackData.points.length > 0) return { coordinates: trackData.points, segments: trackData.segments, distance: trackData.metrics?.distance };
     }
 
-    return extractManualCoordinatesFromPlacesBlocks(await this.app.vault.cachedRead(file));
-  }
-
-  hasTrackData(filePath: string): boolean {
-    if (!filePath) return false;
-
-    const file = this.app.vault.getFileByPath(normalizePath(filePath));
-
-    if (!file) return false;
-
-    const fileCache = this.app.metadataCache.getFileCache(file);
-    const frontmatter = fileCache?.frontmatter;
-
-    return !!(
-      frontmatter?.["Overlay Cache"] ||
-      frontmatter?.["Overlay Source"] ||
-      frontmatter?.["Location"]
-    );
+    return { coordinates: extractManualCoordinatesFromPlacesBlocks(await this.app.vault.cachedRead(file)) };
   }
 
   async getAllTracksFromVault(excludePath: string): Promise<Map<string, Coordinate[]>> {
-    const tracks = new Map<string, Coordinate[]>();
+    const tracks = await this.getMatchingTracks(excludePath);
+
+    return new Map(Array.from(tracks, ([path, track]) => [path, track.coordinates]));
+  }
+
+  async getMatchingTracks(excludePath: string): Promise<Map<string, MatchingTrack>> {
+    const tracks = new Map<string, MatchingTrack>();
 
     const allFiles = this.app.vault.getMarkdownFiles().filter(file =>
       file.path !== excludePath
@@ -88,14 +96,14 @@ export class TrackDataExtractor {
       const batch = allFiles.slice(i, i + batchSize);
       const batchResults = await Promise.allSettled(
         batch.map(async file => {
-          const trackData = await this.extractTrackFromFile(file);
+          const trackData = await this.loadTrack(file);
 
           return { path: file.path, data: trackData };
         })
       );
 
       batchResults.forEach((result, index) => {
-        if (result.status === 'fulfilled' && result.value.data.length > 0) {
+        if (result.status === 'fulfilled' && result.value.data.coordinates.length > 0) {
           tracks.set(result.value.path, result.value.data);
         } else if (result.status === 'rejected') {
           logger.error(`Error extracting track data from ${batch[index].path}:`, result.reason);
@@ -109,15 +117,17 @@ export class TrackDataExtractor {
 
 export function extractManualCoordinatesFromPlacesBlocks(content: string): Coordinate[] {
   const points: Coordinate[] = [];
-  const fencePattern = /```places(?:[ \t][^\r\n]*)?\r?\n([\s\S]*?)```/g;
+  const lines = content.split(/\r?\n/);
 
-  for (const match of content.matchAll(fencePattern)) {
+  for (const fence of scanMarkdownFences(lines)) {
+    if (fence.language !== 'places') continue;
     let settings: Record<string, unknown>;
 
     try {
-      settings = parseCodeBlock(match[1]).settings;
+      settings = parseCodeBlock(fenceBody(lines, fence)).settings;
     } catch (error) {
       if (error instanceof BlockSyntaxError) continue;
+
       throw error;
     }
 

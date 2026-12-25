@@ -1,3 +1,4 @@
+import { parseCoordinatePair } from 'places-shared/geo';
 import { meters } from 'places-shared/units';
 import type { RawTrackPoint } from './TrackPointProcessor';
 
@@ -33,9 +34,7 @@ export function parseCsvLine(line: string): string[] {
   const currentChars: string[] = [];
   let inQuotes = false;
 
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-
+  for (const char of line) {
     if (char === '"') {
       inQuotes = !inQuotes;
     } else if (char === ',' && !inQuotes) {
@@ -54,7 +53,7 @@ export function parseCsvLine(line: string): string[] {
 export function parseCsvCoordinates(csvContent: string, errorPrefix = 'CSV'): ParsedCsvCoordinates {
   const lines = csvContent.split('\n').filter(line => line.trim());
 
-  if (lines.length < 2) {
+  if (!lines[0] || lines.length < 2) {
     throw new Error(`${errorPrefix} must have a header row and at least one data row`);
   }
 
@@ -73,16 +72,16 @@ export function parseCsvCoordinates(csvContent: string, errorPrefix = 'CSV'): Pa
   let skippedRows = 0;
 
   for (let i = 1; i < lines.length; i++) {
-    const values = parseCsvLine(lines[i]);
-    const latitude = parseFloat(values[latIndex]);
-    const longitude = parseFloat(values[lonIndex]);
+    const values = parseCsvLine(lines[i] ?? "");
+    const coordinate = parseCoordinatePair([values[latIndex], values[lonIndex]]);
 
-    if (isNaN(latitude) || isNaN(longitude)) {
+    if (!coordinate) {
       skippedRows++;
       continue;
     }
 
-    const point: RawTrackPoint = { latitude, longitude };
+    const { latitude, longitude } = coordinate;
+    const point: RawTrackPoint = coordinate;
     const row: ParsedCsvCoordinateRow = { values, latitude, longitude };
 
     if (elevIndex !== -1 && values[elevIndex]) {

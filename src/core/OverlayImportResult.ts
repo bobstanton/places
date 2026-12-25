@@ -17,6 +17,8 @@ export interface OverlayImportResult {
   maxElevationMeters?: Meters;
 
   durationSeconds?: number;
+  movingTimeSeconds?: number;
+  bestPaceMinPerKm?: MinutesPerKilometer;
   averageSpeedKph?: KilometersPerHour;
   maxSpeedKph?: KilometersPerHour;
   averagePaceMinPerKm?: MinutesPerKilometer;

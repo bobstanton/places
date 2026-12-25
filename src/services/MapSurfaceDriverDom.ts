@@ -25,20 +25,7 @@ export function createDomMapSurfaceDriver(options: DomMapSurfaceDriverOptions): 
       return el.isConnected && el.clientWidth > 0 && el.clientHeight > 0;
     },
     lifecycle: () => ensureMapSurfaceLifecycle(options.container()).getState(),
-    onLifecycleEvent: listener => {
-      const container = options.container();
-      const lifecycle = ensureMapSurfaceLifecycle(container);
-      const unsubscribe = lifecycle.subscribe(listener);
-      const observer = new ResizeObserver(entries => {
-        for (const entry of entries) {
-          lifecycle.reportSize(entry.contentRect.width, entry.contentRect.height);
-        }
-      });
-
-      observer.observe(container);
-
-      return () => { observer.disconnect(); unsubscribe(); };
-    },
+    onLifecycleEvent: listener => ensureMapSurfaceLifecycle(options.container()).subscribe(listener),
     render: async plan => {
       const mapContainer = options.container();
 
@@ -107,10 +94,6 @@ export function createDomMapSurfaceDriver(options: DomMapSurfaceDriverOptions): 
         return { applied: false, reason: 'no map instance found' };
       }
 
-      if (!provider.applyCamera) {
-        return { applied: false, reason: 'provider does not support applyCamera' };
-      }
-
       return provider.applyCamera(options.container(), camera, request);
     },
     applyMarkerVisibility: hiddenPlaceIds => {
@@ -142,8 +125,9 @@ export function createDomMapSurfaceDriver(options: DomMapSurfaceDriverOptions): 
     resolveCamera: plan => {
       const view = options.provider()?.getMapControlHandle?.(options.container())?.getViewState?.();
 
-      return view ? { kind: 'explicit', center: [view.center.longitude, view.center.latitude], zoom: view.zoom }
-        : resolveCameraIntent(plan.config, plan.runtime.source);
+      if (view) return { kind: 'explicit', center: [view.center.longitude, view.center.latitude], zoom: view.zoom };
+
+      return plan.camera.kind === 'explicit' ? plan.camera : resolveCameraIntent(plan.config, plan.runtime.source);
     },
     rerender: reason => options.rerender(reason),
     warn: (message, details) => logger.warn(message, details),

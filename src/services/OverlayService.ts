@@ -1,101 +1,158 @@
+import { archiveStyleOverlays, archiveTileSize, rasterFormats, readPmtiles } from 'places-shared/obsidian/maplibre';
+import { resolveArchiveOverlays } from './PmtilesMap';
+import { parseBoolean } from 'places-shared/settings';
+import { readOverlayFields } from 'places-shared/services';
+import { isManagedOverlayPreset, parseOverlayParameters, type OverlayPresetRequest, type RasterTileOverlay } from 'places-shared/overlay';
+import { parseCacheSetting } from 'places-shared/settings';
+import type { UnitsSystem } from 'places-shared/units';
 import { logger as rootLogger } from "places-shared/utils";
 import { TileJsonLayerIndex } from './TileJsonLayerIndex';
 import { App, TFile, normalizePath } from "obsidian";
 import { loggedRequestUrl as requestUrl, bytesToBase64 } from "places-shared/utils";
 import { PlaceholderResolver } from "places-shared/obsidian/utils";
-import { SimpleContextProvider } from 'placeholder-resolver';
+import { SimpleContextProvider } from 'placeholder-resolver/core';
 import { TrackDataService } from "./TrackDataService";
-import { parseTrackFile } from 'places/core';
+import { convertOverlaySourceToGeoJson, convertCsvToGeoJson } from 'places/core';
 import type * as GeoJSON from 'geojson';
-import { expandVectorTileOverlayPreset, type Overlay, type OverlayResult, type GeoJSONOverlay, type ImageOverlay, type OverlayRenderStyle, type VectorTileFilter, type VectorTileLayerType, type VectorTileOverlay, type VectorTileOverlayPreset, type ZoomScaledNumber } from "places-shared/overlay";
+import { expandVectorTileOverlayPreset, type Overlay, type OverlayResult, type GeoJSONOverlay, type ImageOverlay, type OverlayRenderStyle, type VectorTileFilter, type VectorTileLayerType, type VectorTileOverlay, type OverlayPreset, type ZoomScaledNumber } from "places-shared/overlay";
 import { dispatchOverlayFormat, isTrackFileFormat, type TrackFileFormat } from 'places/core';
 import { TRACK_STYLE_DEFAULTS } from "places-shared/track";
-import { getGeoJsonFeatures, isPmtilesPath, parseVectorTileFilter, parseVectorTileDashArray, parseZoomScaledNumber, parseTileJson, isPmtilesUrl, pmtilesRemoteUrl, pmtilesVaultUrl, type ResolvedTileJson } from "places-shared/overlay";
+import { hasGpxWaypoints, getGeoJsonFeatures, isPmtilesPath, parseVectorTileFilter, parseVectorTileDashArray, parseZoomScaledNumber, isPmtilesUrl, pmtilesRemoteUrl, pmtilesVaultUrl, type ResolvedTileJson } from "places-shared/overlay";
 import { detectOverlayFormat } from 'places/core';
-import { isImageOverlayDefinition } from "places-shared/overlay";
-import { parseCsvCoordinates } from 'places/core';
-import { conditionalProps, DEFAULT_GPX_WAYPOINT_LABEL_TEMPLATE, parsePopupContentConfig } from "places-shared/settings";
-import { applyWaypointIconsToGeoJson, buildFeatureTemplateContext } from "places-shared/map";
-import { StringCompressor, getFileNameWithoutExtension, getErrorMessage, isRecord, scalarToString, stripSurroundingQuotes } from "places-shared/utils";
+import { isImageOverlayDefinition, parseImageOverlayBounds, parseImageOverlayCorners } from "places-shared/overlay";
+import { DEFAULT_WAYPOINT_LABEL_TEMPLATE, parsePopupContentConfig } from "places-shared/settings";
+import { waypointMappings, applyWaypointIconsToGeoJson, buildFeatureTemplateContext } from "places-shared/map";
+import { StringCompressor, getFileNameWithoutExtension, getErrorMessage, readNormalizedProperty, isRecord, scalarToString, stripSurroundingQuotes } from "places-shared/utils";
+import { isGeoJson } from "places-shared/geo";
 
 const logger = rootLogger.scope('OverlayService');
 
+function isHttpTileUrl(tile: unknown): tile is string {
+  return typeof tile === 'string' && /^https?:\/\//.test(tile);
+}
+
+function isCoverageBounds(value: unknown): value is [number, number, number, number] {
+  return Array.isArray(value) && value.length === 4 && value.every(item => typeof item === 'number' && Number.isFinite(item));
+}
+
 export class OverlayService {
   private trackDataService: TrackDataService;
+  private readonly rawRasterRevisions = new Map<string, string>();
   private readonly localGeoJsonCache = new Map<string, { mtime: number; size: number; geojson: GeoJSON.GeoJSON }>();
   private readonly geoJsonLoads = new Map<string, Promise<GeoJSONOverlay>>();
-  private readonly tileJsonLoads = new Map<string, Promise<ResolvedTileJson>>();
 
-  constructor(private app: App, private readonly getOverlayPreset: (id: string) => VectorTileOverlayPreset | undefined = () => undefined) {
+  constructor(private app: App, private readonly getOverlayPreset: (id: string) => OverlayPreset | undefined = () => undefined) {
     this.trackDataService = new TrackDataService(app);
   }
 
-  async loadOverlays(overlaysSetting: unknown, waypointLabelTemplate?: string): Promise<OverlayResult> {
+  async loadOverlays(overlaysSetting: unknown, waypointLabelTemplate: string | undefined, options: { units: UnitsSystem; forceRefresh?: boolean; waypointIconMappings?: readonly string[] }): Promise<OverlayResult> {
     let definitions: ExpandedOverlayDefinition[];
 
     try {
-      definitions = normalizeOverlayDefinitions('overlays', overlaysSetting, group =>
-        group.values.get('name') ?? group.values.get('path') ?? group.values.get('preset') ?? group.values.get('tiles') ?? group.values.get('url')
-      );
+      definitions = normalizeOverlayDefinitions('overlays', overlaysSetting);
     } catch (error) {
       return { overlays: [], errors: [{ path: 'overlays', error: getErrorMessage(error) }] };
     }
 
-    const overlays: Overlay[] = [];
+    const presetRequests: OverlayPresetRequest[] = [];
     const errors: Array<{ path: string; error: string }> = [];
 
-    await Promise.all(definitions.map(async definition => {
+    const batches = await Promise.all(definitions.map(async (definition, index): Promise<Overlay[]> => {
       try {
-        if (!parseVisibleOption(definition.get('visible'))) {
-          return;
+        if (!parseBoolean(definition.get('visible'), true, 'visible')) {
+          return [];
+        }
+
+        const presetId = definition.get('preset');
+        const preset = presetId ? this.getOverlayPreset(presetId) : undefined;
+
+        if (preset && isManagedOverlayPreset(preset)) {
+          if (['tiles', 'url', 'path'].some(key => definition.get(key) !== undefined)) throw new Error(`A preset owns its source; remove tiles, url, and path: ${definition.source}`);
+          presetRequests.push({
+            id: `${index}:${definition.source}`, preset: preset.id,
+            selection: { parameters: parseOverlayParameters(preset.parameters, definition.getRaw('parameters')), units: options.units, cachePolicy: parseCacheSetting(definition.getRaw('cache')) },
+            style: parseOverlayRenderStyle(definition, 'style'), zoom: parseZoomDefinition(definition),
+            popup: parsePopupContentConfig(definition.getRaw('popup'), `${definition.source}.popup`), forceRefresh: options.forceRefresh,
+          });
+
+          return [];
         }
 
         const kind = inferOverlayKind(definition);
 
-        if (kind === 'vector-tile') {
-          overlays.push(...await this.parseVectorTileOverlays(definition));
+        if (kind === 'raster-tile' && !isPmtilesPath((definition.get('path') ?? definition.get('url') ?? '').split('?')[0])) {
+          return [this.parseRasterTileOverlay(definition, Boolean(options.forceRefresh))];
+        } else if (kind === 'vector-tile' || kind === 'raster-tile') {
+          return await this.parseTileOverlays(definition, options.forceRefresh);
         } else if (kind === 'image') {
-          overlays.push(await this.loadImageOverlayEntry(definition));
+          return [await this.loadImageOverlayEntry(definition)];
         } else {
-          overlays.push(await this.loadGeoDataOverlayEntry(definition, waypointLabelTemplate));
+          return [await this.loadGeoDataOverlayEntry(definition, waypointLabelTemplate, options.waypointIconMappings)];
         }
       } catch (error) {
         logger.error(`Failed to load ${definition.source}`, error);
         errors.push({ path: definition.source, error: getErrorMessage(error) });
+        return [];
       }
     }));
 
-    return { overlays, errors };
+    return { overlays: batches.flat(), errors, ...(presetRequests.length ? { presetRequests } : {}) };
   }
 
-  private async loadGeoDataOverlayEntry(definition: ExpandedOverlayDefinition, blockWaypointLabelTemplate?: string): Promise<Overlay> {
+  private parseRasterTileOverlay(definition: ExpandedOverlayDefinition, forceRefresh: boolean): RasterTileOverlay {
+    const rawTiles = definition.getRaw('tiles');
+    const tiles: unknown[] = typeof rawTiles === 'string' ? [rawTiles] : Array.isArray(rawTiles) ? rawTiles : [];
+
+    if (!tiles.length || !tiles.every(isHttpTileUrl)) throw new Error(`Raster overlay requires HTTP tiles: ${definition.source}`);
+    if (definition.get('path') || definition.get('url') || definition.get('preset')) throw new Error(`Raster tiles conflict with path, url, or preset: ${definition.source}`);
+    const tileSize = Number(definition.get('tilesize') ?? 256);
+
+    if (tileSize !== 256 && tileSize !== 512) throw new Error('Raster tileSize must be 256 or 512.');
+    const style = parseOverlayRenderStyle(definition, 'style');
+
+    if (style?.opacity !== undefined && (typeof style.opacity !== 'number' || style.opacity < 0 || style.opacity > 1)) throw new Error('Raster opacity must be between 0 and 1.');
+    const resampling = definition.get('resampling') ?? 'linear';
+
+    if (resampling !== 'linear' && resampling !== 'nearest') throw new Error('Raster resampling must be linear or nearest.');
+    const native = definition.getRaw('tilezoom');
+    const minimum = isRecord(native) ? readNormalizedProperty(native, 'minZoom') : undefined;
+    const maximum = isRecord(native) ? readNormalizedProperty(native, 'maxZoom') : undefined;
+    const tileZoom = isRecord(native) ? { minZoom: minimum === undefined ? undefined : Number(minimum), maxZoom: maximum === undefined ? undefined : Number(maximum) } : undefined;
+
+    if (native !== undefined && (!tileZoom || Object.values(tileZoom).some(value => value !== undefined && (!Number.isFinite(value) || value < 0 || value > 24)) || (tileZoom.minZoom !== undefined && tileZoom.maxZoom !== undefined && tileZoom.minZoom > tileZoom.maxZoom))) throw new Error('Invalid raster tileZoom.');
+    const rawCoverage = definition.getRaw('coverage');
+    const coverage = rawCoverage === undefined ? undefined : isCoverageBounds(rawCoverage) ? rawCoverage : null;
+
+    if (coverage === null || (coverage && (coverage[0] < -180 || coverage[2] > 180 || coverage[1] < -90 || coverage[3] > 90 || coverage[0] >= coverage[2] || coverage[1] >= coverage[3]))) throw new Error('Invalid raster coverage bounds.');
+    const policy = parseCacheSetting(definition.getRaw('cache'));
+
+    if (policy.maxAgeMs !== undefined || policy.expiresAt !== undefined) throw new Error('Raw raster cache lifetimes require a preset with a verified refresh mechanism.');
+    const identity = JSON.stringify(tiles);
+
+    if (!this.rawRasterRevisions.has(identity) || (forceRefresh && !policy.enabled)) this.rawRasterRevisions.set(identity, `${Date.now()}-${this.rawRasterRevisions.size}`);
+
+    return { type: 'raster-tile', source: definition.source, tiles, tileZoom, ...(coverage ? { coverage } : {}), revision: this.rawRasterRevisions.get(identity)!, tileSize, renderBand: 'background', cacheMode: policy.enabled ? 'default' : 'bypass', attribution: definition.get('attribution') ?? '', style: { opacity: style?.opacity }, zoom: parseZoomDefinition(definition), resampling, boundsPolicy: 'exclude' };
+  }
+
+  async prepareWaypoints(overlay: GeoJSONOverlay, template = DEFAULT_WAYPOINT_LABEL_TEMPLATE, icons?: readonly string[]): Promise<void> {
+    overlay.waypointLabelTemplate = template;
+    overlay.geojson = await prepareWaypointLabels(applyWaypointIconsToGeoJson(overlay.geojson, waypointMappings(icons)), overlay.source, template);
+  }
+
+  private async loadGeoDataOverlayEntry(definition: ExpandedOverlayDefinition, blockWaypointLabelTemplate?: string, icons?: readonly string[]): Promise<Overlay> {
     const path = definition.get('path');
 
     if (!path) throw new Error(`Overlay requires path: ${definition.source}`);
 
-    const overlay = await this.loadGeoJsonOverlayFile(path);
+    const overlay = { ...await this.loadGeoJsonOverlayFile(path) };
 
-    overlay.geojson = applyWaypointIconsToGeoJson(overlay.geojson);
     const zoom = parseZoomDefinition(definition);
 
     if (zoom) overlay.zoom = zoom;
 
     const labelTemplate = definition.get('labeltemplate');
     const entryWaypointLabelTemplate = definition.get('waypointlabeltemplate');
-    const waypointLabelTemplate = entryWaypointLabelTemplate !== undefined
-      ? entryWaypointLabelTemplate
-      : blockWaypointLabelTemplate !== undefined
-        ? blockWaypointLabelTemplate
-        : DEFAULT_GPX_WAYPOINT_LABEL_TEMPLATE;
-
-    overlay.waypointLabelTemplate = waypointLabelTemplate;
-    overlay.geojson = await this.applyGeoJsonLabelTemplate(
-      overlay.geojson,
-      waypointLabelTemplate,
-      overlay.source,
-      feature => feature.properties?._placesGpxWaypoint === true,
-      true,
-    );
+    await this.prepareWaypoints(overlay, entryWaypointLabelTemplate ?? blockWaypointLabelTemplate, icons);
 
     if (labelTemplate !== undefined) {
       overlay.labelTemplate = labelTemplate;
@@ -103,11 +160,10 @@ export class OverlayService {
         overlay.geojson,
         labelTemplate,
         overlay.source,
-        feature => feature.properties?._placesGpxWaypoint !== true,
       );
     }
 
-    overlay.popup = parsePopupContentConfig(definition.getRaw?.('popup'), `${definition.source}.popup`);
+    overlay.popup = parsePopupContentConfig(definition.getRaw('popup'), `${definition.source}.popup`);
     overlay.style = parseOverlayRenderStyle(definition, 'style');
     overlay.hoverStyle = parseOverlayRenderStyle(definition, 'hoverstyle');
 
@@ -186,7 +242,7 @@ export class OverlayService {
 
         return { type: 'geojson', geojson, source: path };
       } catch (error) {
-        throw new Error("Failed to load " + path + ": " + getErrorMessage(error));
+        throw new Error("Failed to load " + path + ": " + getErrorMessage(error), { cause: error });
       }
     }
 
@@ -209,26 +265,39 @@ export class OverlayService {
       case 'unknown':
         geojson = this.parseUnknownFormat(content, path);
         break;
-      default:
+      case 'polyline':
         throw new Error(`Unsupported overlay format for ${path}: ${fileType}`);
     }
 
     return { type: 'geojson', geojson, source: path };
   }
 
-  private async parseVectorTileOverlays(definition: ExpandedOverlayDefinition): Promise<VectorTileOverlay[]> {
+  private async parseTileOverlays(definition: ExpandedOverlayDefinition, forceRefresh = false): Promise<(VectorTileOverlay | RasterTileOverlay)[]> {
     const presetId = definition.get('preset');
 
-    if (presetId !== undefined) return this.parsePresetOverlays(definition, presetId);
+    if (presetId !== undefined) {
+      const layers = this.parsePresetOverlays(definition, presetId);
+      const url = layers[0]?.url;
+
+      if (url && !isPmtilesUrl(url)) {
+        const resolvedTileJson = await this.loadVectorTileJson(url, definition.source, forceRefresh);
+
+        for (const layer of layers) layer.resolvedTileJson = resolvedTileJson;
+      }
+
+      return layers;
+    }
 
     const archivePath = definition.get('path');
-    const url = archivePath !== undefined ? pmtilesVaultUrl(archivePath) : pmtilesRemoteUrl(definition.get('url') ?? definition.get('tiles'));
+    if (archivePath && (definition.get('url') || definition.get('tiles'))) throw new Error('Use one archive path or URL.');
+    const url = archivePath && !/^https?:/.test(archivePath) && !isPmtilesUrl(archivePath)
+      ? pmtilesVaultUrl(archivePath) : pmtilesRemoteUrl(archivePath ?? definition.get('url') ?? definition.get('tiles'));
 
     if (!url) {
       throw new Error(`Vector tile overlay requires tiles, url, or a .pmtiles path: ${definition.source}`);
     }
 
-    if (archivePath !== undefined && !isPmtilesPath(archivePath)) {
+    if (archivePath !== undefined && !isPmtilesPath(archivePath.split('?')[0])) {
       throw new Error(`A vector tile overlay path must be a .pmtiles archive: ${archivePath}`);
     }
 
@@ -241,12 +310,57 @@ export class OverlayService {
     }
 
     const sourceLayer = definition.get('sourcelayer');
-    const sourceLayers = parseStringListOption(definition.get('sourcelayers'));
+    const rawLayers = definition.getRaw('sourcelayers');
+    const sourceLayers = Array.isArray(rawLayers) ? rawLayers.map(String) : parseStringListOption(definition.get('sourcelayers'));
 
     if (sourceLayer && sourceLayers.length > 0) {
       throw new Error(`Vector tile overlay must use either sourceLayer or sourceLayers, not both: ${definition.source}`);
     }
 
+    if (isPmtilesUrl(url)) {
+      const type = definition.get('layertype') ?? (definition.get('type') === 'raster-tile' ? 'raster' : undefined);
+      const layerType = type === 'raster' || type === 'hillshade' ? type : type ? parseVectorLayerType(type) : undefined;
+      const iconField = definition.get('iconfield');
+      const icon = definition.get('icon');
+      const textField = definition.get('textfield');
+      const sprite = definition.get('sprite');
+      const symbolPlacement = parseSymbolPlacement(definition.get('symbolplacement'));
+      const heightField = definition.get('heightfield');
+      const colorField = definition.get('colorfield');
+      const hoverStyle = parseOverlayRenderStyle(definition, 'hoverstyle');
+      const popup = parsePopupContentConfig(definition.getRaw('popup'), `${definition.source}.popup`);
+      const bounds = parseBoundsOption(definition.get('bounds'));
+      const symbol = iconField || icon || textField || sprite || symbolPlacement;
+
+      if (iconField && (icon || sprite)) throw new Error('Use iconField or a sprite icon.');
+      if (symbol && layerType && layerType !== 'symbol') throw new Error('Symbol fields require a symbol layer.');
+      if (heightField && layerType !== 'fill-extrusion') throw new Error('heightField requires a fill-extrusion layer.');
+      const archive = await readPmtiles(this.app, url);
+      try {
+        if (archive.layers.length) TileJsonLayerIndex.instance.record(archivePath ?? definition.get('url') ?? url, { vectorLayers: archive.layers });
+        const document = definition.getRaw('style');
+        if (typeof document === 'string') {
+          if (!/\.json$/i.test(document)) throw new Error('Specify a local JSON style document or a style mapping.');
+          if (sourceLayer || sourceLayers.length || type || symbol || heightField || colorField || bounds || parseVectorFilterDefinition(definition) || parseZoomDefinition(definition)) {
+            throw new Error('Define the layers, styling and filters in the style document.');
+          }
+          const styled = await archiveStyleOverlays(this.app, document, definition.source, url, archive);
+          return styled.map(layer => ({ ...layer, hoverStyle, popup: popup ?? layer.popup }));
+        }
+        const size = parseNumberOption(definition.get('tilesize'));
+        return resolveArchiveOverlays(definition.source, url, archive, {
+          layers: sourceLayer ? [sourceLayer] : sourceLayers, exactLayers: sourceLayers.length > 0,
+          layerType: layerType ?? (symbol ? 'symbol' : undefined),
+          filter: parseVectorFilterDefinition(definition), zoom: parseZoomDefinition(definition),
+          encoding: definition.get('encoding'), tileSize: rasterFormats.has(archive.header.tileType) ? await archiveTileSize(archive, size) : size,
+          style: parseOverlayRenderStyle(definition, 'style'), attribution: definition.get('attribution'), colorField,
+          custom: symbol || heightField || colorField || hoverStyle || popup || bounds
+            ? { iconField, icon, textField, sprite, symbolPlacement, heightField, colorField, hoverStyle, popup, bounds } : undefined,
+        });
+      } finally {
+        archive.release();
+      }
+    }
     if (!sourceLayer && sourceLayers.length === 0) {
       throw new Error(`Vector tile overlay requires sourceLayer or sourceLayers: ${definition.source}`);
     }
@@ -254,13 +368,17 @@ export class OverlayService {
     const layerType = parseVectorLayerType(definition.get('layertype'));
     const filter = parseVectorFilterDefinition(definition);
 
-    if (layerType === 'symbol' && !definition.get('textfield') && !definition.get('icon')) {
-      throw new Error(`A "symbol" vector overlay requires textField (the feature property to label) or icon (a sprite image name): ${definition.source}.`);
+    if (layerType === 'symbol' && !definition.get('textfield') && !definition.get('icon') && !definition.get('iconfield')) {
+      throw new Error(`A "symbol" vector overlay requires textField, iconField or icon: ${definition.source}.`);
+    }
+
+    if (definition.get('iconfield') && (definition.get('icon') || definition.get('sprite'))) {
+      throw new Error('Use iconField or a sprite icon.');
     }
 
     const tileJson = archivePath === undefined
-      && (Boolean(definition.get('url')) || parseBooleanOption(definition.get('tilejson')) || /\.json(?:$|[?#])/i.test(url));
-    const tileJsonSource = tileJson ? await this.loadVectorTileJson(url, definition.source) : undefined;
+      && (Boolean(definition.get('url')) || parseBoolean(definition.get('tilejson'), false, 'tilejson') || /\.json(?:$|[?#])/i.test(url));
+    const tileJsonSource = tileJson ? await this.loadVectorTileJson(url, definition.source, forceRefresh) : undefined;
     const minZoom = parseNumberOption(definition.get('minzoom'));
     const maxZoom = parseNumberOption(definition.get('maxzoom'));
     const zoom = minZoom !== undefined || maxZoom !== undefined
@@ -272,10 +390,11 @@ export class OverlayService {
 
     const style = parseOverlayRenderStyle(definition, 'style');
     const hoverStyle = parseOverlayRenderStyle(definition, 'hoverstyle');
-    const popup = parsePopupContentConfig(definition.getRaw?.('popup'), `${definition.source}.popup`);
+    const popup = parsePopupContentConfig(definition.getRaw('popup'), `${definition.source}.popup`);
     const baseOverlay = {
       type: 'vector-tile',
       source: definition.source,
+      ...(tileJsonSource ? { resolvedTileJson: tileJsonSource } : {}),
       ...(tileJson || archivePath !== undefined ? { url } : { tiles: [url] }),
       layerType,
       ...(zoom ? { zoom } : {}),
@@ -283,6 +402,9 @@ export class OverlayService {
       attribution: definition.get('attribution') ?? tileJsonSource?.attribution,
       ...(filter ? { filter } : {}),
       textField: definition.get('textfield'),
+      iconField: definition.get('iconfield'),
+      colorField: definition.get('colorfield'),
+      heightField: definition.get('heightfield'),
       symbolPlacement: parseSymbolPlacement(definition.get('symbolplacement')),
       sprite: definition.get('sprite'),
       icon: definition.get('icon'),
@@ -304,7 +426,7 @@ export class OverlayService {
 
     const preset = this.getOverlayPreset(presetId);
 
-    if (!preset) {
+    if (!preset || isManagedOverlayPreset(preset)) {
       throw new Error(`No installed Places extension supplies the overlay preset "${presetId}": ${definition.source}`);
     }
 
@@ -314,7 +436,7 @@ export class OverlayService {
     const filter = parseVectorFilterDefinition(definition);
     const style = parseOverlayRenderStyle(definition, 'style');
     const hoverStyle = parseOverlayRenderStyle(definition, 'hoverstyle');
-    const popup = parsePopupContentConfig(definition.getRaw?.('popup'), `${definition.source}.popup`);
+    const popup = parsePopupContentConfig(definition.getRaw('popup'), `${definition.source}.popup`);
 
     return expandVectorTileOverlayPreset(preset, {
       source: definition.source,
@@ -327,34 +449,15 @@ export class OverlayService {
     });
   }
 
-  private async loadVectorTileJson(url: string, source: string): Promise<ResolvedTileJson> {
-    const active = this.tileJsonLoads.get(url);
-
-    if (active) return active;
-    const request = this.loadVectorTileJsonUncached(url, source);
-
-    this.tileJsonLoads.set(url, request);
-
+  private async loadVectorTileJson(url: string, source: string, forceRefresh: boolean): Promise<ResolvedTileJson> {
     try {
-      return await request;
-    } finally {
-      if (this.tileJsonLoads.get(url) === request) this.tileJsonLoads.delete(url);
-    }
-  }
+      const tileJson = await TileJsonLayerIndex.instance.resolve(url, forceRefresh);
 
-  private async loadVectorTileJsonUncached(url: string, source: string): Promise<ResolvedTileJson> {
-    try {
-      const response = await requestUrl({ url });
-      const tileJson = parseTileJson(JSON.parse(response.text) as Record<string, unknown>, url);
-
-      // Rendering a block is the cheapest way to warm the editor's layer index:
-      // the document is already in hand, and completion for this tileset is
-      // immediate instead of firing its own request on the first keystroke.
       TileJsonLayerIndex.instance.record(url, tileJson);
 
       return tileJson;
     } catch (error) {
-      throw new Error(`Failed to load TileJSON for ${source}: ${getErrorMessage(error)}`);
+      throw new Error(`Failed to load TileJSON for ${source}: ${getErrorMessage(error)}`, { cause: error });
     }
   }
 
@@ -362,8 +465,6 @@ export class OverlayService {
     geojson: GeoJSON.GeoJSON,
     template: string,
     source: string,
-    includeFeature: (feature: GeoJSON.Feature) => boolean = () => true,
-    markWaypointTemplate = false,
   ): Promise<GeoJSON.FeatureCollection> {
     const features = getGeoJsonFeatures(geojson);
 
@@ -371,22 +472,12 @@ export class OverlayService {
     // flattening keeps each label point adjacent to its feature, matching the
     // ordering of the old sequential loop.
     const entries = await Promise.all(features.map(async (feature, index): Promise<GeoJSON.Feature[]> => {
-      if (!feature.geometry || feature.properties?.route_label_point || !includeFeature(feature)) {
+      if (!feature.geometry || feature.properties?.route_label_point || feature.properties?._placesGpxWaypoint === true) {
         return [feature];
       }
 
       const label = await resolveGeoJsonFeatureLabel(template, feature, index, source);
-      const featureWithLabel = label || markWaypointTemplate
-        ? {
-          ...feature,
-          properties: {
-            ...(feature.properties ?? {}),
-            ...(label ? { _placesLabel: label } : {}),
-            ...(markWaypointTemplate ? { _placesWaypointLabelApplied: true } : {}),
-          },
-        }
-        : feature;
-
+      const featureWithLabel = label ? { ...feature, properties: { ...feature.properties, _placesLabel: label } } : feature;
       const coordinate = getGeoJsonLabelCoordinate(feature.geometry);
 
       if (!coordinate || !label) {
@@ -420,7 +511,7 @@ export class OverlayService {
 
     if (!file) return null;
 
-    const source: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.["Overlay Source"];
+    const source: unknown = readOverlayFields(this.app.metadataCache.getFileCache(file)?.frontmatter).source.value;
 
     if (typeof source !== 'string') return null;
 
@@ -468,37 +559,19 @@ export class OverlayService {
     const url = await this.resolveImageUrl(imagePath);
 
     if (boundsValue) {
-      const coords = parseNumberList(boundsValue, 4, 'Image overlay bounds');
-
       return {
         type: 'image',
         url,
-        bounds: {
-          swLat: coords[0],
-          swLng: coords[1],
-          neLat: coords[2],
-          neLng: coords[3]
-        },
+        bounds: parseImageOverlayBounds(boundsValue),
         style,
         source: imagePath
       };
     }
 
-    const coords = parseNumberList(cornersValue ?? '', 8, 'Image overlay corners');
-
     return {
       type: 'image',
       url,
-      corners: {
-        nwLat: coords[0],
-        nwLng: coords[1],
-        neLat: coords[2],
-        neLng: coords[3],
-        seLat: coords[4],
-        seLng: coords[5],
-        swLat: coords[6],
-        swLng: coords[7]
-      },
+      corners: parseImageOverlayCorners(cornersValue ?? ''),
       style,
       source: imagePath
     };
@@ -515,7 +588,7 @@ export class OverlayService {
 
         return `data:${contentType};base64,${bytesToBase64(new Uint8Array(response.arrayBuffer))}`;
       } catch (error) {
-        throw new Error(`Failed to fetch image ${path}: ${getErrorMessage(error)}`);
+        throw new Error(`Failed to fetch image ${path}: ${getErrorMessage(error)}`, { cause: error });
       }
     }
 
@@ -541,7 +614,7 @@ export class OverlayService {
 
         return isFit ? bytesToBase64(new Uint8Array(response.arrayBuffer)) : response.text;
       } catch (error) {
-      throw new Error("Failed to fetch from URL " + path + ": " + getErrorMessage(error));
+        throw new Error("Failed to fetch from URL " + path + ": " + getErrorMessage(error), { cause: error });
       }
     }
 
@@ -555,117 +628,50 @@ export class OverlayService {
   }
 
   private parseAndValidateGeoJson(content: string, path: string): GeoJSON.GeoJSON {
-    let geojson: { type?: string; [key: string]: unknown };
+    let geojson: unknown;
 
     try {
-      geojson = JSON.parse(content) as { type?: string; [key: string]: unknown };
+      geojson = JSON.parse(content);
     } catch (error) {
-      throw new Error("Invalid JSON in " + path + ": " + getErrorMessage(error));
+      throw new Error("Invalid JSON in " + path + ": " + getErrorMessage(error), { cause: error });
     }
 
-    if (!geojson.type) {
+    const type = isRecord(geojson) ? geojson.type : undefined;
+
+    if (!type) {
       throw new Error(`Invalid GeoJSON: missing type property in ${path}`);
     }
 
-    const validTypes = ['Feature', 'FeatureCollection', 'Point', 'LineString', 'Polygon',
-                        'MultiPoint', 'MultiLineString', 'MultiPolygon', 'GeometryCollection'];
-
-    if (!validTypes.includes(geojson.type)) {
-      throw new Error(`Invalid GeoJSON type: ${String(geojson.type)} in ${path}`);
+    if (!isGeoJson(geojson)) {
+      throw new Error(`Invalid GeoJSON type: ${scalarToString(type)} in ${path}`);
     }
 
-    return geojson as unknown as GeoJSON.GeoJSON;
+    return geojson;
   }
 
   private convertTrackFileToGeoJson(content: string, path: string, format: TrackFileFormat): GeoJSON.GeoJSON {
     try {
-      const trackData = parseTrackFile(content, format);
-
-      return this.trackDataService.trackDataToGeoJson(trackData);
+      return convertOverlaySourceToGeoJson(content, format, { deferTrackData: true }).geojson;
     } catch (error) {
-      throw new Error(`Failed to parse ${format.toUpperCase()} file ${path}: ${getErrorMessage(error)}`);
+      throw new Error(`Failed to parse ${format.toUpperCase()} file ${path}: ${getErrorMessage(error)}`, { cause: error });
     }
   }
 
   // Expects columns: Latitude/lat, Longitude/lng/lon, optional: name, description, icon
   private convertCsvToGeoJson(content: string, path: string): GeoJSON.GeoJSON {
     try {
-      const parsedCsv = parseCsvCoordinates(content, `CSV file ${path}`);
-      const { header } = parsedCsv;
-      const nameIndex = header.indexOf('name');
-      const descIndex = header.findIndex(col => col === 'description' || col === 'desc');
-      const iconIndex = header.indexOf('icon');
-
-      const features: GeoJSON.Feature[] = [];
-      const trackCoordinates: number[][] = [];
-
-      for (const row of parsedCsv.rows) {
-        const coords: number[] = [row.longitude, row.latitude];
-
-        if (row.elevation !== undefined) {
-          coords.push(row.elevation);
-        }
-
-        trackCoordinates.push(coords);
-
-        const name = nameIndex !== -1 ? row.values[nameIndex]?.trim() : undefined;
-        const description = descIndex !== -1 ? row.values[descIndex]?.trim() : undefined;
-        const icon = iconIndex !== -1 ? row.values[iconIndex]?.trim() : undefined;
-
-        if (name || icon) {
-          features.push({
-            type: 'Feature',
-            properties: {
-              ...conditionalProps({ name, description }),
-              ...(icon && { icon, 'marker-symbol': icon })
-            },
-            geometry: {
-              type: 'Point',
-              coordinates: coords
-            }
-          });
-        }
-      }
-
-      if (trackCoordinates.length > 1 && features.length === 0) {
-        features.push({
-          type: 'Feature',
-          properties: {
-            name: getFileNameWithoutExtension(path, path, /\.csv$/i),
-            stroke: TRACK_STYLE_DEFAULTS.color,
-            'stroke-width': 3,
-            'stroke-opacity': 0.8
-          },
-          geometry: {
-            type: 'LineString',
-            coordinates: trackCoordinates
-          }
-        });
-      } else if (trackCoordinates.length === 1 && features.length === 0) {
-        features.push({
-          type: 'Feature',
-          properties: {},
-          geometry: {
-            type: 'Point',
-            coordinates: trackCoordinates[0]
-          }
-        });
-      }
-
-      if (features.length === 0) {
-        throw new Error(`No valid coordinates found in CSV file ${path}`);
-      }
-
-      return {
-        type: 'FeatureCollection',
-        features
-      };
+      return convertCsvToGeoJson(content, { deferTrackData: true }, {
+        name: getFileNameWithoutExtension(path, path, /\.csv$/i),
+        stroke: TRACK_STYLE_DEFAULTS.color,
+        'stroke-width': 3,
+        'stroke-opacity': 0.8,
+      }).geojson;
     } catch (error) {
       if (error instanceof Error && error.message.includes(path)) {
         throw error;
       }
 
-      throw new Error("Failed to parse CSV file " + path + ": " + getErrorMessage(error));
+      throw new Error("Failed to parse CSV file " + path + ": " + getErrorMessage(error), { cause: error });
     }
   }
 
@@ -677,10 +683,30 @@ export class OverlayService {
       case 'gpx': return this.convertTrackFileToGeoJson(content, path, 'gpx');
       case 'fit': return this.convertTrackFileToGeoJson(content, path, 'fit');
       case 'csv': return this.convertCsvToGeoJson(content, path);
-      default:
+      case 'image':
+      case 'md':
+      case 'polyline':
+      case 'unknown':
         throw new Error(`Unable to determine file format for ${path}. Supported formats: .geojson, .json, .gpx, .fit, .csv, .md`);
     }
   }
+}
+
+export async function prepareWaypointLabels(
+  geojson: GeoJSON.GeoJSON, source: string, template = DEFAULT_WAYPOINT_LABEL_TEMPLATE,
+): Promise<GeoJSON.FeatureCollection> {
+  if (!hasGpxWaypoints(geojson)) {
+    return geojson.type === 'FeatureCollection' ? geojson : { type: 'FeatureCollection', features: getGeoJsonFeatures(geojson) };
+  }
+
+  const labeled = await Promise.all(getGeoJsonFeatures(geojson).map(async (feature, index) => {
+    if (feature.properties?._placesGpxWaypoint !== true) return feature;
+    const label = await resolveGeoJsonFeatureLabel(template, feature, index, source);
+
+    return { ...feature, properties: { ...feature.properties, _placesLabel: label } };
+  }));
+
+  return { type: 'FeatureCollection', features: labeled };
 }
 
 async function resolveGeoJsonFeatureLabel(template: string, feature: GeoJSON.Feature, index: number, source: string): Promise<string> {
@@ -774,12 +800,13 @@ export interface ExpandedOverlayDefinition {
   // The un-stringified parsed value for a key, preserving YAML arrays and
   // objects (e.g. a raw MapLibre `filter` expression). `get` flattens everything
   // to a string; `getRaw` is how structured settings survive to the parser.
-  getRaw?(key: string): unknown;
+  getRaw(key: string): unknown;
 }
 
-export function inferOverlayKind(definition: ExpandedOverlayDefinition): 'geodata' | 'image' | 'vector-tile' {
+export function inferOverlayKind(definition: ExpandedOverlayDefinition): 'geodata' | 'image' | 'vector-tile' | 'raster-tile' {
   const explicit = definition.get('type');
 
+  if (explicit === 'raster-tile') return 'raster-tile';
   if (explicit === 'image') return 'image';
   if (explicit === 'vector-tile' || explicit === 'vector') return 'vector-tile';
   if (explicit === 'geojson' || explicit === 'geodata') return 'geodata';
@@ -800,7 +827,7 @@ export function inferOverlayKind(definition: ExpandedOverlayDefinition): 'geodat
     return 'vector-tile';
   }
 
-  if (overlayPath && isPmtilesPath(overlayPath)) {
+  if (overlayPath && isPmtilesPath(overlayPath.split('?')[0])) {
     return 'vector-tile';
   }
 
@@ -808,15 +835,15 @@ export function inferOverlayKind(definition: ExpandedOverlayDefinition): 'geodat
     ? 'image' : 'geodata';
 }
 
-function normalizeOverlayDefinitions(settingName: string, setting: unknown, getSource?: (group: { values: Map<string, string> }) => string | undefined): ExpandedOverlayDefinition[] {
+function normalizeOverlayDefinitions(settingName: string, setting: unknown): ExpandedOverlayDefinition[] {
   if (Array.isArray(setting) || isRecord(setting)) {
-    return parseStructuredOverlayDefinitions(settingName, setting, getSource);
+    return parseStructuredOverlayDefinitions(settingName, setting);
   }
 
   throw new Error(`${settingName} must be a YAML object or list, not a string.`);
 }
 
-function parseStructuredOverlayDefinitions(settingName: string, setting: Record<string, unknown> | unknown[], getSource?: (group: { values: Map<string, string> }) => string | undefined): ExpandedOverlayDefinition[] {
+function parseStructuredOverlayDefinitions(settingName: string, setting: Record<string, unknown> | unknown[]): ExpandedOverlayDefinition[] {
   const items = Array.isArray(setting) ? setting : [setting];
 
   if (items.length === 0) {
@@ -848,10 +875,8 @@ function parseStructuredOverlayDefinitions(settingName: string, setting: Record<
       throw new Error(`Invalid ${settingName} item ${index + 1}`);
     }
 
-    const group = { values };
-
     return {
-      source: getSource?.(group) ?? values.get('name') ?? values.get('path') ?? `${settingName} item ${index + 1}`,
+      source: values.get('name') ?? values.get('path') ?? values.get('preset') ?? values.get('tiles') ?? values.get('url') ?? `${settingName} item ${index + 1}`,
       get: (key: string) => values.get(normalizeVectorOptionKey(key)),
       getRaw: (key: string) => rawValues.get(normalizeVectorOptionKey(key)),
     };
@@ -882,10 +907,10 @@ function parseStringListOption(value: string | undefined): string[] {
 }
 
 function parseVectorLayerType(value: string | undefined): VectorTileLayerType {
-  if (value === 'fill' || value === 'circle' || value === 'line' || value === 'symbol') return value;
+  if (value === 'fill-extrusion' || value === 'heatmap' || value === 'fill' || value === 'circle' || value === 'line' || value === 'symbol') return value;
   if (!value) return 'line';
 
-  throw new Error(`Unsupported vector tile layer type: ${value}. Expected line, fill, circle, or symbol.`);
+  throw new Error(`Unsupported vector tile layer type: ${value}. Expected line, fill, fill-extrusion, heatmap, circle or symbol.`);
 }
 
 function parseSymbolPlacement(value: string | undefined): 'point' | 'line' | 'line-center' | undefined {
@@ -893,21 +918,6 @@ function parseSymbolPlacement(value: string | undefined): 'point' | 'line' | 'li
   if (value === 'point' || value === 'line' || value === 'line-center') return value;
 
   throw new Error(`Unsupported symbolPlacement: ${value}. Expected point, line, or line-center.`);
-}
-
-function parseBooleanOption(value: string | undefined): boolean {
-  return value?.trim().toLowerCase() === 'true';
-}
-
-// The `visible:` entry option: default visible; anything but true/false is an error.
-function parseVisibleOption(value: string | undefined): boolean {
-  if (value === undefined || value.trim() === '') return true;
-  const normalized = value.trim().toLowerCase();
-
-  if (normalized === 'true') return true;
-  if (normalized === 'false') return false;
-
-  throw new Error(`Expected visible to be true or false, received: ${value}`);
 }
 
 function parseNumberOption(value: string | undefined): number | undefined {
@@ -941,7 +951,7 @@ export function parseOverlayRenderStyle(definition: ExpandedOverlayDefinition, p
     dashArray: parseVectorTileDashArray(get('dasharray')),
     fillColor: get('fillcolor'),
     fillOpacity: parseNumberOption(get('fillopacity')),
-    circleRadius: parseNumberOption(get('circleradius') ?? get('radius')),
+    circleRadius: parseNumberOption(get('circleradius')),
     strokeColor: get('strokecolor'),
     strokeWidth: parseNumberOption(get('strokewidth')),
     strokeOpacity: parseNumberOption(get('strokeopacity')),
@@ -957,7 +967,7 @@ export function parseOverlayRenderStyle(definition: ExpandedOverlayDefinition, p
 }
 
 function parseVectorFilterDefinition(definition: ExpandedOverlayDefinition): VectorTileFilter | undefined {
-  const rawFilter = definition.getRaw ? definition.getRaw('filter') : definition.get('filter');
+  const rawFilter = definition.getRaw('filter');
 
   if (Array.isArray(rawFilter)) return rawFilter as VectorTileFilter;
   if (typeof rawFilter !== 'string' || rawFilter.trim() === '') return undefined;

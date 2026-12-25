@@ -18,5 +18,5 @@ export function getPage(id: PageId) {
 }
 
 export function getAllPageIds(): PageId[] {
-  return Object.keys(pages) as PageId[];
+  return [add_places_methods.pageId];
 }

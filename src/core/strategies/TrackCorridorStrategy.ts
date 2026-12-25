@@ -1,8 +1,7 @@
-import { Coordinate, DistanceCalculator, PlacesBoundingBox, numericRange } from "places-shared/worker-safe";
+import { Coordinate, DistanceCalculator, PlacesBoundingBox, numericRange, MapPlace, ColorSchemes, createSegmentOverlayPlace, parseTrackLineStyle, createBoundsAnchors } from "places-shared/worker-safe";
 import { METERS_PER_DEGREE_LAT } from "./spatial";
 import { IFrequencyStrategy, FrequencyTrackData, FrequencyAnalysisResult, StrategyOptions, FrequencySegment } from "./IFrequencyStrategy";
-import { SegmentStrategyBase } from "./SegmentStrategyBase";
-import { CoordinateSimplifier } from "./CoordinateSimplifier";
+import * as CoordinateSimplifier from "./CoordinateSimplifier";
 import { getDeviceOptimalSettings } from "./DeviceSettings";
 import { LoopYieldController } from "./LoopYieldController";
 import { StrategyTimings } from "./StrategyTimings";
@@ -15,21 +14,9 @@ const logger = {
   },
 };
 
-interface TrackCorridorStrategyConfig {
-  corridorToleranceM: number;
-  duplicateToleranceM: number;
-  consumeToleranceM: number;
-  presenceGapClosePoints: number;
-  presenceIslandDropPoints: number;
-  maxGapM: number;
-  selfRevisitMinPathM: number;
-  boundaryOverlapM: number;
-  parallelSliverMaxEscapeFraction: number;
-  minSegmentLengthM: number;
-  minSegmentPoints: number;
-}
+const WORKER_YIELD_MS = 100;
 
-const DEFAULT_TRACK_CORRIDOR_CONFIG: TrackCorridorStrategyConfig = {
+const CORRIDOR_CONFIG = {
   corridorToleranceM: 50,
   duplicateToleranceM: 60,
   consumeToleranceM: 30,
@@ -103,20 +90,40 @@ export class ContributorSetRegistry {
   }
 }
 
-export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequencyStrategy {
+export class TrackCorridorStrategy implements IFrequencyStrategy {
   readonly name = "track-corridor";
   readonly outputType = "segments" as const;
 
-  constructor(private readonly config: TrackCorridorStrategyConfig = DEFAULT_TRACK_CORRIDOR_CONFIG) {
-    super();
-  }
+  convertToMapPlaces(result: FrequencyAnalysisResult, colorScheme: string, lineWidth: number = 3, lineStyle?: string, fixedOpacity?: number): MapPlace[] {
+    const places: MapPlace[] = [];
+    const lineAppearance = parseTrackLineStyle(lineStyle);
+    const { segments } = result;
+    const polylineOpacity = fixedOpacity ?? 0.9;
 
-  protected getStrategyName(): string {
-    return this.name;
-  }
+    for (const segment of segments) {
+      const color = ColorSchemes.getHeatmapColor(segment.normalizedScore, colorScheme);
 
-  protected getDefaultOpacity(): number | undefined {
-    return 0.9;
+      const segCoords = segment.coordinates;
+      const geoJsonCoords = new Array<[number, number]>(segCoords.length);
+
+      for (let i = 0; i < segCoords.length; i++) {
+        geoJsonCoords[i] = [segCoords[i].longitude, segCoords[i].latitude];
+      }
+
+      places.push(createSegmentOverlayPlace({
+        coordinates: geoJsonCoords,
+        color,
+        weight: lineWidth,
+        opacity: polylineOpacity,
+        ...lineAppearance,
+        name: "Frequency: " + segment.frequency,
+        metadata: { frequency: segment.frequency, contributingFiles: segment.contributingFiles || [] }
+      }));
+    }
+
+    places.push(...createBoundsAnchors(segments.length ? result.bounds : new PlacesBoundingBox()));
+
+    return places;
   }
 
   async analyze(tracks: FrequencyTrackData[], options: StrategyOptions): Promise<FrequencyAnalysisResult> {
@@ -124,22 +131,28 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
       return { segments: [], bounds: { minLat: 0, maxLat: 0, minLng: 0, maxLng: 0 } };
     }
 
+    const firstByFile = new Map<string, number>();
+    const sourceIds = tracks.map(({ sourceFile }, index) => {
+      if (!firstByFile.has(sourceFile)) firstByFile.set(sourceFile, index);
+
+      return firstByFile.get(sourceFile)!;
+    });
     const totalPoints = tracks.reduce((sum, t) => sum + t.coordinates.length, 0);
     const { onProgress, minFrequency, maxSegments } = options;
     const timings = new StrategyTimings();
     const registry = new ContributorSetRegistry();
 
     onProgress?.("Building spatial index...");
-    const edgeGrid = timings.measure('indexBuilding', () => this.buildEdgeGrid(tracks));
+    const edgeGrid = timings.measure('indexBuilding', () => this.buildEdgeGrid(tracks, sourceIds));
 
     try {
-      const pointSetIds = await timings.measureAsync('phase1_contributors', () => this.computeContributorSets(tracks, edgeGrid, registry, onProgress));
+      const pointSetIds = await timings.measureAsync('phase1_contributors', () => this.computeContributorSets(tracks, edgeGrid, registry, sourceIds, onProgress));
 
       const runs = timings.measure('phase2_segmentation', () => this.splitIntoRuns(tracks, pointSetIds, registry, Math.max(2, minFrequency)));
 
-      const segments = await timings.measureAsync('phase3_claimedTrim', () => this.emitNonOverlappingSegments(runs, tracks, registry, onProgress));
+      const segments = await timings.measureAsync('phase3_claimedTrim', () => this.emitNonOverlappingSegments(runs, tracks, registry, sourceIds, onProgress));
 
-      const { limitedSegments, bounds } = timings.measure('finalization', () => this.finalize(segments, maxSegments, options.isMobile ?? false));
+      const { limitedSegments, bounds } = timings.measure('finalization', () => this.finalize(segments, maxSegments, options.isMobile));
 
       const total = timings.totalElapsed();
 
@@ -160,20 +173,21 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
     }
   }
 
-  private buildEdgeGrid(tracks: FrequencyTrackData[]): SpatialEdgeGrid {
-    const cellSizeDegrees = Math.max(0.0001, this.config.corridorToleranceM / METERS_PER_DEGREE_LAT);
+  private buildEdgeGrid(tracks: FrequencyTrackData[], sourceIds: number[]): SpatialEdgeGrid {
+    const cellSizeDegrees = Math.max(0.0001, CORRIDOR_CONFIG.corridorToleranceM / METERS_PER_DEGREE_LAT);
     const grid = new SpatialEdgeGrid(cellSizeDegrees);
 
     for (let i = 0; i < tracks.length; i++) {
-      grid.addPolyline(tracks[i].coordinates, i);
+      grid.addPolyline(tracks[i].coordinates, sourceIds[i]);
     }
 
     return grid;
   }
 
-  private async computeContributorSets(tracks: FrequencyTrackData[], edgeGrid: SpatialEdgeGrid, registry: ContributorSetRegistry, onProgress?: (message: string) => void): Promise<Int32Array[]> {
-    const yieldController = new LoopYieldController({ batchSize: 1, maxIntervalMs: 250 });
+  private async computeContributorSets(tracks: FrequencyTrackData[], edgeGrid: SpatialEdgeGrid, registry: ContributorSetRegistry, sourceIds: number[], onProgress?: (message: string) => void): Promise<Int32Array[]> {
+    const yieldController = new LoopYieldController(WORKER_YIELD_MS);
     const pointSetIds: Int32Array[] = [];
+    const nearbyTracks = new Set<number>();
 
     for (let trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
       const coords = tracks[trackIndex].coordinates;
@@ -181,10 +195,9 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
       const presenceByTrack = new Map<number, number[]>();
 
       for (let pointIndex = 0; pointIndex < coords.length; pointIndex++) {
-        const nearbyTracks = edgeGrid.findTracksNear(coords[pointIndex], this.config.corridorToleranceM);
+        edgeGrid.findTracksNear(coords[pointIndex], CORRIDOR_CONFIG.corridorToleranceM, nearbyTracks, sourceIds[trackIndex]);
 
         for (const otherIndex of nearbyTracks) {
-          if (otherIndex === trackIndex) continue;
           let indices = presenceByTrack.get(otherIndex);
 
           if (!indices) {
@@ -196,7 +209,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
         }
       }
 
-      const contributorsPerPoint: number[][] = Array.from({ length: coords.length }, () => [trackIndex]);
+      const contributorsPerPoint: number[][] = Array.from({ length: coords.length }, () => [sourceIds[trackIndex]]);
 
       for (const [otherIndex, indices] of presenceByTrack) {
         for (const pointIndex of this.smoothPresence(indices, coords.length)) {
@@ -214,7 +227,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
 
       onProgress?.(`Analyzing... ${((trackIndex + 1) / tracks.length * 70).toFixed(0)}%`);
 
-      await yieldController.yieldIfNeeded(trackIndex);
+      await yieldController.yieldIfNeeded();
     }
 
     return pointSetIds;
@@ -229,7 +242,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
       const prev = sortedIndices[i - 1];
       const current = sortedIndices[i];
 
-      if (current - prev <= this.config.presenceGapClosePoints + 1) {
+      if (current - prev <= CORRIDOR_CONFIG.presenceGapClosePoints + 1) {
         for (let fill = prev + 1; fill <= current; fill++) {
           closed.push(fill);
         }
@@ -248,7 +261,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
       const runLength = i - runStart;
       const touchesTrackEnd = closed[runStart] === 0 || closed[i - 1] === pointCount - 1;
 
-      if (runLength > this.config.presenceIslandDropPoints || touchesTrackEnd) {
+      if (runLength > CORRIDOR_CONFIG.presenceIslandDropPoints || touchesTrackEnd) {
         for (let j = runStart; j < i; j++) {
           result.push(closed[j]);
         }
@@ -271,7 +284,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
 
       for (let i = 1; i <= coords.length; i++) {
         const isGapBreak = i < coords.length
-          && DistanceCalculator.haversineDistanceMeters(coords[i - 1].latitude, coords[i - 1].longitude, coords[i].latitude, coords[i].longitude) > this.config.maxGapM;
+          && DistanceCalculator.haversineDistanceMeters(coords[i - 1].latitude, coords[i - 1].longitude, coords[i].latitude, coords[i].longitude) > CORRIDOR_CONFIG.maxGapM;
         const boundary = i === coords.length || isGapBreak || setIds[i] !== setIds[runStart];
 
         if (!boundary) continue;
@@ -307,7 +320,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
       const a = coords[left.endIndex];
       const b = coords[right.startIndex];
 
-      return DistanceCalculator.haversineDistanceMeters(a.latitude, a.longitude, b.latitude, b.longitude) <= this.config.maxGapM;
+      return DistanceCalculator.haversineDistanceMeters(a.latitude, a.longitude, b.latitude, b.longitude) <= CORRIDOR_CONFIG.maxGapM;
     };
 
     const intersectionSize = (setIdA: number, setIdB: number): number => {
@@ -341,7 +354,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
           continue;
         }
 
-        if (run.lengthM >= this.config.minSegmentLengthM) continue;
+        if (run.lengthM >= CORRIDOR_CONFIG.minSegmentLengthM) continue;
 
         const previous = i > 0 && contiguous(runs[i - 1], run) ? runs[i - 1] : null;
         const next = i + 1 < runs.length && contiguous(run, runs[i + 1]) ? runs[i + 1] : null;
@@ -374,12 +387,12 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
     return runs;
   }
 
-  private async emitNonOverlappingSegments(runs: CorridorRun[], tracks: FrequencyTrackData[], registry: ContributorSetRegistry, onProgress?: (message: string) => void): Promise<FrequencySegment[]> {
+  private async emitNonOverlappingSegments(runs: CorridorRun[], tracks: FrequencyTrackData[], registry: ContributorSetRegistry, sourceIds: number[], onProgress?: (message: string) => void): Promise<FrequencySegment[]> {
     runs.sort((a, b) => registry.size(b.setId) - registry.size(a.setId) || b.lengthM - a.lengthM);
 
-    const cellSizeDegrees = Math.max(0.0001, this.config.duplicateToleranceM / METERS_PER_DEGREE_LAT);
-    const claimedGrid = new SpatialRadiusGrid<{ setId: number }>(cellSizeDegrees);
-    const yieldController = new LoopYieldController({ batchSize: 25, maxIntervalMs: 250 });
+    const cellSizeDegrees = Math.max(0.0001, CORRIDOR_CONFIG.duplicateToleranceM / METERS_PER_DEGREE_LAT);
+    const claimedGrid = new SpatialRadiusGrid<number>(cellSizeDegrees);
+    const yieldController = new LoopYieldController(WORKER_YIELD_MS);
     const segments: FrequencySegment[] = [];
 
     const allPointsGrid = new SpatialRadiusGrid<{ trackIndex: number; pointIndex: number }>(cellSizeDegrees);
@@ -406,54 +419,44 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
         const a = coords[run.startIndex + i - 1];
         const b = coords[run.startIndex + i];
 
-        pathM[i] = pathM[i - 1] + (DistanceCalculator.haversineDistanceMeters(a.latitude, a.longitude, b.latitude, b.longitude) as number);
+        pathM[i] = pathM[i - 1] + (DistanceCalculator.haversineDistanceMeters(a.latitude, a.longitude, b.latitude, b.longitude));
       }
 
-      const selfGrid = new SpatialRadiusGrid<{ pathM: number }>(cellSizeDegrees);
+      const selfGrid = new SpatialRadiusGrid<number>(cellSizeDegrees);
       const claimDropped = new Uint8Array(pointCount);
       const selfDropped = new Uint8Array(pointCount);
       const nearClaim = new Uint8Array(pointCount);
       const supersetNear = new Uint8Array(pointCount);
-      const connectorProbeRadiusM = this.config.duplicateToleranceM * 1.5;
+      const connectorProbeRadiusM = CORRIDOR_CONFIG.duplicateToleranceM * 1.5;
 
       for (let i = 0; i < pointCount; i++) {
         const point = coords[run.startIndex + i];
 
-        const revisits = selfGrid.findNearby(point.latitude, point.longitude, this.config.duplicateToleranceM);
-        let isRevisit = false;
-
-        for (const entry of revisits) {
-          if (pathM[i] - entry.data.pathM > this.config.selfRevisitMinPathM) {
-            isRevisit = true;
-            break;
-          }
-        }
+        const isRevisit = selfGrid.visitNearby(point.latitude, point.longitude, CORRIDOR_CONFIG.duplicateToleranceM,
+          previousPathM => pathM[i] - previousPathM > CORRIDOR_CONFIG.selfRevisitMinPathM);
 
         if (isRevisit) {
           selfDropped[i] = 1;
           continue;
         }
 
-        selfGrid.add(point.latitude, point.longitude, { pathM: pathM[i] });
+        selfGrid.add(point.latitude, point.longitude, pathM[i]);
 
         if (consumed[run.trackIndex][run.startIndex + i]) {
           claimDropped[i] = 1;
         }
 
-        const claims = claimedGrid.findNearby(point.latitude, point.longitude, connectorProbeRadiusM);
-
-        for (const claim of claims) {
-          if (!registry.isSubset(run.setId, claim.data.setId)) continue;
+        claimedGrid.visitNearby(point.latitude, point.longitude, connectorProbeRadiusM, (setId, distance) => {
+          if (!registry.isSubset(run.setId, setId)) return;
           nearClaim[i] = 1;
 
-          if (claim.distance <= this.config.duplicateToleranceM) {
+          if (distance <= CORRIDOR_CONFIG.duplicateToleranceM) {
             supersetNear[i] = 1;
+            if (setId === run.setId) claimDropped[i] = 1;
 
-            if (claim.data.setId === run.setId) {
-              claimDropped[i] = 1;
-            }
+            return claimDropped[i] === 1;
           }
-        }
+        });
       }
 
       const stretches = this.collectSurvivingStretches(claimDropped, selfDropped, nearClaim, supersetNear, pathM);
@@ -468,13 +471,13 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
         for (let j = stretch.start; j <= stretch.end; j++) {
           const point = coords[run.startIndex + j];
 
-          claimedGrid.add(point.latitude, point.longitude, { setId: run.setId });
+          claimedGrid.add(point.latitude, point.longitude, run.setId);
 
-          for (const entry of allPointsGrid.findNearby(point.latitude, point.longitude, this.config.consumeToleranceM)) {
-            if (contributorSet.has(entry.data.trackIndex)) {
-              consumed[entry.data.trackIndex][entry.data.pointIndex] = 1;
+          allPointsGrid.visitNearby(point.latitude, point.longitude, CORRIDOR_CONFIG.consumeToleranceM, entry => {
+            if (contributorSet.has(sourceIds[entry.trackIndex])) {
+              consumed[entry.trackIndex][entry.pointIndex] = 1;
             }
-          }
+          });
         }
       }
 
@@ -482,7 +485,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
         onProgress?.(`Analyzing... ${(70 + (runIdx / runs.length) * 25).toFixed(0)}%`);
       }
 
-      await yieldController.yieldIfNeeded(runIdx);
+      await yieldController.yieldIfNeeded();
     }
 
     return segments;
@@ -503,8 +506,8 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
         const corePoints = i - coreStart;
         const coreLengthM = pathM[i - 1] - pathM[coreStart];
 
-        if (corePoints >= this.config.minSegmentPoints) {
-          if (coreLengthM >= this.config.minSegmentLengthM) {
+        if (corePoints >= CORRIDOR_CONFIG.minSegmentPoints) {
+          if (coreLengthM >= CORRIDOR_CONFIG.minSegmentLengthM) {
             if (!this.isParallelSliver(supersetNear, coreStart, i - 1)) {
               stretches.push({ start: coreStart, end: i - 1 });
             }
@@ -530,13 +533,13 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
     for (const stretch of stretches) {
       let start = stretch.start;
 
-      while (start - 1 >= 0 && claimDropped[start - 1] && !selfDropped[start - 1] && (start === stretch.start || pathM[stretch.start] - pathM[start - 1] <= this.config.boundaryOverlapM)) {
+      while (start - 1 >= 0 && claimDropped[start - 1] && !selfDropped[start - 1] && (start === stretch.start || pathM[stretch.start] - pathM[start - 1] <= CORRIDOR_CONFIG.boundaryOverlapM)) {
         start--;
       }
 
       let end = stretch.end;
 
-      while (end + 1 < pointCount && claimDropped[end + 1] && !selfDropped[end + 1] && (end === stretch.end || pathM[end + 1] - pathM[stretch.end] <= this.config.boundaryOverlapM)) {
+      while (end + 1 < pointCount && claimDropped[end + 1] && !selfDropped[end + 1] && (end === stretch.end || pathM[end + 1] - pathM[stretch.end] <= CORRIDOR_CONFIG.boundaryOverlapM)) {
         end++;
       }
 
@@ -575,7 +578,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
 
     const escapePoints = (lead - start) + (end - trail);
 
-    return escapePoints <= (end - start + 1) * this.config.parallelSliverMaxEscapeFraction;
+    return escapePoints <= (end - start + 1) * CORRIDOR_CONFIG.parallelSliverMaxEscapeFraction;
   }
 
   private buildSegment(run: CorridorRun, coords: Coordinate[], stretchStart: number, stretchEnd: number, registry: ContributorSetRegistry, tracks: FrequencyTrackData[]): FrequencySegment | null {
@@ -619,7 +622,7 @@ export class TrackCorridorStrategy extends SegmentStrategyBase implements IFrequ
     let length = 0;
 
     for (let i = startIndex + 1; i <= endIndex; i++) {
-      length += DistanceCalculator.haversineDistanceMeters(coords[i - 1].latitude, coords[i - 1].longitude, coords[i].latitude, coords[i].longitude) as number;
+      length += DistanceCalculator.haversineDistanceMeters(coords[i - 1].latitude, coords[i - 1].longitude, coords[i].latitude, coords[i].longitude);
     }
 
     return length;

@@ -1,5 +1,6 @@
 import { Coordinate, DistanceCalculator } from "places-shared/worker-safe";
-import { SpatialUtils } from "./SpatialUtils";
+import { SpatialBuckets } from "./SpatialBuckets";
+import * as SpatialUtils from "./SpatialUtils";
 
 interface IndexedEdge {
   start: Coordinate;
@@ -8,44 +9,54 @@ interface IndexedEdge {
 }
 
 export class SpatialEdgeGrid {
-  private grid: Map<string, IndexedEdge[]> = new Map();
+  private readonly grid = new SpatialBuckets<IndexedEdge>();
 
   constructor(private readonly cellSizeDegrees: number) {}
 
   addPolyline(coordinates: Coordinate[], trackIndex: number): void {
     for (let i = 0; i < coordinates.length - 1; i++) {
       const edge: IndexedEdge = { start: coordinates[i], end: coordinates[i + 1], trackIndex };
-      const latCellA = Math.floor(edge.start.latitude / this.cellSizeDegrees);
-      const lonCellA = Math.floor(edge.start.longitude / this.cellSizeDegrees);
-      const latCellB = Math.floor(edge.end.latitude / this.cellSizeDegrees);
-      const lonCellB = Math.floor(edge.end.longitude / this.cellSizeDegrees);
+      const x = edge.start.longitude / this.cellSizeDegrees;
+      const y = edge.start.latitude / this.cellSizeDegrees;
+      const endX = edge.end.longitude / this.cellSizeDegrees;
+      const endY = edge.end.latitude / this.cellSizeDegrees;
 
-      const minLatCell = Math.min(latCellA, latCellB);
-      const maxLatCell = Math.max(latCellA, latCellB);
-      const minLonCell = Math.min(lonCellA, lonCellB);
-      const maxLonCell = Math.max(lonCellA, lonCellB);
+      if (![x, y, endX, endY].every(Number.isFinite)) continue;
 
-      for (let latCell = minLatCell; latCell <= maxLatCell; latCell++) {
-        for (let lonCell = minLonCell; lonCell <= maxLonCell; lonCell++) {
-          const key = `${latCell},${lonCell}`;
-          let bucket = this.grid.get(key);
+      let col = Math.floor(x);
+      let row = Math.floor(y);
+      const lastCol = Math.floor(endX);
+      const lastRow = Math.floor(endY);
+      const dx = endX - x;
+      const dy = endY - y;
+      const stepX = Math.sign(dx);
+      const stepY = Math.sign(dy);
+      let nextX = dx ? (col + (dx > 0 ? 1 : 0) - x) / dx : Infinity;
+      let nextY = dy ? (row + (dy > 0 ? 1 : 0) - y) / dy : Infinity;
 
-          if (!bucket) {
-            bucket = [];
-            this.grid.set(key, bucket);
-          }
+      while (true) {
+        this.grid.add(row, col, edge);
 
-          bucket.push(edge);
+        if (col === lastCol && row === lastRow) break;
+        if (row === lastRow || (col !== lastCol && nextX < nextY)) {
+          col += stepX;
+          nextX += 1 / Math.abs(dx);
+        } else {
+          row += stepY;
+          nextY += 1 / Math.abs(dy);
         }
       }
     }
   }
 
-  findTracksNear(point: Coordinate, maxDistanceM: number): Set<number> {
-    const found = new Set<number>();
+  findTracksNear(point: Coordinate, maxDistanceM: number, found = new Set<number>(), exclude?: number): Set<number> {
+    found.clear();
+    const { latSpan, lonSpan } = SpatialUtils.neighborCellSpan(point.latitude, maxDistanceM, this.cellSizeDegrees);
+    const row = Math.floor(point.latitude / this.cellSizeDegrees);
+    const column = Math.floor(point.longitude / this.cellSizeDegrees);
 
-    this.forEachCandidateEdge(point, maxDistanceM, edge => {
-      if (found.has(edge.trackIndex)) return;
+    this.grid.visit(row, column, latSpan, lonSpan, edge => {
+      if (edge.trackIndex === exclude || found.has(edge.trackIndex)) return;
 
       if (DistanceCalculator.pointToSegmentDistanceMeters(point, edge.start, edge.end) <= maxDistanceM) {
         found.add(edge.trackIndex);
@@ -53,24 +64,6 @@ export class SpatialEdgeGrid {
     });
 
     return found;
-  }
-
-  private forEachCandidateEdge(point: Coordinate, maxDistanceM: number, visit: (edge: IndexedEdge) => void): void {
-    const { latSpan, lonSpan } = SpatialUtils.neighborCellSpan(point.latitude, maxDistanceM, this.cellSizeDegrees);
-    const centerLatCell = Math.floor(point.latitude / this.cellSizeDegrees);
-    const centerLonCell = Math.floor(point.longitude / this.cellSizeDegrees);
-
-    for (let dLat = -latSpan; dLat <= latSpan; dLat++) {
-      for (let dLon = -lonSpan; dLon <= lonSpan; dLon++) {
-        const bucket = this.grid.get(`${centerLatCell + dLat},${centerLonCell + dLon}`);
-
-        if (!bucket) continue;
-
-        for (const edge of bucket) {
-          visit(edge);
-        }
-      }
-    }
   }
 
   clear(): void {

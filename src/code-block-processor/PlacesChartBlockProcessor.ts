@@ -1,23 +1,27 @@
+import { createSelectableTrackChart } from '../services/ChartPointSelection';
+import { writePointParameter } from '../services/ParameterScopes';
+import type { ParameterScope } from "vaultquery/api";
 import { logger } from "places-shared/utils";
 import { BlockParameterSupport } from "../services/BlockParameters";
-import { parseCodeBlock } from 'places/core';
+import { trackNoteFields, parseCodeBlock } from 'places/core';
 import { App, MarkdownPostProcessorContext, normalizePath } from "obsidian";
-import { UnitsSystem, Kilometers, Meters, KilometersPerHour, MinutesPerKilometer, formatKmInSystem, formatMetersInSystem, formatKphInSystem, formatMinPerKmInSystem, meters } from "places-shared/units";
+import { UnitsSystem, Kilometers, Meters, KilometersPerHour, MinutesPerKilometer, formatKmInSystem, formatMetersInSystem, formatKphInSystem, formatMinPerKmInSystem, meters, km, kph, minPerKm } from "places-shared/units";
 import { getLegendPosition, createGradeLegend, createElevationLegend, getElevationRange } from 'places/core/charts';
 import { Utilities, renderError, getFileNameWithoutExtension, getErrorMessage } from "places-shared/utils";
 import PlacesPlugin from "../main";
 import { TrackData, TrackDataService } from "../services/TrackDataService";
 import { ChartService, ChartDataUnavailableError, NamedTrack } from 'places/core/charts';
-import { DEFAULT_GRADE_WINDOW, DEFAULT_SPEED_WINDOW, parseMetricWindow, NormalizedChartBlockSettings, normalizeChartBlockSettings } from "places-shared/settings";
-import { TRACK_PLAYBACK_POSITION_EVENT, TRACK_POINT_HOVER_EVENT, TRACK_POINT_SELECT_EVENT } from "places-shared/map";
-import { applyBlockWidth } from "places-shared/obsidian/ui";
-import { registerRefreshableCodeBlock, createTrackFileRefreshGuard } from "./RefreshableCodeBlock";
-import { disposeManagedChart, registerManagedChart } from "./ManagedChartRenderChild";
+import { DEFAULT_GRADE_WINDOW, DEFAULT_SPEED_WINDOW, parseMetricWindow } from 'places-shared/settings';
+import { NormalizedChartBlockSettings, normalizeChartBlockSettings } from 'places/core';
+import { applyBlockWidth, beginLoading, RenderStalenessGuard } from "places-shared/obsidian/ui";
+import { registerRefreshableCodeBlock, clearBlockOutput, createTrackFileRefreshGuard } from "./RefreshableCodeBlock";
+import { registerManagedChart } from "./ManagedChartRenderChild";
 import { parseNamedCoordinate } from "places-shared/geo";
-import { NoteParameterRegistry, QueryParameterState } from "../services/QueryParameterState";
-import { applyExternalParameterValue } from "../ui/ParameterStrip";
-import { MapRefreshService } from "../services/MapRefreshService";
-import { parseQueryParameterDefinitions } from "places/core";
+
+function replaceChartWithError(el: HTMLElement, error: Parameters<typeof renderError>[1]): void {
+  clearBlockOutput(el);
+  renderError(el, error);
+}
 
 export class PlacesChartBlockProcessor {
   private chartService: ChartService;
@@ -31,30 +35,20 @@ export class PlacesChartBlockProcessor {
   }
 
   async processCodeBlock(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
-    disposeManagedChart(el);
     const parsed = parseCodeBlock(source);
     const autoRefresh = parsed.settings.autorefresh;
     const rawPosition = parsed.settings.position;
     const positionParameter = typeof rawPosition === 'string'
       ? /^\s*\{parameter\.([A-Za-z_][A-Za-z0-9_-]*)\}\s*$/.exec(rawPosition)?.[1]
       : undefined;
-    const rawDefinitions = parsed.settings.queryParameters;
     const parameters = await this.blockParameters.apply(parsed, el, ctx);
+    const lifetime = new RenderStalenessGuard(el, ctx.sourcePath);
 
-    registerRefreshableCodeBlock({
-      autoRefresh,
-      source,
-      el,
-      ctx,
-      process: (src, container, context) => this.processCodeBlock(src, container, context),
-      shouldAutoRefresh: createTrackFileRefreshGuard(source, ctx.sourcePath,
-        (typeof parsed.settings.track1 === 'string' && parsed.settings.track1.trim() ? [parsed.settings.track1, parsed.settings.track2] : [])
-          .filter((value): value is string => typeof value === 'string' && value.trim() !== ''),
-        (input, sourcePath) => this.trackDataService.resolveTrackFile(input, sourcePath)),
-      ariaLabel: 'Refresh chart',
-      onError: error => logger.error('Refresh chart failed:', error),
-      usesParameters: parameters !== null,
-    });
+    ctx.addChild(lifetime);
+
+    const loading = beginLoading(el, { reserveSpace: true });
+
+    lifetime.register(loading.remove);
 
     try {
       const blockSettings = normalizeChartBlockSettings(parsed.settings, {
@@ -71,21 +65,35 @@ export class PlacesChartBlockProcessor {
       if (isComparisonMode) {
         await this.processComparisonChart(el, ctx, blockSettings, track1Setting, track2Setting);
       } else {
-        await this.processSingleChart(el, ctx, blockSettings, track1Setting, positionParameter, rawDefinitions);
+        await this.processSingleChart(el, ctx, blockSettings, track1Setting, positionParameter, parameters?.parameterScope);
       }
     } catch (error) {
       logger.error("Error processing track data chart:", error);
-      renderError(el, {
+      replaceChartWithError(el, {
         icon: '⚠️',
         title: 'Error processing chart',
         message: getErrorMessage(error)
       });
     } finally {
-      await parameters?.renderStrip();
+      loading.remove();
+      parameters?.renderStrip();
+      registerRefreshableCodeBlock({
+        autoRefresh,
+        source,
+        el,
+        ctx,
+        process: (src, container, context) => this.processCodeBlock(src, container, context),
+        shouldAutoRefresh: createTrackFileRefreshGuard(source, ctx.sourcePath,
+          (typeof parsed.settings.track1 === 'string' && parsed.settings.track1.trim() ? [parsed.settings.track1, parsed.settings.track2] : [])
+            .filter((value): value is string => typeof value === 'string' && value.trim() !== ''),
+          (input, sourcePath) => this.trackDataService.resolveTrackFile(input, sourcePath)),
+        ariaLabel: 'Refresh chart',
+        onError: error => logger.error('Refresh chart failed:', error),
+      });
     }
   }
 
-  private async processSingleChart(el: HTMLElement, ctx: MarkdownPostProcessorContext, blockSettings: NormalizedChartBlockSettings, trackSetting?: string, positionParameter?: string, rawDefinitions?: unknown): Promise<void> {
+  private async processSingleChart(el: HTMLElement, ctx: MarkdownPostProcessorContext, blockSettings: NormalizedChartBlockSettings, trackSetting?: string, positionParameter?: string, parameterScope?: ParameterScope): Promise<void> {
     let trackData: TrackData;
 
     try {
@@ -95,7 +103,7 @@ export class PlacesChartBlockProcessor {
         const file = this.app.vault.getFileByPath(normalizePath(ctx.sourcePath));
 
         if (!file) {
-          renderError(el, {
+          replaceChartWithError(el, {
             icon: '⚠️',
             title: 'File not found',
             message: 'The source file for this chart could not be located.'
@@ -109,7 +117,7 @@ export class PlacesChartBlockProcessor {
     } catch (error) {
       const errorMessage = getErrorMessage(error);
 
-      renderError(el, {
+      replaceChartWithError(el, {
         icon: '📊',
         title: 'No track data found',
         message: trackSetting
@@ -121,7 +129,7 @@ export class PlacesChartBlockProcessor {
     }
 
     if (trackData.points.length === 0) {
-      renderError(el, {
+      replaceChartWithError(el, {
         icon: '📊',
         title: 'No track data found',
         message: trackSetting
@@ -132,6 +140,7 @@ export class PlacesChartBlockProcessor {
       return;
     }
 
+    clearBlockOutput(el);
     const chartContainer = el.createDiv("places-chart-container");
     const legendPosition = getLegendPosition(blockSettings.colorBy, blockSettings.legend);
 
@@ -146,107 +155,17 @@ export class PlacesChartBlockProcessor {
     });
 
     try {
-      const trackPath = trackSetting ?? ctx.sourcePath;
-      const selectionChannel = blockSettings.selectionChannel?.trim() || 'primary';
-      const publishPoint = (point: { latitude: number; longitude: number }): void => {
-        chartEl.ownerDocument.dispatchEvent(new CustomEvent(TRACK_POINT_HOVER_EVENT, { detail: { trackPath, latitude: point.latitude, longitude: point.longitude } }));
-      };
-      const chart = this.chartService.createChart(chartEl, trackData, blockSettings, this.units, publishPoint, point => {
-        publishPoint(point);
-        PlacesPlugin.publishSelection(ctx.sourcePath, {
-          kind: 'track-point',
-          id: trackPath,
-          path: trackPath,
-          coordinate: { latitude: point.latitude, longitude: point.longitude },
-          data: { origin: `chart:${trackPath}` },
-        }, selectionChannel);
-        chartEl.ownerDocument.dispatchEvent(new CustomEvent(TRACK_POINT_SELECT_EVENT, {
-          detail: { trackPath, latitude: point.latitude, longitude: point.longitude },
-        }));
-        if (!positionParameter) return;
-        const value = `${point.latitude}, ${point.longitude}`;
-        const local = parseQueryParameterDefinitions(rawDefinitions).definitions.some(definition => definition.name === positionParameter);
-        const stateKey = local
-          ? QueryParameterState.getStateKey(ctx.sourcePath, ctx.getSectionInfo(el)?.lineStart)
-          : NoteParameterRegistry.noteStateKey(ctx.sourcePath);
-
-        applyExternalParameterValue(stateKey, positionParameter, value);
-        logger.scope('ChartSelection').debug('chart point committed to shared parameter', {
-          trackPath,
-          parameter: positionParameter,
-          latitude: point.latitude,
-          longitude: point.longitude,
-          scope: local ? 'block' : 'note',
-        });
-
-        if (local) void MapRefreshService.getInstance().refreshBlockForElement(el);
-        else MapRefreshService.getInstance().refreshParameterConsumers(ctx.sourcePath);
+      const trackPath = trackSetting ? this.trackDataService.resolveTrackFile(trackSetting, ctx.sourcePath)?.path ?? trackSetting : ctx.sourcePath;
+      const { chart, dispose } = createSelectableTrackChart(this.chartService, chartEl, trackData, blockSettings, this.units, {
+        sourcePath: ctx.sourcePath, trackPath, channel: blockSettings.selectionChannel,
+        restoreParameter: !!positionParameter,
+        initialPosition: blockSettings.position ? parseNamedCoordinate(blockSettings.position) ?? undefined : undefined,
+        onSelect: point => {
+          if (positionParameter) writePointParameter(parameterScope, positionParameter, point.latitude, point.longitude);
+        },
       });
-      const nearestPointIndex = (latitude: number, longitude: number): number => {
-        let nearestDistance = Number.POSITIVE_INFINITY;
-        let index = 0;
 
-        for (let candidate = 0; candidate < trackData.points.length; candidate++) {
-          const point = trackData.points[candidate];
-          const distance = (point.latitude - latitude) ** 2 + (point.longitude - longitude) ** 2;
-
-          if (distance < nearestDistance) {
-            nearestDistance = distance;
-            index = candidate;
-          }
-        }
-
-        return index;
-      };
-      const activatePoint = (trackIndex: number): void => {
-        const meta = chart.getDatasetMeta(0);
-        const elementCount = meta.data.length;
-        const pointCount = trackData.points.length;
-
-        if (elementCount === 0 || pointCount === 0) return;
-        const index = pointCount > 1
-          ? Math.max(0, Math.min(elementCount - 1, Math.round((trackIndex / (pointCount - 1)) * (elementCount - 1))))
-          : 0;
-        const element = meta.data[index];
-
-        if (!element) return;
-
-        chart.setActiveElements([{ datasetIndex: 0, index }]);
-        const { x, y } = element.getProps(['x', 'y'], true) ?? {};
-
-        if (typeof x === 'number' && typeof y === 'number') chart.tooltip?.setActiveElements([{ datasetIndex: 0, index }], { x, y });
-        chart.update('none');
-      };
-      const playbackListener = (event: Event) => {
-        const detail = (event as CustomEvent<{ trackPath?: string; progress?: number; latitude?: number; longitude?: number }>).detail;
-
-        if (detail?.trackPath !== trackPath) return;
-        let index: number;
-
-        if (detail.latitude !== undefined && detail.longitude !== undefined) {
-          index = nearestPointIndex(detail.latitude, detail.longitude);
-        } else if (detail.progress !== undefined) {
-          index = Math.max(0, Math.min(trackData.points.length - 1, Math.round(detail.progress * (trackData.points.length - 1))));
-        } else {
-          return;
-        }
-
-        activatePoint(index);
-      };
-      const unsubscribeSelection = PlacesPlugin.subscribeSelection(ctx.sourcePath, selection => {
-        if (selection?.kind !== 'track-point' || !selection.coordinate) return;
-        if (selection.path && normalizePath(selection.path) !== normalizePath(trackPath)) return;
-        activatePoint(nearestPointIndex(selection.coordinate.latitude, selection.coordinate.longitude));
-      }, selectionChannel);
-
-      chartEl.ownerDocument.addEventListener(TRACK_PLAYBACK_POSITION_EVENT, playbackListener);
-      registerManagedChart(ctx, el, chartEl, chart, () => {
-        chartEl.ownerDocument.removeEventListener(TRACK_PLAYBACK_POSITION_EVENT, playbackListener);
-        unsubscribeSelection();
-      });
-      const initialPosition = blockSettings.position ? parseNamedCoordinate(blockSettings.position) : undefined;
-
-      if (initialPosition) activatePoint(nearestPointIndex(initialPosition.latitude, initialPosition.longitude));
+      registerManagedChart(ctx, el, chartEl, chart, dispose);
       this.addStatsSection(chartContainer, trackData, blockSettings);
 
       if (legendPosition === 'bottom') {
@@ -261,10 +180,9 @@ export class PlacesChartBlockProcessor {
       }
 
       logger.error("Chart creation failed:", chartError);
-      chartEl.remove();
       const errorMessage = getErrorMessage(chartError);
 
-      renderError(chartContainer, {
+      replaceChartWithError(el, {
         icon: '⚠️',
         title: 'Chart creation failed',
         message: errorMessage
@@ -286,7 +204,7 @@ export class PlacesChartBlockProcessor {
     } catch (error) {
       const errorMessage = getErrorMessage(error);
 
-      renderError(el, {
+      replaceChartWithError(el, {
         icon: '📊',
         title: 'Failed to load track 1',
         message: errorMessage
@@ -305,7 +223,7 @@ export class PlacesChartBlockProcessor {
     } catch (error) {
       const errorMessage = getErrorMessage(error);
 
-      renderError(el, {
+      replaceChartWithError(el, {
         icon: '📊',
         title: 'Failed to load track 2',
         message: errorMessage
@@ -315,7 +233,7 @@ export class PlacesChartBlockProcessor {
     }
 
     if (track1.data.points.length === 0 || track2.data.points.length === 0) {
-      renderError(el, {
+      replaceChartWithError(el, {
         icon: '📊',
         title: 'Empty track data',
         message: 'One or both tracks contain no data points.'
@@ -324,6 +242,7 @@ export class PlacesChartBlockProcessor {
       return;
     }
 
+    clearBlockOutput(el);
     const chartContainer = el.createDiv("places-chart-container");
     const legendPosition = getLegendPosition(blockSettings.colorBy, blockSettings.legend);
 
@@ -348,10 +267,9 @@ export class PlacesChartBlockProcessor {
       }
     } catch (chartError) {
       logger.error("Comparison chart creation failed:", chartError);
-      chartEl.remove();
       const errorMessage = getErrorMessage(chartError);
 
-      renderError(chartContainer, {
+      replaceChartWithError(el, {
         icon: '⚠️',
         title: 'Chart creation failed',
         message: errorMessage
@@ -494,16 +412,14 @@ export class PlacesChartBlockProcessor {
   }
 
   private formatTimeStats(data: TrackData): Array<{ label: string; value: string }> {
-    const timePoints = data.points.filter(p => p.time);
+    const { startTime, endTime, durationSeconds } = trackNoteFields(data);
 
-    if (timePoints.length < 2) return [];
-
-    const duration = (timePoints[timePoints.length - 1].time!.getTime() - timePoints[0].time!.getTime()) / 1000;
+    if (!startTime || !endTime || startTime === endTime || durationSeconds === undefined) return [];
 
     return [
-      { label: "Start Time", value: timePoints[0].time!.toLocaleTimeString() },
-      { label: "End Time", value: timePoints[timePoints.length - 1].time!.toLocaleTimeString() },
-      { label: "Duration", value: Utilities.formatDuration(duration, true, false) }
+      { label: "Start Time", value: startTime.toLocaleTimeString() },
+      { label: "End Time", value: endTime.toLocaleTimeString() },
+      { label: "Duration", value: Utilities.formatDuration(durationSeconds, true, false) }
     ];
   }
 
@@ -567,18 +483,18 @@ export class PlacesChartBlockProcessor {
         break;
 
       case 'speed':
-        if (data1.metrics.averageSpeed || data2.metrics.averageSpeed) {
+        if (data1.metrics.averageSpeed !== undefined || data2.metrics.averageSpeed !== undefined) {
           this.addComparisonRow(tbody, 'Avg Speed',
-            data1.metrics.averageSpeed ? formatKphInSystem(data1.metrics.averageSpeed, this.units) : '-',
-            data2.metrics.averageSpeed ? formatKphInSystem(data2.metrics.averageSpeed, this.units) : '-',
+            data1.metrics.averageSpeed !== undefined ? formatKphInSystem(data1.metrics.averageSpeed, this.units) : '-',
+            data2.metrics.averageSpeed !== undefined ? formatKphInSystem(data2.metrics.averageSpeed, this.units) : '-',
             this.formatSpeedDelta(data1.metrics.averageSpeed, data2.metrics.averageSpeed)
           );
         }
 
-        if (data1.metrics.maxSpeed || data2.metrics.maxSpeed) {
+        if (data1.metrics.maxSpeed !== undefined || data2.metrics.maxSpeed !== undefined) {
           this.addComparisonRow(tbody, 'Max Speed',
-            data1.metrics.maxSpeed ? formatKphInSystem(data1.metrics.maxSpeed, this.units) : '-',
-            data2.metrics.maxSpeed ? formatKphInSystem(data2.metrics.maxSpeed, this.units) : '-',
+            data1.metrics.maxSpeed !== undefined ? formatKphInSystem(data1.metrics.maxSpeed, this.units) : '-',
+            data2.metrics.maxSpeed !== undefined ? formatKphInSystem(data2.metrics.maxSpeed, this.units) : '-',
             this.formatSpeedDelta(data1.metrics.maxSpeed, data2.metrics.maxSpeed)
           );
         }
@@ -640,16 +556,16 @@ export class PlacesChartBlockProcessor {
   }
 
   private formatDistanceDelta(d1: Kilometers, d2: Kilometers): string {
-    const delta = (d2 as number) - (d1 as number);
+    const delta = (d2) - (d1);
 
     if (Math.abs(delta) < 0.01) return '-';
     const sign = delta > 0 ? '+' : '-';
 
-    return `${sign}${formatKmInSystem(Math.abs(delta) as Kilometers, this.units)}`;
+    return `${sign}${formatKmInSystem(km(Math.abs(delta)), this.units)}`;
   }
 
   private formatElevationDelta(e1: Meters, e2: Meters): string {
-    const delta = (e2 as number) - (e1 as number);
+    const delta = (e2) - (e1);
 
     if (Math.abs(delta) < 1) return '-';
     const sign = delta > 0 ? '+' : '-';
@@ -658,26 +574,25 @@ export class PlacesChartBlockProcessor {
   }
 
   private formatSpeedDelta(s1: KilometersPerHour | undefined, s2: KilometersPerHour | undefined): string {
-    if (!s1 || !s2) return '-';
-    const delta = (s2 as number) - (s1 as number);
+    if (s1 === undefined || s2 === undefined) return '-';
+    const delta = (s2) - (s1);
 
     if (Math.abs(delta) < 0.1) return '-';
     const sign = delta > 0 ? '+' : '-';
 
-    return `${sign}${formatKphInSystem(Math.abs(delta) as KilometersPerHour, this.units)}`;
+    return `${sign}${formatKphInSystem(kph(Math.abs(delta)), this.units)}`;
   }
 
   private formatPaceDelta(p1: MinutesPerKilometer | undefined, p2: MinutesPerKilometer | undefined): string {
     if (!p1 || !p2) return '-';
-    const delta = (p2 as number) - (p1 as number);
+    const delta = (p2) - (p1);
 
     if (Math.abs(delta) < 0.1) return '-';
     // For pace, negative delta means faster (better)
     const sign = delta > 0 ? '+' : '-';
-    const mins = Math.floor(Math.abs(delta));
-    const secs = Math.round((Math.abs(delta) - mins) * 60);
+    const pace = formatMinPerKmInSystem(minPerKm(Math.abs(delta)), this.units);
 
-    return `${sign}${mins}:${secs.toString().padStart(2, '0')}`;
+    return sign + pace;
   }
 
   private formatDurationDelta(d1: number | null, d2: number | null): string {
@@ -691,10 +606,8 @@ export class PlacesChartBlockProcessor {
   }
 
   private calculateDuration(data: TrackData): number | null {
-    const timePoints = data.points.filter(p => p.time);
+    const { startTime, endTime, durationSeconds } = trackNoteFields(data);
 
-    if (timePoints.length < 2) return null;
-
-    return (timePoints[timePoints.length - 1].time!.getTime() - timePoints[0].time!.getTime()) / 1000;
+    return startTime !== endTime && durationSeconds !== undefined ? durationSeconds : null;
   }
 }

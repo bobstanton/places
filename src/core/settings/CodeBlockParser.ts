@@ -1,6 +1,7 @@
 import { BlockSyntaxError, parseCodeBlockYaml } from "places-shared/settings";
 export interface ParsedCodeBlock {
   settings: Record<string, unknown>;
+  terrainFromDefaultTemplate?: boolean;
 }
 
 export { BlockSyntaxError } from "places-shared/settings";

@@ -1,18 +1,37 @@
-import { logger, getErrorMessage, scalarToString, sleep } from "places-shared/utils";
+import { logger, getErrorMessage, scalarToString, WorkSlice } from "places-shared/utils";
+import type { PlacesBoundingBox } from "places-shared/geo";
 import { App, BasesEntry, type BasesPropertyId } from "obsidian";
 import { MapPlace } from "places-shared/overlay";
-import { extractFrontmatterTagsFromFile } from "../services/PlaceTagExtractor";
+import { normalizeFrontmatterTags } from 'places-shared/map';
 import { PropertyMappings } from "./PlacesBasesView";
 import { createMapPlaceFromProperties } from "../services/MapPlaceFactory";
 
-export class BasesDataAdapter {
-	static async convertToMapPlaces(entries: BasesEntry[], app: App, propertyMappings: PropertyMappings, options: {
+interface PreparedEntry {
+	readonly modified: number;
+	readonly frontmatter: unknown;
+	readonly location: string;
+	readonly title: string;
+	readonly icon: string | null;
+	readonly place: MapPlace;
+}
+
+export class BasesPreparedRows {
+	readonly entries = new Map<string, PreparedEntry>();
+
+	constructor(readonly settingsKey: string) {}
+}
+
+export async function convertToMapPlaces(entries: BasesEntry[], app: App, propertyMappings: PropertyMappings, options: {
+		previewBounds?: PlacesBoundingBox;
+		previous?: BasesPreparedRows;
+		next?: BasesPreparedRows;
+		fresh?: MapPlace[];
 		isCanceled: () => boolean;
 		onTiming: (timing: { rows: number; places: number; activeMs: number; yieldMs: number; maxRowMs: number; yields: number }) => void;
 	}): Promise<MapPlace[]> {
 		const places: MapPlace[] = [];
-		let activeMs = 0, yieldMs = 0, maxRowMs = 0, yields = 0, rows = 0;
-		let sliceStarted = performance.now();
+		let activeMs = 0, maxRowMs = 0, rows = 0;
+		const slice = new WorkSlice();
 
 		for (const entry of entries) {
 			if (options.isCanceled()) break;
@@ -22,26 +41,43 @@ export class BasesDataAdapter {
 				const cache = app.metadataCache.getFileCache(entry.file);
 				const frontmatter = cache?.frontmatter;
 
-				const locationValue = this.resolveMappedValue(entry, frontmatter, propertyMappings.locationId, propertyMappings.location);
+				const locationValue = resolveMappedValue(entry, frontmatter, propertyMappings.locationId, propertyMappings.location);
 
 				if (!locationValue) continue;
 
-				const titleValue = this.resolveMappedValue(entry, frontmatter, propertyMappings.titleId, propertyMappings.title);
+				const titleValue = resolveMappedValue(entry, frontmatter, propertyMappings.titleId, propertyMappings.title);
 				const name = titleValue || entry.file.basename;
 
-				const tags = extractFrontmatterTagsFromFile(app, entry.file.path);
-				const iconValue = this.resolveMappedValue(entry, frontmatter, propertyMappings.iconId, propertyMappings.icon);
+				const path = entry.file.path;
+				const iconValue = resolveMappedValue(entry, frontmatter, propertyMappings.iconId, propertyMappings.icon);
+				const cached = options.previous?.entries.get(path);
+
+				if (cached && cached.modified === entry.file.stat.mtime && cached.frontmatter === frontmatter
+					&& cached.location === locationValue && cached.title === name && cached.icon === iconValue) {
+					places.push(cached.place);
+					options.next?.entries.set(path, cached);
+					options.previewBounds?.update(cached.place.latitude, cached.place.longitude);
+					continue;
+				}
+
 				const place = createMapPlaceFromProperties({
 					properties: { ...frontmatter, Location: locationValue, icon: iconValue },
 					name,
-					filePath: entry.file.path,
-					tags,
-					metadata: { ...frontmatter, sourceFile: entry.file.path },
+					filePath: path,
+					tags: normalizeFrontmatterTags(frontmatter?.tags),
+					metadata: { ...frontmatter, Location: frontmatter?.Location ?? locationValue, icon: frontmatter?.icon ?? iconValue, sourceFile: path },
 				});
 
 				if (!place) continue;
 
 				places.push(place);
+				options.fresh?.push(place);
+				if (options.next && !place.overlay && !place.settings?.labelTemplate && !place.settings?.iconImage && !place.settings?.iconRotation) {
+					options.next.entries.set(path, {
+						modified: entry.file.stat.mtime, frontmatter, location: locationValue, title: name, icon: iconValue, place,
+					});
+				}
+				options.previewBounds?.update(place.latitude, place.longitude);
 			} catch (error) {
 				logger.scope("Bases").debug("Skipped an entry that failed to build into a place", { path: entry.file?.path, error: getErrorMessage(error) });
 			} finally {
@@ -51,58 +87,32 @@ export class BasesDataAdapter {
 				maxRowMs = Math.max(maxRowMs, elapsed);
 				rows++;
 
-				if (performance.now() - sliceStarted >= 8 && rows < entries.length && !options.isCanceled()) {
-					const yieldStarted = performance.now();
+				if (rows < entries.length && !options.isCanceled()) {
+					const pause = slice.pauseIfNeeded();
 
-					await sleep(0);
-					yieldMs += performance.now() - yieldStarted;
-					yields++;
-					sliceStarted = performance.now();
+					if (pause) await pause;
 				}
 			}
 		}
 
-		options.onTiming({ rows, places: places.length, activeMs, yieldMs, maxRowMs, yields });
+		options.onTiming({ rows, places: places.length, activeMs, yieldMs: slice.yieldMs, maxRowMs, yields: slice.yields });
 
 		return places;
 	}
 
-	private static resolveMappedValue(entry: BasesEntry, frontmatter: Record<string, unknown> | undefined, propertyId: BasesPropertyId | null, fallbackKey: string): string | null {
-		if (propertyId) {
-			const value = entry.getValue(propertyId);
+	function resolveMappedValue(entry: BasesEntry, frontmatter: Record<string, unknown> | undefined, propertyId: BasesPropertyId | null, fallbackKey: string): string | null {
+		if (!propertyId) return (fallbackKey && scalarToString(frontmatter?.[fallbackKey]).trim()) || null;
 
-			if (value !== null) {
-				const text = BasesDataAdapter.formatBasesValue(value).trim();
+		const text = formatBasesValue(entry.getValue(propertyId)).trim();
 
-				if (text && text.toLowerCase() !== "null") return text;
-			}
-
-			return null;
-		}
-
-		if (fallbackKey) {
-			const raw = frontmatter?.[fallbackKey];
-			const text = scalarToString(raw).trim();
-
-			if (text) return text;
-		}
-
-		return null;
+		return text && text.toLowerCase() !== "null" ? text : null;
 	}
 
-	private static formatBasesValue(value: unknown): string {
-		if (typeof value === "string") return value;
-		if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+	function formatBasesValue(value: unknown): string {
+		if (typeof value !== "object" || value === null) return scalarToString(value);
 		if (value instanceof Date) return value.toISOString();
 
-		if (typeof value === "object" && value !== null) {
-			const toText = (value as { toString?: () => string }).toString;
+		const toText = (value as { toString?: () => string }).toString;
 
-			if (typeof toText !== "function" || toText === Object.prototype.toString) return "";
-
-			return toText.call(value);
-		}
-
-		return "";
+		return typeof toText === "function" && toText !== Object.prototype.toString ? toText.call(value) : "";
 	}
-}

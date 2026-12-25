@@ -23,17 +23,8 @@ export function sourcePathStatePrefix(path: string): string {
   return generation ? `${path}:generation:${generation}` : path;
 }
 
-// Resolve a source path through every rename seen during this plugin session.
 export function resolveCurrentSourcePath(sourcePath: string): string {
-  let current = sourcePath;
-  const visited = new Set<string>();
-
-  while (renamedSourcePaths.has(current) && !visited.has(current)) {
-    visited.add(current);
-    current = renamedSourcePaths.get(current)!;
-  }
-
-  return current;
+  return renamedSourcePaths.get(sourcePath) ?? sourcePath;
 }
 
 export function createRefreshContext(ctx: MarkdownPostProcessorContext, currentSourcePath?: string | (() => string)): MarkdownPostProcessorContext {
@@ -73,9 +64,4 @@ export function recordSourcePathRename(oldPath: string, newPath: string): void {
   renamedSourcePaths.delete(newPath);
   renamedSourcePaths.set(oldPath, newPath);
   sourcePathGenerations.set(newPath, generation);
-}
-
-// Old paths recorded this session, for key-prefix migration scans.
-export function renamedSourcePathKeys(): Iterable<string> {
-  return renamedSourcePaths.keys();
 }

@@ -1,5 +1,7 @@
 import { App } from "obsidian";
 import { IPlacePluginExtension } from "places-shared/obsidian/services";
+import { isRecord } from "places-shared/utils";
+import { installedPlugins } from "../ObsidianInternals";
 
 export interface DiscoveredPlugin {
   pluginId: string;
@@ -9,24 +11,16 @@ export interface DiscoveredPlugin {
   apiVersion: number | undefined;
 }
 
+function isPlacesExtension(value: unknown): value is IPlacePluginExtension {
+  return isRecord(value) && typeof value.getPlaceExports === 'function';
+}
+
 export class PluginDiscoveryService {
   constructor(private app: App) {}
 
   discoverPlugins(): DiscoveredPlugin[] {
-    const plugins = (this.app as unknown as { plugins: { plugins: Record<string, unknown> } }).plugins.plugins;
-
-    const placesPluginIds = Object.keys(plugins).filter(pluginId => {
-      if (!pluginId.startsWith('places-') || pluginId === 'places-shared/obsidian') return false;
-      const candidate = plugins[pluginId] as Partial<IPlacePluginExtension>;
-
-      return typeof candidate.getPlaceExports === 'function';
-    });
-
-    return placesPluginIds.map(pluginId => ({
-      pluginId,
-      name: pluginId.slice('places-'.length),
-      extension: plugins[pluginId] as IPlacePluginExtension,
-      apiVersion: (plugins[pluginId] as IPlacePluginExtension).placesExtensionApiVersion,
-    }));
+    return Object.entries(installedPlugins(this.app)).flatMap(([pluginId, extension]) => pluginId.startsWith('places-') && isPlacesExtension(extension)
+      ? [{ pluginId, name: pluginId.slice('places-'.length), extension, apiVersion: extension.placesExtensionApiVersion }]
+      : []);
   }
 }

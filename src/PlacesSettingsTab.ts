@@ -1,42 +1,61 @@
-import { getErrorMessage, scalarToString } from "places-shared/utils";
-import { DEFAULT_SPEED_WINDOW, parseMetricWindow } from "places-shared/settings";
-import { App, Notice, PluginSettingTab, Setting, TextAreaComponent } from "obsidian";
-import type { SettingDefinitionItem, SettingDefinitionPage, SettingGroupItem } from "obsidian";
+import { MAP_RULE_DESCRIPTIONS } from "./settings/MapRuleDescriptions";
+import { FILE_VIEWERS } from './views/FileViewers';
+import { parsePlaceSearchExclusions } from 'places-shared/services';
+import { formatSearchAreaText, parseSearchAreaText, readSearchArea } from './modals/PlaceSearchArea';
+import { getErrorMessage, scalarToString, isOneOf } from "places-shared/utils";
+import { parseCoordinate } from "places-shared/geo";
+import { MAP_CONTROLS, DEFAULT_SETTINGS, DEFAULT_SPEED_WINDOW, parseInitialZoom, parseMetricWindow } from "places-shared/settings";
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { releaseCheckSetting } from "obsidian-update-notice";
+import type { TextComponent, TextAreaComponent, SettingDefinitionItem, SettingDefinitionPage as ObsidianSettingPage, SettingGroupItem } from "obsidian";
 import { TileCache } from "places-shared/obsidian/map";
-import { clearStoredPictures, getStoredPictureStats, defaultMarkerIconRules, defaultWaypointIconMappings } from "places-shared/map";
+import { clearStoredPictures, getStoredPictureStats, isPOIFilterPattern, parseVectorLabelRenames } from "places-shared/map";
 import { openLocalFile } from "places-shared/obsidian/utils";
-import { parseTagFilterPatterns } from "./core/map/PlaceTagFilter";
-import { DEFAULT_SETTINGS, DEFAULT_TILE_CACHE_DURATION_HOURS } from "places-shared/settings";
+import { parseTagFilterPatterns } from "places/core";
+import type { IPlacesPluginSettings } from "places-shared/settings";
+import { isSettingKey, LINE_LIST_KEYS } from "./settings/SettingKeys";
+import type { PlacesSettingKey } from "./settings/SettingKeys";
 import { API_USAGE_SERVICES } from "places-shared/services";
 import { type PlaceProviderExport, type ExtensionSettingsGroup } from "places-shared/obsidian/services";
-import { PlacesStatsCalculator, type OriginSummary, type ServiceSummary } from "./places-services/PlacesStatsCalculator";
+import * as PlacesStatsCalculator from "./places-services/PlacesStatsCalculator";
+import { type OriginSummary, type ServiceSummary } from "./places-services/PlacesStatsCalculator";
 import PlacesPlugin from "./main";
 import { EXTENSION_KEY_PREFIX, buildExtensionSettingsPages, parseExtensionKey } from "./settings/ExtensionSettingsPages";
+import { normalizeExtensionSettingValue } from './settings/ExtensionSettingsValues';
 import { TemplateReferenceSuggest } from "./settings/TemplateReferenceSuggest";
+import { KnapTemplateFileSuggest } from "./settings/KnapTemplateFileSuggest";
+import { TrackFileMap } from './views/TrackFileMap';
 
 // Control keys of the form `tileCacheProvider:<name>` toggle one provider's tile-cache opt-out.
 const TILE_PROVIDER_KEY_PREFIX = "tileCacheProvider:";
 
-const SPEED_WINDOW_PLACEHOLDER = "200m";
-const GRADE_WINDOW_PLACEHOLDER = "100ft";
+type SettingDefinitionPage = ObsidianSettingPage & { displayValue?: string | (() => string) };
 
-const LINE_LIST_KEYS = new Set(["poiFilterPatterns", "newPlaceTagFilterPatterns", "markerIconRules", "waypointIconMappings"]);
+function isSettingValue<K extends PlacesSettingKey>(key: K, value: unknown): value is IPlacesPluginSettings[K] {
+  const current: unknown = DEFAULT_SETTINGS[key];
 
-const ORIGIN_ROW_LIMIT = 50;
+  return typeof value === typeof current && Array.isArray(value) === Array.isArray(current) && (value === null) === (current === null);
+}
+
+function writeSetting<K extends PlacesSettingKey>(settings: IPlacesPluginSettings, key: K, value: IPlacesPluginSettings[K]): void {
+  settings[key] = value;
+}
+
+const ORIGIN_PAGE_SIZE = 50;
 
 export class PlacesSettingsTab extends PluginSettingTab {
   constructor(app: App, private plugin: PlacesPlugin, private extensionSettingsGroups: Record<string, ExtensionSettingsGroup>) {
     super(app, plugin);
   }
 
-  getControlValue(key: string): unknown {
+  override getControlValue(key: string): unknown {
     if (key.startsWith(EXTENSION_KEY_PREFIX)) {
       const { plugin, localKey } = parseExtensionKey(key);
       const group = this.extensionSettingsGroups[plugin];
 
-      if (group?.getValue) return group.getValue(localKey);
+      if (group?.getValue) return group.getValue(localKey) ?? "";
 
-      return PlacesPlugin.settings.extensionSettings[plugin]?.[localKey];
+      return PlacesPlugin.settings.extensionSettings[plugin]?.[localKey] ?? "";
     }
 
     if (key.startsWith(TILE_PROVIDER_KEY_PREFIX)) {
@@ -49,48 +68,82 @@ export class PlacesSettingsTab extends PluginSettingTab {
       return PlacesPlugin.settings.tileCacheEnabledProviders[providerName] !== false;
     }
 
-    const settings = PlacesPlugin.settings as unknown as Record<string, unknown>;
+    const settings = PlacesPlugin.settings;
 
-    if (LINE_LIST_KEYS.has(key)) {
-      return (settings[key] as string[]).join("\n");
+    if (isOneOf(LINE_LIST_KEYS, key)) {
+      return settings[key].join("\n");
     }
+
+    if (key === "initialCenter") return settings.initialCenter.join(", ");
+    if (key === "defaultSearchArea") return formatSearchAreaText(readSearchArea(settings[key]));
 
     if (key === "overlayCompressionLevel") {
       return String(settings[key]);
     }
 
-    return settings[key];
+    return isSettingKey(key) ? settings[key] : undefined;
   }
 
-  async setControlValue(key: string, value: unknown): Promise<void> {
+  override async setControlValue(key: string, value: unknown): Promise<void> {
     if (key.startsWith(EXTENSION_KEY_PREFIX)) {
       const { plugin, localKey } = parseExtensionKey(key);
       const group = this.extensionSettingsGroups[plugin];
+      const normalizedValue = normalizeExtensionSettingValue(localKey, value);
 
       if (group?.setValue) {
-        await group.setValue(localKey, value);
+        await group.setValue(localKey, normalizedValue);
       } else {
-        (PlacesPlugin.settings.extensionSettings[plugin] ??= {})[localKey] = scalarToString(value);
+        (PlacesPlugin.settings.extensionSettings[plugin] ??= {})[localKey] = scalarToString(normalizedValue);
       }
 
       await PlacesPlugin.saveSettings();
-      if (group?.reloadOn?.includes(localKey)) this.plugin.scheduleExtensionReload(plugin);
+      if (group?.reloadOn?.includes(localKey)) {
+        const cleared = (localKey === 'apiKey' || localKey === 'accessToken') && normalizedValue === '';
+
+        await this.plugin.scheduleExtensionReload(plugin, cleared);
+      }
       if (group?.updateOn?.includes(localKey)) this.update();
 
       return;
     }
 
     if (key.startsWith(TILE_PROVIDER_KEY_PREFIX)) {
-      PlacesPlugin.settings.tileCacheEnabledProviders[key.slice(TILE_PROVIDER_KEY_PREFIX.length)] = value as boolean;
+      PlacesPlugin.settings.tileCacheEnabledProviders[key.slice(TILE_PROVIDER_KEY_PREFIX.length)] = value === true;
       PlacesPlugin.configureTileCache();
       await PlacesPlugin.saveSettings();
 
       return;
     }
 
-    const settings = PlacesPlugin.settings as unknown as Record<string, unknown>;
+    const settings = PlacesPlugin.settings;
 
     switch (key) {
+      case "initialCenter": {
+        const point = parseCoordinate(value);
+
+        if (point) settings.initialCenter = [point.latitude, point.longitude];
+        else if (value === "") settings.initialCenter = DEFAULT_SETTINGS.initialCenter;
+        else return;
+        break;
+      }
+      case "initialZoom": {
+        const zoom = value === "" ? DEFAULT_SETTINGS.initialZoom : parseInitialZoom(value);
+
+        if (zoom === undefined) return;
+        settings.initialZoom = zoom;
+        break;
+      }
+      case "defaultSearchArea": {
+        const area = typeof value === "string" ? parseSearchAreaText(value) : readSearchArea(value);
+
+        if (!area && value !== null && !(typeof value === "string" && !value.trim())) return;
+        settings[key] = area ?? null;
+        break;
+      }
+      case "placeSearchExclusions":
+      case "vectorLabelRenames":
+        settings[key] = String(value).trim() ? String(value).split("\n") : [];
+        break;
       case "poiFilterPatterns":
       case "markerIconRules":
       case "waypointIconMappings":
@@ -100,10 +153,8 @@ export class PlacesSettingsTab extends PluginSettingTab {
         settings[key] = parseTagFilterPatterns(String(value));
         break;
       case "speedWindow":
-        settings[key] = String(value).trim() || SPEED_WINDOW_PLACEHOLDER;
-        break;
       case "gradeWindow":
-        settings[key] = String(value).trim() || GRADE_WINDOW_PLACEHOLDER;
+        settings[key] = String(value).trim() || DEFAULT_SETTINGS[key];
         break;
       case "clusterThresholdDesktop":
       case "clusterThresholdMobile":
@@ -115,22 +166,21 @@ export class PlacesSettingsTab extends PluginSettingTab {
         break;
       case "overlayCacheMaxSizeMBDesktop":
       case "overlayCacheMaxSizeMBMobile":
-        settings[key] = Math.max(1, Math.trunc(Number(value)) || DEFAULT_SETTINGS[key]);
-        break;
       case "tileCacheMaxSizeMBDesktop":
-        settings[key] = Math.max(1, Math.trunc(Number(value)) || DEFAULT_SETTINGS.tileCacheMaxSizeMBDesktop);
-        break;
       case "tileCacheMaxSizeMBMobile":
-        settings[key] = Math.max(1, Math.trunc(Number(value)) || DEFAULT_SETTINGS.tileCacheMaxSizeMBMobile);
+        settings[key] = Math.max(1, Math.trunc(Number(value)) || DEFAULT_SETTINGS[key]);
         break;
       case "overlayCompressionLevel":
         settings[key] = Number(value);
         break;
       default:
-        settings[key] = value;
+        if (isSettingKey(key) && isSettingValue(key, value)) writeSetting(settings, key, value);
     }
 
     await PlacesPlugin.saveSettings();
+
+    if (key === 'defaultTemplate') PlacesPlugin.templateNotes?.changed();
+    if (key === 'defaultMapProvider') TrackFileMap.refreshAll();
 
     if (key === "speedWindow" || key === "gradeWindow") {
       PlacesPlugin.applyMetricWindowSettings();
@@ -150,7 +200,7 @@ export class PlacesSettingsTab extends PluginSettingTab {
     }
   }
 
-  public getSettingDefinitions(): SettingDefinitionItem[] {
+  public override getSettingDefinitions(): SettingDefinitionItem[] {
     return [
       this.placesAndNotesPage(),
       this.mapsAndMarkersPage(),
@@ -165,8 +215,27 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return {
       type: "page",
       name: "Places and notes",
-      desc: "Configure notes created or updated by Places.",
-      items: this.groupWhenUseful("Note creation", this.placeNoteItems()),
+      desc: "Configure place searches and notes created or updated by Places.",
+      items: [
+        ...this.groupWhenUseful("Note creation", this.placeNoteItems()),
+        {
+          name: "Default search area",
+          desc: "Limit searches to a region. Enter west, south, east and north in decimal degrees.",
+          control: {
+            type: "text", key: "defaultSearchArea",
+            validate: value => value.trim() && !parseSearchAreaText(value) ? "Enter four bounds in west, south, east, north order." : undefined,
+          },
+        },
+        {
+          name: "Place search exclusions",
+          desc: "Hide matching places from search results.",
+          render: setting => this.renderTextAreaSetting(setting, "placeSearchExclusions", 10, value => {
+            const { invalid } = parsePlaceSearchExclusions(value.split("\n"));
+
+            if (invalid.length) return "Invalid search rules: " + invalid.join(", ");
+          }),
+        },
+      ],
     };
   }
 
@@ -182,6 +251,11 @@ export class PlacesSettingsTab extends PluginSettingTab {
       },
       items: [
         ...this.groupWhenUseful("Map defaults", this.mapDefaultItems()),
+        ...this.groupWhenUseful("Map controls", MAP_CONTROLS.map(({ label, setting, description }) => ({
+          name: label,
+          desc: description + ".",
+          control: { type: "toggle", key: setting },
+        }))),
         ...this.groupWhenUseful("Labels", this.labelItems()),
         ...this.groupWhenUseful("Styles", this.styleItems()),
         ...this.groupWhenUseful("POI discovery", this.poiDiscoveryItems()),
@@ -198,6 +272,10 @@ export class PlacesSettingsTab extends PluginSettingTab {
       displayValue: () => PlacesPlugin.settings.units === "metric" ? "Metric" : "Imperial",
       items: [
         ...this.groupWhenUseful("Measurements", this.measurementItems()),
+        ...this.groupWhenUseful("File viewers", [
+          { name: "", desc: "Open these files on a map in Places. Reload the plugin to apply changes. Import settings are independent." },
+          ...FILE_VIEWERS.map(({ name, key }) => ({ name, control: { type: "toggle" as const, key } })),
+        ]),
         ...this.groupWhenUseful("Import behavior", this.fileImportItems()),
         ...this.groupWhenUseful("Track notes", this.trackNoteItems()),
         ...this.groupWhenUseful("Overlay storage", this.overlayStorageItems()),
@@ -253,9 +331,10 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return {
       type: "page",
       name: "Diagnostics",
-      desc: "Control logging and review provider API usage.",
+      desc: "Configure update checks, control logging, and review provider API usage.",
       displayValue: () => logLabels[PlacesPlugin.settings.consoleLogLevel] ?? "Logging configured",
       items: [
+        releaseCheckSetting(this.plugin),
         ...this.groupWhenUseful("Logging", this.debugItems()),
         this.apiUsagePage(),
       ],
@@ -272,52 +351,30 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return [
       {
         name: "Place note name format",
-        desc: "Name format for notes created or updated from a place. Supports ${name}, ${city}, and ${state}.",
-        control: { type: "text", key: "noteNameFormat", placeholder: "${name} (${city})" },
+        desc: "Use place fields such as {this.name}, {this.city}, {this.state} and {this.yyyymmdd}. {this.originalName} is the current note name.",
+        render: setting => this.renderTextSetting(setting, "noteNameFormat"),
       },
       {
         name: "New place content template",
-        desc: "Vault file containing a Knap template for new places from search or the map menu. Adds content and properties; generated place properties take precedence. Leave empty for none.",
-        control: { type: "text", key: "newPlaceTemplate", placeholder: "Templates/New place.knap.md" },
+        desc: "Set the initial content of new place notes.",
+        render: (setting: Setting) => this.renderNewPlaceTemplate(setting),
       },
       {
         name: "New place tag filters",
-        desc: "Tags excluded when a place is added or updated. Enter one tag per line.",
-        render: setting => this.renderTextAreaSetting(setting, "newPlaceTagFilterPatterns", DEFAULT_SETTINGS.newPlaceTagFilterPatterns.join("\n"), 6),
+        desc: "Exclude tags when creating or updating place notes.",
+        render: setting => this.renderTextAreaSetting(setting, "newPlaceTagFilterPatterns", 6),
+      },
+      {
+        name: "Default marker icon",
+        desc: "Display this icon when no other icon is available.",
+        render: setting => this.renderTextSetting(setting, "defaultMarkerIcon"),
       },
       {
         name: "Default marker icon rules",
-        desc: "Icon rules for new, imported, or refreshed notes. Use tag:, name:, or path:; first match wins.",
-        render: (setting: Setting) => this.renderMarkerIconRules(setting),
+        desc: MAP_RULE_DESCRIPTIONS.markerIconRules,
+        render: setting => this.renderTextAreaSetting(setting, "markerIconRules", 8),
       },
     ];
-  }
-
-  private renderMarkerIconRules(setting: Setting): void {
-    let rulesText: TextAreaComponent | undefined;
-
-    setting.setClass("places-setting-textarea");
-    setting.nameEl.addClass("places-setting-name-reset");
-
-    setting.addExtraButton((button) => {
-      button.setIcon("rotate-ccw").setTooltip("Restore the default rules");
-      button.extraSettingsEl.addClass("places-settings-reset");
-      setting.nameEl.appendChild(button.extraSettingsEl);
-      button.onClick(async () => {
-        const defaults = defaultMarkerIconRules().join("\n");
-
-        await this.setControlValue("markerIconRules", defaults);
-        rulesText?.setValue(defaults);
-        new Notice("Marker icon rules restored to defaults");
-      });
-    });
-    setting.addTextArea((text) => {
-      rulesText = text;
-      text.inputEl.rows = 8;
-      text.setPlaceholder("name:ski|snowboard => 🎿\npath:(^|/)Biking Trails(/|$) => 🚲\ntag:^pizza$ => 🍕");
-      text.setValue(PlacesPlugin.settings.markerIconRules.join("\n"));
-      text.onChange((value) => void this.setControlValue("markerIconRules", value));
-    });
   }
 
   private mapDefaultItems(): SettingGroupItem[] {
@@ -330,13 +387,26 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
     return [
       {
+        name: "Initial center",
+        desc: "Latitude, longitude in decimal degrees for empty maps.",
+        control: {
+          type: "text", key: "initialCenter",
+          validate: value => value && !parseCoordinate(value) ? "Enter latitude, longitude." : undefined,
+        },
+      },
+      {
+        name: "Initial zoom",
+        desc: "Zoom level for empty maps.",
+        control: { type: "number", key: "initialZoom", min: 0, max: 24 },
+      },
+      {
         name: "Default map provider",
-        desc: "Provider used when a places block does not specify mapProvider.",
-        control: { type: "dropdown", key: "defaultMapProvider", options: providerOptions, defaultValue: "" },
+        desc: "Provider used when a map or template omits mapProvider.",
+        control: { type: "dropdown", key: "defaultMapProvider", options: providerOptions, defaultValue: DEFAULT_SETTINGS.defaultMapProvider },
       },
       {
         name: "Default template",
-        desc: "Template inherited by every places block. Type # after the note name to choose a heading. Leave empty for none.",
+        desc: "Apply common settings to map blocks, Bases maps and file views.",
         render: (setting: Setting) => this.renderDefaultTemplate(setting),
       },
       {
@@ -344,23 +414,32 @@ export class PlacesSettingsTab extends PluginSettingTab {
         desc: "Show place-creation help below maps with no results.",
         control: { type: "toggle", key: "showHelpWithEmptyMap" },
       },
-      {
-        name: "Show current device position",
-        desc: "",
-        control: { type: "toggle", key: "showCurrentDevicePosition" },
-      },
     ];
+  }
+
+  private renderNewPlaceTemplate(setting: Setting): () => void {
+    let suggest: KnapTemplateFileSuggest | undefined;
+
+    setting.addText(text => {
+      const save = this.bindResettableText(setting, "newPlaceTemplate", text);
+
+      suggest = new KnapTemplateFileSuggest(this.app, text.inputEl);
+      suggest.onSelect(value => {
+        text.setValue(value);
+        save(value);
+        suggest?.close();
+      });
+    });
+
+    return () => suggest?.close();
   }
 
   private renderDefaultTemplate(setting: Setting): () => void {
     let suggest: TemplateReferenceSuggest | undefined;
 
     setting.addText(text => {
-      const save = (value: string): void => { void this.setControlValue("defaultTemplate", value); };
+      const save = this.bindResettableText(setting, "defaultTemplate", text);
 
-      text.setPlaceholder("[[Shared/Templates#Base Map]]")
-        .setValue(PlacesPlugin.settings.defaultTemplate)
-        .onChange(save);
       suggest = new TemplateReferenceSuggest(this.app, text.inputEl);
       suggest.onSelect(value => {
         text.setValue(value);
@@ -374,8 +453,8 @@ export class PlacesSettingsTab extends PluginSettingTab {
   }
 
   private measurementItems(): SettingGroupItem[] {
-    const metricWindowValidator = (placeholder: string) => (value: string): string | void => {
-      const effective = value.trim() || placeholder;
+    const metricWindowValidator = (defaultValue: string) => (value: string): string | void => {
+      const effective = value.trim() || defaultValue;
 
       try {
         parseMetricWindow(effective, DEFAULT_SPEED_WINDOW);
@@ -396,12 +475,12 @@ export class PlacesSettingsTab extends PluginSettingTab {
       {
         name: "Speed window",
         desc: "Distance or time span used to average speed and pace.",
-        control: { type: "text", key: "speedWindow", placeholder: SPEED_WINDOW_PLACEHOLDER, validate: metricWindowValidator(SPEED_WINDOW_PLACEHOLDER) },
+        control: { type: "text", key: "speedWindow", validate: metricWindowValidator(DEFAULT_SETTINGS.speedWindow) },
       },
       {
         name: "Grade window",
         desc: "Rolling-grade window. Map blocks require a distance; charts also accept time.",
-        control: { type: "text", key: "gradeWindow", placeholder: GRADE_WINDOW_PLACEHOLDER, validate: metricWindowValidator(GRADE_WINDOW_PLACEHOLDER) },
+        control: { type: "text", key: "gradeWindow", validate: metricWindowValidator(DEFAULT_SETTINGS.gradeWindow) },
       },
     ];
   }
@@ -410,33 +489,33 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return [
       {
         name: "Default label template",
-        desc: "Template for marker labels. Leave empty to use the place name.",
-        control: { type: "text", key: "defaultLabelTemplate", placeholder: "{h.before(this.name, '(')}" },
+        desc: "Control the text beside place markers.",
+        render: setting => this.renderTextAreaSetting(setting, "defaultLabelTemplate", 1),
       },
       {
         name: "Default route label template",
-        desc: "Template for generated directions labels.",
-        control: { type: "text", key: "defaultRouteLabelTemplate", placeholder: "{this.distance_text} · {this.duration_text}" },
+        desc: "Control the text along routes.",
+        render: setting => this.renderTextAreaSetting(setting, "defaultRouteLabelTemplate", 1),
       },
       {
         name: "Waypoint label template",
-        desc: "Template for route and GPX waypoint labels.",
-        control: { type: "text", key: "waypointLabelTemplate", placeholder: "{this.role_label}: {this.name}" },
+        desc: "Control the text beside waypoints.",
+        render: setting => this.renderTextAreaSetting(setting, "waypointLabelTemplate", 1),
       },
       {
         name: "Track start label",
-        desc: "Default start label for track overlays.",
-        control: { type: "text", key: "pathStartLabelTemplate", placeholder: "(none)" },
+        desc: "Label the beginning of a track.",
+        render: setting => this.renderTextAreaSetting(setting, "pathStartLabelTemplate", 1),
       },
       {
         name: "Track midpoint label",
-        desc: "Default midpoint label for track overlays.",
-        control: { type: "text", key: "pathMidpointLabelTemplate", placeholder: "{this.Distance} · {this['Elevation Gain']}" },
+        desc: "Label the midpoint of a track.",
+        render: setting => this.renderTextAreaSetting(setting, "pathMidpointLabelTemplate", 1),
       },
       {
         name: "Track end label",
-        desc: "Default end label for track overlays.",
-        control: { type: "text", key: "pathEndLabelTemplate", placeholder: "(none)" },
+        desc: "Label the end of a track.",
+        render: setting => this.renderTextAreaSetting(setting, "pathEndLabelTemplate", 1),
       },
     ];
   }
@@ -445,78 +524,94 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return [
       {
         name: "Default icon styles",
-        desc: "Conditional icon style rules applied before per-map iconStyles.",
-        render: setting => this.renderTextAreaSetting(setting, "defaultIconStyles", "!isLinked => opacity: 0.1", 6),
+        desc: MAP_RULE_DESCRIPTIONS.iconStyles,
+        render: setting => this.renderTextAreaSetting(setting, "defaultIconStyles", 6),
       },
       {
         name: "Default label styles",
-        desc: "Conditional label style rules applied before per-map labelStyles.",
-        render: setting => this.renderTextAreaSetting(setting, "defaultLabelStyles", "!isLinked => opacity: 0.1", 6),
+        desc: MAP_RULE_DESCRIPTIONS.labelStyles,
+        render: setting => this.renderTextAreaSetting(setting, "defaultLabelStyles", 6),
       },
       {
         name: "Waypoint icons",
-        desc: "Case-insensitive exact GPX/FIT name, symbol, or type mappings. Use value => emoji; name:, sym:, and type: scope a mapping.",
-        render: (setting: Setting) => this.renderWaypointIconMappings(setting),
+        desc: MAP_RULE_DESCRIPTIONS.waypointIconMappings,
+        render: setting => this.renderTextAreaSetting(setting, "waypointIconMappings", 8),
       },
     ];
-  }
-
-  private renderWaypointIconMappings(setting: Setting): void {
-    let mappingsText: TextAreaComponent | undefined;
-
-    setting.setClass("places-setting-textarea");
-    setting.nameEl.addClass("places-setting-name-reset");
-
-    setting.addExtraButton(button => {
-      button.setIcon("rotate-ccw").setTooltip("Restore the default mappings");
-      button.extraSettingsEl.addClass("places-settings-reset");
-      setting.nameEl.appendChild(button.extraSettingsEl);
-      button.onClick(async () => {
-        const defaults = defaultWaypointIconMappings().join("\n");
-
-        await this.setControlValue("waypointIconMappings", defaults);
-        mappingsText?.setValue(defaults);
-        new Notice("Waypoint icons restored to defaults");
-      });
-    });
-    setting.addTextArea(text => {
-      mappingsText = text;
-      text.inputEl.rows = 8;
-      text.setPlaceholder("Parking => 🅿️\nrestroom => 🚻\nname:trailhead => 🥾\ntype:endpoint => 🏁");
-      text.setValue(PlacesPlugin.settings.waypointIconMappings.join("\n"));
-      text.onChange(value => void this.setControlValue("waypointIconMappings", value));
-    });
   }
 
   private poiDiscoveryItems(): SettingGroupItem[] {
     return [
       {
         name: "POI discovery",
-        desc: "Allow clicks on vector map features to discover points of interest.",
+        desc: "Select points of interest on vector maps to view details.",
         control: { type: "toggle", key: "poiDiscovery" },
       },
       {
         name: "POI filter patterns",
-        desc: "Regular expressions that hide matching POIs. Enter one pattern per line.",
-        render: setting => this.renderTextAreaSetting(setting, "poiFilterPatterns", "place_of_worship\nchurch|chapel\nfast_food", 4, value => {
-          const invalid = value.split("\n").map(line => line.trim()).filter(Boolean).filter(line => {
-            try {
-              new RegExp(line);
+        desc: MAP_RULE_DESCRIPTIONS.poiFilterPatterns,
+        render: setting => this.renderTextAreaSetting(setting, "poiFilterPatterns", 4, value => {
+          const invalid = value.split("\n").map(line => line.trim()).filter(line => line && !isPOIFilterPattern(line));
 
-              return false;
-            } catch {
-              return true;
-            }
-          });
-
-          if (invalid.length > 0) return `Invalid regex: ${invalid.join(", ")}`;
+          if (invalid.length) return `Use category values separated by |. Unsupported rules: ${invalid.join(", ")}`;
         }),
+      },
+      {
+        name: "Vector map label renames",
+        desc: MAP_RULE_DESCRIPTIONS.vectorLabelRenames,
+        render: setting => this.renderTextAreaSetting(setting, "vectorLabelRenames", 7,
+          value => parseVectorLabelRenames(value.split("\n")).error),
       },
     ];
   }
 
-  private renderTextAreaSetting(setting: Setting, key: string, placeholder: string, rows: number, validate?: (value: string) => string | void): void {
-    setting.setClass("places-setting-textarea");
+  private bindResettableText(
+    setting: Setting,
+    key: PlacesSettingKey,
+    text: TextComponent | TextAreaComponent,
+    check?: (value: string) => boolean,
+  ): (value: string) => void {
+    const initial = DEFAULT_SETTINGS[key];
+    const defaultText = Array.isArray(initial) ? initial.join("\n") : scalarToString(initial);
+    const current = scalarToString(this.getControlValue(key));
+    let updateReset!: (value: string) => void;
+
+    setting.setClass("places-setting-text");
+    setting.addExtraButton(button => {
+      updateReset = value => {
+        const disabled = value === defaultText;
+
+        button.setDisabled(disabled);
+        button.extraSettingsEl.setAttribute("aria-disabled", String(disabled));
+      };
+      updateReset(current);
+      button.setIcon("rotate-ccw").setTooltip("Reset to default");
+      button.extraSettingsEl.addClass("places-settings-reset");
+      text.inputEl.before(button.extraSettingsEl);
+      button.onClick(async () => {
+        text.setValue(defaultText);
+        check?.(defaultText);
+        updateReset(defaultText);
+        await this.setControlValue(key, defaultText);
+      });
+    });
+
+    const save = (value: string): void => {
+      updateReset(value);
+      if (!check || check(value)) void this.setControlValue(key, value);
+    };
+
+    text.setValue(current).onChange(save);
+    check?.(current);
+
+    return save;
+  }
+
+  private renderTextSetting(setting: Setting, key: PlacesSettingKey): void {
+    setting.addText(text => { this.bindResettableText(setting, key, text); });
+  }
+
+  private renderTextAreaSetting(setting: Setting, key: PlacesSettingKey, rows: number, validate?: (value: string) => string | void): void {
     const validation = validate ? setting.controlEl.createDiv({ cls: "places-settings-validation places-settings-validation-error" }) : undefined;
 
     setting.addTextArea(text => {
@@ -529,14 +624,9 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
         return !error;
       };
-      const value = scalarToString(this.getControlValue(key));
 
       text.inputEl.rows = rows;
-      text.setPlaceholder(placeholder).setValue(value);
-      check(value);
-      text.onChange(next => {
-        if (check(next)) void this.setControlValue(key, next);
-      });
+      this.bindResettableText(setting, key, text, check);
     });
   }
 
@@ -544,13 +634,13 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return [
       {
         name: "Desktop clustering threshold",
-        desc: "Group nearby markers into clusters when marker count exceeds this value. Set to 0 to disable.",
-        control: { type: "number", key: "clusterThresholdDesktop", placeholder: "0", min: 0 },
+        desc: "Minimum point count for clustering on desktop.",
+        control: { type: "number", key: "clusterThresholdDesktop", min: 0 },
       },
       {
         name: "Mobile clustering threshold",
-        desc: "Group nearby markers into clusters when marker count exceeds this value on mobile devices. Lower values recommended for better performance. Set to 0 to disable.",
-        control: { type: "number", key: "clusterThresholdMobile", placeholder: "200", min: 0 },
+        desc: "Minimum point count for clustering on mobile.",
+        control: { type: "number", key: "clusterThresholdMobile", min: 0 },
       },
       {
         name: "Cluster overlay points",
@@ -582,7 +672,7 @@ export class PlacesSettingsTab extends PluginSettingTab {
       },
       {
         name: "FIT import mode",
-        desc: "How Places handles Garmin FIT files dropped into notes.",
+        desc: "How Places handles FIT files dropped into notes.",
         control: {
           type: "dropdown",
           key: "fitImportMode",
@@ -609,7 +699,6 @@ export class PlacesSettingsTab extends PluginSettingTab {
       },
       {
         name: "Drop on existing note",
-        desc: "Whether a dropped track updates the target note or creates a note.",
         control: {
           type: "dropdown",
           key: "importDropOnNote",
@@ -622,8 +711,8 @@ export class PlacesSettingsTab extends PluginSettingTab {
   private trackNoteItems(): SettingGroupItem[] {
     return [{
       name: "Track note name format",
-      desc: "Name format for notes created from GPX, FIT, or recorded tracks.",
-      control: { type: "text", key: "gpxNoteNameFormat", placeholder: "{yyyymmdd} - {TrackName}" },
+      desc: "For GPX, FIT and recorded tracks. Accepts {this.name}, {this.filename}, {this.yyyymmdd}, {this.state} and {this.activity}.",
+      render: setting => this.renderTextSetting(setting, "gpxNoteNameFormat"),
     }];
   }
 
@@ -654,19 +743,19 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return [
       {
         name: "Cache duration",
-        desc: `In hours, 0 to disable.`,
-        control: { type: "number", key: "tileCacheDurationHoursDesktop", placeholder: String(DEFAULT_TILE_CACHE_DURATION_HOURS), min: 0, max: 999 },
+        desc: `How long to keep cached tiles, in hours.`,
+        control: { type: "number", key: "tileCacheDurationHoursDesktop", min: 0, max: 999 },
       },
       {
         name: "Cache size",
         desc: "Approximate rolling cache size in MB.",
         visible: () => PlacesPlugin.settings.tileCacheDurationHoursDesktop > 0,
-        control: { type: "number", key: "tileCacheMaxSizeMBDesktop", placeholder: "250", min: 1 },
+        control: { type: "number", key: "tileCacheMaxSizeMBDesktop", min: 1 },
       },
       {
         name: "Decoded track cache",
         desc: "Memory in MB for decoded track geometry. A map whose tracks exceed it decodes some of them again on every render.",
-        control: { type: "number", key: "overlayCacheMaxSizeMBDesktop", placeholder: "192", min: 1 },
+        control: { type: "number", key: "overlayCacheMaxSizeMBDesktop", min: 1 },
       },
     ];
   }
@@ -675,19 +764,19 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return [
       {
         name: "Cache duration",
-        desc: `In hours, 0 to disable.`,
-        control: { type: "number", key: "tileCacheDurationHoursMobile", placeholder: String(DEFAULT_TILE_CACHE_DURATION_HOURS), min: 0, max: 999 },
+        desc: `How long to keep cached tiles, in hours.`,
+        control: { type: "number", key: "tileCacheDurationHoursMobile", min: 0, max: 999 },
       },
       {
         name: "Cache size",
         desc: "Approximate rolling cache size in MB.",
         visible: () => PlacesPlugin.settings.tileCacheDurationHoursMobile > 0,
-        control: { type: "number", key: "tileCacheMaxSizeMBMobile", placeholder: "250", min: 1 },
+        control: { type: "number", key: "tileCacheMaxSizeMBMobile", min: 1 },
       },
       {
         name: "Decoded track cache",
         desc: "Memory in MB for decoded track geometry on mobile.",
-        control: { type: "number", key: "overlayCacheMaxSizeMBMobile", placeholder: "64", min: 1 },
+        control: { type: "number", key: "overlayCacheMaxSizeMBMobile", min: 1 },
       },
     ];
   }
@@ -791,7 +880,7 @@ export class PlacesSettingsTab extends PluginSettingTab {
       });
     });
     void TileCache.getStats().then((cacheStats) => {
-      setting.setDesc(`${cacheStats.count} entries, ${Math.round(cacheStats.sizeBytes / 1024 / 1024 * 10) / 10} mb`);
+      setting.setDesc(`${cacheStats.count} entries, ${Math.round(cacheStats.sizeBytes / 1024 / 1024 * 10) / 10} MB`);
     });
   }
 
@@ -943,17 +1032,13 @@ export class PlacesSettingsTab extends PluginSettingTab {
   private renderServiceDetail(container: HTMLElement, summary: ServiceSummary): void {
     const key = `${summary.provider}:${summary.service}`;
 
-    if (summary.provider === "nominatim" && summary.service === "tilequery") {
-      container.createEl("p", { text: "This is a historical Places statistics label, not a Nominatim API. Current Nominatim lookups are recorded under Geocoding." });
-    }
-
     this.addDailyHistory(container, summary);
     this.addOriginTable(container, "Notes", "Note", PlacesStatsCalculator.summarizeOrigins(PlacesPlugin.settings.apiOrigins, 'notes', key), true);
     this.addOriginTable(container, "Blocks", "Block", PlacesStatsCalculator.summarizeOrigins(PlacesPlugin.settings.apiOrigins, 'blocks', key), false);
 
     if (summary.service === API_USAGE_SERVICES.tiles) {
       container.createEl("p", {
-        text: "Tiles, styles, sprites and terrain are shared by every map using this provider, so they are counted per provider rather than per note.",
+        text: "Request counts for tiles, styles, sprites, and terrain include all maps using this provider.",
         cls: "places-setting-description",
       });
     }
@@ -1003,31 +1088,43 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
     const tbody = table.createEl("tbody");
 
-    for (const origin of origins.slice(0, ORIGIN_ROW_LIMIT)) {
-      const row = tbody.createEl("tr");
-      const cell = row.createEl("td");
+    const more = container.createEl("button");
+    let offset = 0;
+    const showMore = (): void => {
+      const end = Math.min(offset + ORIGIN_PAGE_SIZE, origins.length);
 
-      if (asLinks) {
-        const link = cell.createEl("a", { text: origin.key, href: "#", cls: "places-origin-link" });
+      for (; offset < end; offset++) {
+        const origin = origins[offset];
+        const row = tbody.createEl("tr");
+        const cell = row.createEl("td");
 
-        link.addEventListener("click", event => {
-          event.preventDefault();
-          openLocalFile(this.app, origin.key);
-        });
-      } else {
-        cell.setText(origin.key);
+        if (asLinks) {
+          const link = cell.createEl("a", { text: origin.key, href: "#", cls: "places-origin-link" });
+
+          link.addEventListener("click", event => {
+            event.preventDefault();
+            openLocalFile(this.app, origin.key);
+          });
+        } else {
+          cell.setText(origin.key);
+        }
+
+        row.createEl("td", { text: origin.calls.toString() });
+        row.createEl("td", { text: origin.cacheHits.toString() });
+        row.createEl("td", { text: origin.failedCalls.toString() });
+        row.createEl("td", { text: origin.lastCall > 0 ? new Date(origin.lastCall).toLocaleDateString() : "" });
       }
 
-      row.createEl("td", { text: origin.calls.toString() });
-      row.createEl("td", { text: origin.cacheHits.toString() });
-      row.createEl("td", { text: origin.failedCalls.toString() });
-      row.createEl("td", { text: origin.lastCall > 0 ? new Date(origin.lastCall).toLocaleDateString() : "" });
-    }
+      if (offset === origins.length) more.remove();
+      else more.setText(`Show more (${offset} of ${origins.length})`);
+    };
+
+    more.addEventListener("click", showMore);
+    showMore();
   }
 
   private serviceTitle(summary: ServiceSummary): string {
-    return this.titleCase(summary.service.replace(/([a-z])([A-Z])/gu, '$1 $2').toLowerCase())
-      + (summary.service === "tilequery" ? " (historical)" : "");
+    return this.titleCase(summary.service.replace(/([a-z])([A-Z])/gu, '$1 $2').toLowerCase());
   }
 
   private titleCase(value: string): string {
