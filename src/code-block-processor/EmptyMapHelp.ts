@@ -12,6 +12,7 @@ export function shouldShowEmptyMapHelp(blockSetting: unknown, globalSetting: boo
 
 export function renderEmptyMapHelp(container: HTMLElement, render: (host: HTMLElement) => void): void {
   clearEmptyMapHelp(container);
+  if (container.closest('.places-note-map-view')) return;
   render(container.createDiv({ cls: EMPTY_MAP_HELP_CLASS }));
 }
 

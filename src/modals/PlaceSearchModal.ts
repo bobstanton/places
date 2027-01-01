@@ -1,5 +1,6 @@
+import { renderSearchProviderIcons } from '../ui/SearchProviderIcons';
 import { distinctSearchResults } from '../places-services/SearchResults';
-import { App, SuggestModal, ToggleComponent, setIcon } from 'obsidian';
+import { App, SuggestModal, ToggleComponent } from 'obsidian';
 import { logger } from 'places-shared/utils';
 import type { Place } from 'places-shared/place';
 import { renderSearchResult } from 'places-shared/map';
@@ -145,7 +146,8 @@ export class PlaceSearchModal extends SuggestModal<Place> {
 
   renderSuggestion(place: Place, el: HTMLElement): void {
     el.addClass('place-suggestion-item');
-    renderSearchResult(el, place, { renderIcon: (iconContainer, source) => setIcon(iconContainer, source), showWebsite: true, showTags: true });
+    renderSearchResult(el, place);
+    renderSearchProviderIcons(el, place);
   }
 
   onChooseSuggestion(place: Place): void {

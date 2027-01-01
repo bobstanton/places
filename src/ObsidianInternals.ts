@@ -1,5 +1,5 @@
 import { isRecord } from 'places-shared/utils';
-import type { App } from 'obsidian';
+import type { App, EventRef as ObsidianEventRef } from 'obsidian';
 
 declare module 'obsidian' {
   interface SuggestModal<T> {
@@ -8,7 +8,7 @@ declare module 'obsidian' {
   }
 
   interface Workspace {
-    on(name: 'dataview:refresh-views', callback: () => void): EventRef;
+    on(name: 'dataview:refresh-views', callback: () => void): ObsidianEventRef;
   }
 }
 

@@ -40,10 +40,20 @@ function isSettingGroup(item: SettingDefinitionItem): item is SettingDefinitionG
 
 export function namespaceExtensionItem(plugin: string, item: SettingDefinitionItem): SettingDefinitionItem {
   if (isSettingGroup(item)) {
-    return { ...item, items: item.items?.map(child => namespaceGroupItem(plugin, child)) };
+    return { ...item, cls: [item.cls, 'places-settings-group'].filter(Boolean).join(' '), items: item.items?.map(child => namespaceGroupItem(plugin, child)) };
   }
 
   return namespaceGroupItem(plugin, item);
+}
+
+function extensionPageItems(plugin: string, items: readonly SettingDefinitionItem[]): SettingDefinitionItem[] {
+  const rows = items.map(item => namespaceExtensionItem(plugin, item));
+
+  if (rows.length && rows.every((row): row is SettingGroupItem => !isSettingGroup(row))) {
+    return [{ type: 'group', cls: 'places-settings-group', items: rows }];
+  }
+
+  return rows;
 }
 
 function pageDescription(plugin: string, group: ExtensionSettingsGroup): ExtensionSettingsGroup['desc'] {
@@ -99,7 +109,7 @@ export function buildExtensionSettingsPages(groups: Readonly<Record<string, Exte
         desc: pageDescription(plugin, group),
         displayValue: group.displayValue,
         status: group.status,
-        items: group.items.map(item => namespaceExtensionItem(plugin, item)),
+        items: extensionPageItems(plugin, group.items),
       },
     }));
 }

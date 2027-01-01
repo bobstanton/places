@@ -29,7 +29,7 @@ import * as GpxParser from './gpx/GpxParser';
 import * as FitParser from './gpx/FitParser';
 import type { TrackData } from 'places-shared/geo';
 import { isTrackFeature, normalizeTrackGeoJson } from './gpx/OverlaySourceConverter';
-import { TRACK_FILE_EXTENSION_PATTERN } from './overlay/OverlayFormatDispatcher';
+import { TRACK_FILE_EXTENSION_PATTERN } from 'places-shared/track';
 import { dateShorthands } from 'placeholder-resolver/core';
 import { resolveNoteName } from './PlaceNoteNaming';
 

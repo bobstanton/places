@@ -45,11 +45,11 @@ Block settings override `fromTemplate` entries, which override the vault templat
 
 ### Relationship badge
 
-- **No Overlap** - No shared route
-- **Partial Overlap** - Some shared sections
+- **No overlap** - No shared route
+- **Partial overlap** - Some shared sections
 - **Continuation** - One track ends near the start of the other
 - **Subset** - Most of one track lies within the other
-- **Nearly Identical** - Over 90% overlap
+- **Nearly identical** - Over 90% overlap
 
 ### Mini-map
 

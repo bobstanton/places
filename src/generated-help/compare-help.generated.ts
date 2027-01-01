@@ -185,10 +185,10 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   container.createEl('h3', { cls: 'places-help-heading places-help-h3', text: "Relationship badge" });
   const list = container.createEl('ul', { cls: 'places-help-list places-help-unordered-list' });
   const item = list.createEl('li', { cls: 'places-help-list-item' });
-  item.createEl('strong', { cls: 'places-help-bold', text: "No Overlap" });
+  item.createEl('strong', { cls: 'places-help-bold', text: "No overlap" });
   item.appendText(" - No shared route");
   const item1 = list.createEl('li', { cls: 'places-help-list-item' });
-  item1.createEl('strong', { cls: 'places-help-bold', text: "Partial Overlap" });
+  item1.createEl('strong', { cls: 'places-help-bold', text: "Partial overlap" });
   item1.appendText(" - Some shared sections");
   const item2 = list.createEl('li', { cls: 'places-help-list-item' });
   item2.createEl('strong', { cls: 'places-help-bold', text: "Continuation" });
@@ -197,7 +197,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   item3.createEl('strong', { cls: 'places-help-bold', text: "Subset" });
   item3.appendText(" - Most of one track lies within the other");
   const item4 = list.createEl('li', { cls: 'places-help-list-item' });
-  item4.createEl('strong', { cls: 'places-help-bold', text: "Nearly Identical" });
+  item4.createEl('strong', { cls: 'places-help-bold', text: "Nearly identical" });
   item4.appendText(" - Over 90% overlap");
   container.createEl('h3', { cls: 'places-help-heading places-help-h3', text: "Mini-map" });
   const para2 = container.createEl('p', { cls: 'places-help-paragraph' });

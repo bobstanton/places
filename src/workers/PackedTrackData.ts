@@ -5,13 +5,10 @@ import { sleep } from 'places-shared/utils';
 const keys = ['latitude', 'longitude', 'distanceKm', 'elevationMeters', 'speedKph', 'paceMinPerKm', 'heartRateBpm', 'cadenceRpm', 'powerWatts', 'temperatureCelsius', 'deviceDistanceKm', 'deviceSpeedKph'] as const satisfies readonly (keyof TrackPoint)[];
 const stride = keys.length + 1;
 
-export interface PackedTrackData {
+export interface PackedTrackData extends Pick<TrackData, 'metrics' | 'waypoints' | 'metadata'> {
   values: Float64Array<ArrayBuffer>;
   present: Uint16Array<ArrayBuffer>;
   lengths: number[];
-  metrics: TrackData['metrics'];
-  waypoints: TrackData['waypoints'];
-  metadata: TrackData['metadata'];
   hasSegments: boolean;
   sharedSegments?: number[];
 }

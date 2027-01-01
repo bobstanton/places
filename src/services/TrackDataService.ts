@@ -4,8 +4,8 @@ import { trackPreparation, TrackPreparationWorkerError } from './TrackPreparatio
 import { TFile, App, normalizePath } from "obsidian";
 import { Coordinate, parseCoordinate } from "places-shared/geo";
 import { detectOverlayFormat } from 'places/core';
-import { resolveCurrentSourcePath } from "./SourcePathRenames";
-import { formatMetricWindow, type IPlacesPluginSettings, type MetricWindow } from "places-shared/settings";
+import { resolveCurrentSourcePath, resolveVaultLink } from "./SourcePathRenames";
+import { placeSourcePath, formatMetricWindow, type IPlacesPluginSettings, type MetricWindow } from "places-shared/settings";
 import { IElevationService, buildTrackNoteFrontmatter, readOverlayFields, replaceOverlayFields, updateTrackStatistics } from "places-shared/services";
 import { getErrorMessage, StringCompressor, scalarToString } from "places-shared/utils";
 import { isTrackFileFormat } from 'places/core';
@@ -28,9 +28,7 @@ function normalizeTrackPathSetting(pathSetting: string): string {
   const quoted = trackPath.match(/^(["'])([\s\S]*)\1$/);
 
   if (quoted) trackPath = quoted[2].trim();
-  const wikiLink = trackPath.match(/^\[\[([^\]|]+)(?:\|[^\]]+)?\]\]$/);
-
-  return (wikiLink?.[1] ?? trackPath).trim();
+  return trackPath.startsWith('[[') ? placeSourcePath(trackPath) : trackPath;
 }
 
 export type { TrackPoint, TrackData } from "places-shared/geo";
@@ -105,32 +103,11 @@ export class TrackDataService {
 
   // Resolve the same wiki-link, alias, quoted, and direct-path forms accepted by loadTrackFromPath.
   resolveTrackFile(pathSetting: string, sourcePath: string): TFile | null {
-    const resolved = this.resolveTrackFileOnce(pathSetting, sourcePath);
-
-    if (resolved) return resolved;
-    // Both arguments can be stale after a note rename: ctx.sourcePath stays
-    // frozen for already-rendered blocks, and blocks with no explicit track
-    // bake that frozen path into the setting itself (classify's implicit
-    // self-note case). Resolve each through the session rename record and
-    // retry before giving up.
     const trackPath = normalizeTrackPathSetting(pathSetting);
-    const currentTrackPath = resolveCurrentSourcePath(trackPath);
-    const currentSourcePath = resolveCurrentSourcePath(sourcePath);
-
-    if (currentTrackPath === trackPath && currentSourcePath === sourcePath) return null;
-
-    return this.resolveTrackFileOnce(currentTrackPath, currentSourcePath);
-  }
-
-  private resolveTrackFileOnce(pathSetting: string, sourcePath: string): TFile | null {
-    const trackPath = normalizeTrackPathSetting(pathSetting);
-    const linkedFile = this.app.metadataCache.getFirstLinkpathDest(trackPath, sourcePath)
-      ?? (trackPath.toLowerCase().endsWith('.md')
-        ? this.app.metadataCache.getFirstLinkpathDest(trackPath.slice(0, -3), sourcePath)
-        : null);
+    const linkedFile = resolveVaultLink(this.app, trackPath, sourcePath);
 
     if (linkedFile instanceof TFile) return linkedFile;
-    const abstractFile = this.app.vault.getAbstractFileByPath(normalizePath(trackPath));
+    const abstractFile = this.app.vault.getAbstractFileByPath(normalizePath(resolveCurrentSourcePath(trackPath)));
 
     return abstractFile instanceof TFile ? abstractFile : null;
   }

@@ -28,7 +28,7 @@ export function useTextInputHomeEndKeys(modal: SuggestModal<unknown>): void {
 export function renderPlaceAttributions(parentEl: HTMLElement | null, places: Place[]): void {
   const attributions = new Set(
     places
-      .map(place => place.attribution)
+      .flatMap(place => place.attributions ?? [place.attribution])
       .filter((attr): attr is string => Boolean(attr && attr.trim().length > 0))
   );
 

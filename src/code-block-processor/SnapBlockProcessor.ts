@@ -1,16 +1,17 @@
+import { resolveTrackProvider } from './TrackProvider';
 import { isRecord, logger as rootLogger, scalarToString } from "places-shared/utils";
 import { applyBlockWidth, createLoadingIndicator, RenderStalenessGuard } from "places-shared/obsidian/ui";
 import { MarkdownPostProcessorContext, TFile } from "obsidian";
 import { parseBooleanOptional, parseEnum, parseEnumWithDefault, parseShortDistanceAsMeters } from "places-shared/settings";
 import { ISnapService, type ApiUsageOrigin, RouteTravelMode, SnapExclusion, SnapMatchedEdge, SnapRequest, SnapShapeMatch, SnappedPoint, describeUnsupportedSnapOptions, summarizeMatchedSurfaces, summarizeMatchedWayNames } from "places-shared/services";
 import { TrackPointProcessor, RawTrackPoint } from 'places/core';
-import { renderErrorWithHelp, getErrorMessage } from "places-shared/utils";
+import { getErrorMessage } from "places-shared/utils";
 import PlacesPlugin from "../main";
 import { optionalStringSetting, parseCodeBlock } from 'places/core';
 import { TrackDataService, TrackData } from "../services/TrackDataService";
 import { renderTrackPreviewMap } from "./TrackMapPreview";
 import { renderTrackActionBar } from "./TrackActionBar";
-import { registerRefreshableCodeBlock, clearBlockOutput, createTrackFileRefreshGuard } from "./RefreshableCodeBlock";
+import { registerRefreshableCodeBlock, replaceBlockError, clearBlockOutput, createTrackFileRefreshGuard } from "./RefreshableCodeBlock";
 import { renderHoverPlaceholder } from "places-shared/obsidian/ui";
 import { BlockParameterSupport } from "../services/BlockParameters";
 
@@ -83,11 +84,28 @@ export class SnapBlockProcessor {
 
     const settings = this.parseSettings(parsed.settings);
     const origin: ApiUsageOrigin = { sourcePath: ctx.sourcePath, blockType: 'places-snap' };
-    const snapService = this.resolveSnapService(settings.provider, origin);
+    const snapService = resolveTrackProvider('snap', settings.provider, PlacesPlugin.getSnapServiceNames(),
+      name => PlacesPlugin.getSnapService(name, origin));
+
+    const registerRefresh = () => {
+      parameters?.renderStrip();
+      registerRefreshableCodeBlock({
+        autoRefresh,
+        source,
+        el,
+        ctx,
+        process: (src, container, context) => this.processCodeBlock(src, container, context),
+        shouldAutoRefresh: createTrackFileRefreshGuard(source, ctx.sourcePath,
+          typeof parsed.settings.track === 'string' && parsed.settings.track.trim() ? [parsed.settings.track] : [],
+          (input, sourcePath) => this.trackDataService.resolveTrackFile(input, sourcePath)),
+        ariaLabel: 'Re-snap track',
+        onError: error => logger.error('Re-snap failed:', error),
+      });
+    };
 
     if (!snapService.service) {
-      renderErrorWithHelp(el, { icon: "⚠️", title: "Snap provider unavailable", message: snapService.error });
-      parameters?.renderStrip();
+      replaceBlockError(el, { icon: "⚠️", title: "Snap provider unavailable", message: snapService.error });
+      registerRefresh();
 
       return;
     }
@@ -143,25 +161,13 @@ export class SnapBlockProcessor {
       if (isStale()) return;
       loading.remove();
       logger.error('Snap failed:', error);
-      renderErrorWithHelp(el, { icon: "⚠️", title: "Snap failed", message: getErrorMessage(error) });
+      replaceBlockError(el, { icon: "⚠️", title: "Snap failed", message: getErrorMessage(error) });
     } finally {
       loading.remove();
     }
 
     if (isStale()) return;
-    parameters?.renderStrip();
-    registerRefreshableCodeBlock({
-      autoRefresh,
-      source,
-      el,
-      ctx,
-      process: (src, container, context) => this.processCodeBlock(src, container, context),
-      shouldAutoRefresh: createTrackFileRefreshGuard(source, ctx.sourcePath,
-        typeof parsed.settings.track === 'string' && parsed.settings.track.trim() ? [parsed.settings.track] : [],
-        (input, sourcePath) => this.trackDataService.resolveTrackFile(input, sourcePath)),
-      ariaLabel: 'Re-snap track',
-      onError: error => logger.error('Re-snap failed:', error),
-    });
+    registerRefresh();
   }
 
   private parseSettings(pairs: Record<string, unknown>): SnapBlockSettings {
@@ -180,28 +186,6 @@ export class SnapBlockProcessor {
       wayDetails: parseBooleanOptional(pairs.wayDetails),
       presentation: pairs,
     };
-  }
-
-  private resolveSnapService(requested: string | undefined, origin: ApiUsageOrigin): { service?: ISnapService; error: string } {
-    const available = PlacesPlugin.getSnapServiceNames();
-
-    if (requested) {
-      const service = PlacesPlugin.getSnapService(requested, origin);
-
-      if (service) return { service, error: "" };
-
-      return {
-        error: available.length > 0
-          ? `Unknown snap provider "${requested}". Available: ${available.join(", ")}`
-          : `Unknown snap provider "${requested}". No snap providers are installed - enable a provider plugin with snap support (see places-help).`
-      };
-    }
-
-    const service = PlacesPlugin.getFirstSnapService(origin);
-
-    if (service) return { service, error: "" };
-
-    return { error: "No snap provider is available. Enable a provider plugin with snap support (see places-help)." };
   }
 
   private async renderPreview(el: HTMLElement, ctx: MarkdownPostProcessorContext, settings: SnapBlockSettings, trackInput: string, original: TrackData, snappedPoints: SnappedPoint[], snapService: ISnapService, isStale: () => boolean): Promise<void> {

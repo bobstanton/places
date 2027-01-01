@@ -5,7 +5,7 @@ import { buildParameterSignature, buildQueryParameterMapMarkers, resolveSettings
 import type { QueryParameterMapMarker } from 'places/core';
 import { syncCodeBlockLayout } from 'places-shared/obsidian/ui';
 import { isRecord } from 'places-shared/utils';
-import { parseBooleanOptional } from 'places-shared/settings';
+import { parseBooleanOptional, type MapContextAction } from 'places-shared/settings';
 import { buildNoteSignature, resolveSettingsNoteProperties, settingsUseNoteProperties } from './NoteProperties';
 import { parameterOptionQueries } from './QueryTableScope';
 import { positionFloatingPanel } from 'places-shared/ui';
@@ -22,6 +22,7 @@ export type ParameterScopeOpener = (request: ParameterScopeRequest) => Promise<P
 export type ParameterStripPosition = 'above' | 'below' | 'floating';
 
 export interface MapParameterContext extends MarkdownPostProcessorContext {
+  noteViewAction?: MapContextAction;
   onMapParameters?: (values: Record<string, unknown>, shared: Record<string, unknown>) => void;
   parameterBlocks?: readonly { source: string; line: number }[];
 }

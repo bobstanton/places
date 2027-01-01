@@ -1,4 +1,6 @@
-import { fenceMarker, isPlacesCodeBlock } from 'places/core';
+import { getPlacesFenceAtLine, getPlacesYamlLine, yamlScopeValues } from './PlacesEditorContext';
+import { containsNotePlaceholder } from '../services/NoteProperties';
+import { containsParameterPlaceholder, fenceMarker, isPlacesCodeBlock } from 'places/core';
 import { syntaxTree } from '@codemirror/language';
 import { RangeSetBuilder } from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate } from '@codemirror/view';
@@ -32,11 +34,8 @@ const linkMark = Decoration.mark({ class: 'cm-link' });
 const knownValueMark = Decoration.mark({ class: 'cm-places-valid-value' });
 const invalidValueMark = Decoration.mark({ class: 'cm-places-invalid-value' });
 
-// A value that is a placeholder cannot be validated against known values - it
-// is substituted before the block is parsed. Covers `{parameter.*}` (control
-// values) and `{note.*}` (the note's frontmatter).
-function containsParameterPlaceholder(text: string): boolean {
-  return text.includes('{parameter.') || text.includes('{note.');
+function containsPlaceholder(text: string): boolean {
+  return containsParameterPlaceholder(text) || containsNotePlaceholder(text);
 }
 
 // The first colon that is NOT inside a quoted string, or -1. A named-coordinate
@@ -108,7 +107,7 @@ function tokenizeDelimitedKnownValues(trimmed: string, baseOffset: number, build
 
       if (knownValues.has(lower)) {
         builder.add(from, to, knownValueMark);
-      } else if (containsParameterPlaceholder(trimmedPart)) {
+      } else if (containsPlaceholder(trimmedPart)) {
         builder.add(from, to, metaMark);
       } else {
         builder.add(from, to, invalidValueMark);
@@ -400,49 +399,25 @@ function tokenizeCondition(text: string, baseOffset: number, builder: RangeSetBu
 //   "10 from 41.408, -75.662"
 //   "15mi from 41.408, -75.662 or 41.573, -75.501"
 function tokenizeRadiusValue(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>): void {
-  const distanceOnlyMatch = text.match(/^(\d+(?:\.\d+)?)\s*(mi|miles?|km|kilometers?|m|meters?|ft|feet)?$/i);
-
-  if (distanceOnlyMatch) {
-    const distanceNum = distanceOnlyMatch[1];
-    const distanceStart = text.indexOf(distanceNum);
-
-    builder.add(baseOffset + distanceStart, baseOffset + distanceStart + distanceNum.length, numberMark);
-    const unit = distanceOnlyMatch[2];
-
-    if (unit) {
-      const unitStart = text.indexOf(unit, distanceStart + distanceNum.length);
-
-      builder.add(baseOffset + unitStart, baseOffset + unitStart + unit.length, knownValueMark);
-    }
-
-    return;
-  }
-
-  const headerMatch = text.match(/^(\d+(?:\.\d+)?)\s*(mi|miles?|km|kilometers?|m|meters?|ft|feet)?\s+(from)\s+/i);
+  const headerMatch = text.match(/^(\d+(?:\.\d+)?)\s*(mi|miles?|km|kilometers?|m|meters?|ft|feet)?(?:$|\s+(from)\s+)/i);
 
   if (!headerMatch) {
-    builder.add(baseOffset, baseOffset + text.length, containsParameterPlaceholder(text) ? metaMark : invalidValueMark);
+    builder.add(baseOffset, baseOffset + text.length, containsPlaceholder(text) ? metaMark : invalidValueMark);
 
     return;
   }
 
-  const distanceNum = headerMatch[1];
-  const distanceStart = text.indexOf(distanceNum);
+  const [, distance, unit, fromKeyword] = headerMatch;
 
-  builder.add(baseOffset + distanceStart, baseOffset + distanceStart + distanceNum.length, numberMark);
-  let pos = distanceStart + distanceNum.length;
-
-  const unit = headerMatch[2];
-
+  builder.add(baseOffset, baseOffset + distance.length, numberMark);
   if (unit) {
-    const unitStart = text.indexOf(unit, pos);
+    const unitStart = text.indexOf(unit, distance.length);
 
     builder.add(baseOffset + unitStart, baseOffset + unitStart + unit.length, knownValueMark);
-    pos = unitStart + unit.length;
   }
 
-  const fromKeyword = headerMatch[3];
-  const fromStart = text.toLowerCase().indexOf(fromKeyword.toLowerCase(), pos);
+  if (!fromKeyword) return;
+  const fromStart = text.indexOf(fromKeyword, distance.length);
 
   builder.add(baseOffset + fromStart, baseOffset + fromStart + fromKeyword.length, keywordMark);
 
@@ -452,19 +427,13 @@ function tokenizeRadiusValue(text: string, baseOffset: number, builder: RangeSet
 
   let coordPos = headerMatch[0].length;
 
-  for (let i = 0; i < coordParts.length; i++) {
-    const part = coordParts[i];
+  for (const part of coordParts) {
+    const separator = /^(\s+)or\s+$/i.exec(part);
 
-    if (part.match(/^\s+or\s+$/i)) {
-      // Highlight the "or" itself, not the whitespace around it.
-      const orMatch = part.match(/\s+(or)\s+/i);
+    if (separator) {
+      const orStart = coordPos + separator[1].length;
 
-      if (orMatch && orMatch[1]) {
-        const orStart = coordPos + part.indexOf(orMatch[1]);
-
-        builder.add(baseOffset + orStart, baseOffset + orStart + 2, keywordMark);
-      }
-
+      builder.add(baseOffset + orStart, baseOffset + orStart + 2, keywordMark);
       coordPos += part.length;
       continue;
     }
@@ -472,7 +441,7 @@ function tokenizeRadiusValue(text: string, baseOffset: number, builder: RangeSet
     const coordMatch = part.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
 
     if (!coordMatch) {
-      builder.add(baseOffset + coordPos, baseOffset + coordPos + part.length, containsParameterPlaceholder(part) ? metaMark : invalidValueMark);
+      builder.add(baseOffset + coordPos, baseOffset + coordPos + part.length, containsPlaceholder(part) ? metaMark : invalidValueMark);
       coordPos += part.length;
       continue;
     }
@@ -545,7 +514,7 @@ function tokenizeValue(text: string, baseOffset: number, builder: RangeSetBuilde
     if (!trimmed.includes(',')) {
       if (providers.includes(trimmed.toLowerCase())) {
         builder.add(baseOffset + trimStart, baseOffset + trimStart + trimmed.length, knownValueMark);
-      } else if (containsParameterPlaceholder(trimmed)) {
+      } else if (containsPlaceholder(trimmed)) {
         builder.add(baseOffset + trimStart, baseOffset + trimStart + trimmed.length, metaMark);
       } else {
         builder.add(baseOffset + trimStart, baseOffset + trimStart + trimmed.length, invalidValueMark);
@@ -567,7 +536,7 @@ function tokenizeValue(text: string, baseOffset: number, builder: RangeSetBuilde
 
       if (providers.includes(partTrimmed)) {
         builder.add(baseOffset + partAbsStart, baseOffset + partAbsEnd, knownValueMark);
-      } else if (containsParameterPlaceholder(partTrimmed)) {
+      } else if (containsPlaceholder(partTrimmed)) {
         builder.add(baseOffset + partAbsStart, baseOffset + partAbsEnd, metaMark);
       } else {
         builder.add(baseOffset + partAbsStart, baseOffset + partAbsEnd, invalidValueMark);
@@ -590,7 +559,7 @@ function tokenizeValue(text: string, baseOffset: number, builder: RangeSetBuilde
   if (key === 'cache') {
     const mark = isCacheSettingValue(trimmed)
       ? knownValueMark
-      : containsParameterPlaceholder(trimmed) ? metaMark : invalidValueMark;
+      : containsPlaceholder(trimmed) ? metaMark : invalidValueMark;
 
     builder.add(baseOffset + trimStart, baseOffset + trimStart + trimmed.length, mark);
 
@@ -604,7 +573,7 @@ function tokenizeValue(text: string, baseOffset: number, builder: RangeSetBuilde
       tokenizeDelimitedKnownValues(trimmed, baseOffset + trimStart, builder, knownValuesForKey);
     } else if (knownValuesForKey.has(trimmed.toLowerCase())) {
       builder.add(baseOffset + trimStart, baseOffset + trimStart + trimmed.length, knownValueMark);
-    } else if (containsParameterPlaceholder(trimmed)) {
+    } else if (containsPlaceholder(trimmed)) {
       builder.add(baseOffset + trimStart, baseOffset + trimStart + trimmed.length, metaMark);
     } else {
       builder.add(baseOffset + trimStart, baseOffset + trimStart + trimmed.length, invalidValueMark);
@@ -618,6 +587,7 @@ function tokenizeValue(text: string, baseOffset: number, builder: RangeSetBuilde
 }
 
 interface TokenizerState {
+  overlayPreset?: string;
   inPlacesBlock: boolean;
   inCssBlock: boolean;
   inQueryBlock: boolean;
@@ -725,7 +695,8 @@ function tokenizeLine(text: string, baseOffset: number, builder: RangeSetBuilder
 
     const atRoot = keyStart === 0 && !listKeyMatch;
     const registry = CodeBlockRegistry.instance;
-    const keyValid = state.inPlacesBlock || (atRoot ? registry.getRootKeys(state.blockType) : registry.getValidKeys(state.blockType))?.has(key);
+    const parameterValid = state.overlayPreset ? registry.acceptsOverlayParameter(state.overlayPreset, key) : undefined;
+    const keyValid = parameterValid ?? (state.inPlacesBlock || (atRoot ? registry.getRootKeys(state.blockType) : registry.getValidKeys(state.blockType))?.has(key));
 
     if (keyValid) {
       builder.add(baseOffset + keyStart, baseOffset + keyEnd, keywordMark);
@@ -866,9 +837,15 @@ function buildDecorations(view: EditorView): DecorationSet {
           blockType: currentBlock.language
         };
 
+        const fence = currentBlock.lines.some(line => /^\s*parameters\s*:/u.test(doc.sliceString(line.from, line.to)))
+          ? getPlacesFenceAtLine(view.state, doc.lineAt(blockFrom).number) : null;
+
         for (const line of currentBlock.lines) {
           const content = doc.sliceString(line.from, line.to);
 
+          const scope = fence && getPlacesYamlLine(view.state, fence, doc.lineAt(line.from).number)?.scope;
+
+          state.overlayPreset = scope?.path === 'overlays.parameters' && scope.parent ? yamlScopeValues(scope.parent).get('preset') : undefined;
           state = tokenizeLine(content, line.from, builder, state);
         }
       }

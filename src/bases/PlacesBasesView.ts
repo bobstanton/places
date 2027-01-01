@@ -1,7 +1,7 @@
 import { SINGLE_EDIT_DELAY_MS } from '../services/MapRefreshService';
 import { tilePreparedMarkers } from '../services/MarkerCollection';
 import { logger as rootLogger, createPerformanceMonitor, renderError, renderMapSurfaceError, getErrorMessage, hashString36, normalizeStableValue, isRecord } from "places-shared/utils";
-import { BasesView, debounce, Menu, QueryController } from "obsidian";
+import { BasesView, debounce, Menu, Platform, QueryController } from "obsidian";
 import type { BasesAllOptions, BasesPropertyId, TFile } from "obsidian";
 import { MapPlace, Overlay } from "places-shared/overlay";
 import { TRACK_COLOR_BY_MODES, resolveTrackVisibility } from "places-shared/track";
@@ -9,7 +9,7 @@ import { PlacesBoundingBox } from "places-shared/geo";
 import { MapLoadingProgress } from "../ui/MapLoadingProgress";
 import { buildLoadingMapPlan, buildMapSurfacePlan, dataCamera } from "../services/MapSurfacePlan";
 import { type MapCameraIntent, type MapRenderPlan } from "places-shared/render";
-import { MAP_CONTROLS, DEFAULT_MAP_HEIGHT, DEFAULT_SETTINGS, MARKER_RENDERERS, mapConfigPaths } from "places-shared/settings";
+import { MAP_CONTROLS, DEFAULT_MAP_HEIGHT, DEFAULT_SETTINGS, MARKER_RENDERERS, mapConfigPaths, parseBoolean } from "places-shared/settings";
 import { IMapBlockProcessor } from "places-shared/services";
 import * as BasesDataAdapter from "./BasesDataAdapter";
 import { BasesPreparedRows } from "./BasesDataAdapter";
@@ -31,7 +31,7 @@ import { loadSurfaceOverlays, OVERLAY_ERRORS_CLASS } from "../services/MapSurfac
 import { handleSearchResultAction, renderMapContentErrors, type MapContentError } from "../services/MapSurfaceChrome";
 import { applyBlockTemplates, TemplateNotFoundError } from '../services/BlockTemplateResolver';
 import { providerStyle, readMapOption, viewControls, type ViewConfig, type ViewProviders } from './BasesViewOptions';
-import { collectTemplateNames, type ParsedCodeBlock } from 'places/core';
+import { collectTemplateNames, parsePathLabelRoles, type ParsedCodeBlock } from 'places/core';
 
 const logger = rootLogger.scope('Places Bases');
 
@@ -44,6 +44,10 @@ function selectedProvider(config: ViewConfig): string {
   return typeof name === 'string' && name ? name.toLowerCase()
     : inheritedProviders.get(config) ?? PlacesPlugin.resolveMapProvider();
 }
+
+type VisibilityDefaults = Partial<Pick<ResolvedMapSettings['config'],
+  'trackColorBy' | 'trackLabelsVisibility' | 'heatmapLayer' | 'clusterStyle' | 'clusterThreshold' | 'markerRenderer'>>;
+const inheritedOptions = new WeakMap<ViewConfig, VisibilityDefaults>();
 
 const BASES_RENDER_DEBOUNCE_MS = 150;
 const CONFIG_ERRORS_CLASS = 'places-bases-config-error';
@@ -356,7 +360,7 @@ export class PlacesBasesView extends BasesView {
     this.templateError?.remove();
 
     if (error instanceof TemplateNotFoundError) {
-      this.templateError = renderError(this.containerEl, { title: 'Template not found', message: error.message });
+      this.templateError = renderError(this.containerEl, { title: 'Template not found', message: error.message, retry: () => this.updateMapNow('manual refresh') });
       this.mapContainerEl.before(this.templateError);
 
       return;
@@ -368,6 +372,7 @@ export class PlacesBasesView extends BasesView {
     renderMapSurfaceError(this.mapContainerEl, {
       icon: '⚠️',
       title: 'Error rendering map',
+      retry: () => this.updateMapNow('manual refresh'),
       message: getErrorMessage(error)
     });
     this.mountParameters();
@@ -523,6 +528,20 @@ export class PlacesBasesView extends BasesView {
     const mapSource = { path: this.getViewportStateSourcePath(), lineStart: 0 };
     const settingsOptions = { providerName: this.mapProvider, rawBlockSettings: rawSettings, blockPatch, warnings: [...this.templateWarnings] };
     let initial = resolveMapSettings({ ...settingsOptions, placeCount: entries.length });
+    const local = (key: string) => {
+      const value = readMapOption(this.config, key);
+
+      return value != null && value !== '';
+    };
+
+    inheritedOptions.set(this.config, {
+      trackColorBy: local('track.colorBy') ? undefined : initial.config.trackColorBy,
+      trackLabelsVisibility: local('track.labels.visibility') ? undefined : initial.config.trackLabelsVisibility,
+      heatmapLayer: local('heatmapLayer') ? undefined : initial.config.heatmapLayer,
+      clusterStyle: local('clusterStyle') ? undefined : initial.config.clusterStyle,
+      clusterThreshold: local('clusterThreshold') ? undefined : blockPatch.clusterThreshold,
+      markerRenderer: local('markerRenderer') ? undefined : initial.config.markerRenderer,
+    });
     const blockSettings = preparationSettings(initial, blockPatch);
     const camera = dataCamera(initial.config, mapSource);
     this.mapHeight = initial.config.height;
@@ -626,10 +645,11 @@ export class PlacesBasesView extends BasesView {
     this.mountParameters();
     if (!surface) return;
     this.preparedRows = next;
-    renderMapContentErrors(this.containerEl, built.errors, CONFIG_ERRORS_CLASS);
+    renderMapContentErrors(this.containerEl, built.errors, CONFIG_ERRORS_CLASS, () => this.updateMapNow('manual refresh'));
 
     if (rawSettings.overlays) {
       void loadSurfaceOverlays({
+        sourcePath: this.getBasesFilePath() ?? '',
         host: this.containerEl, container: this.mapContainerEl, service: this.overlayService,
         overlays: rawSettings.overlays, waypointLabelTemplate: resolved.config.waypointLabelTemplate, waypointIconMappings: resolved.config.waypointIconMappings,
         isStale: () => myGeneration !== this.renderGeneration,
@@ -779,31 +799,100 @@ export class PlacesBasesView extends BasesView {
     const maps = new Set([...providers.maps, selected(), PlacesPlugin.resolveMapProvider()]);
     const styles = [...maps].flatMap(provider => style(provider, providers.styles(provider), selected));
 
+    const inherited = () => inheritedOptions.get(config);
+    const value = (key: string) => {
+      const current = readMapOption(config, key);
+
+      return current === '' ? undefined : current;
+    };
+    const colorBy = () => value('track.colorBy') ?? inherited()?.trackColorBy;
+    const roles = () => {
+      const positions = value('track.labels.visibility');
+
+      return parsePathLabelRoles(typeof positions === 'string' ? positions : inherited()?.trackLabelsVisibility);
+    };
+    const hidePalette = () => {
+      const defaults = inherited();
+      const layer = value('heatmapLayer') ?? defaults?.heatmapLayer;
+
+      if (parseBoolean(layer, false)) return false;
+      const appearance = value('clusterStyle') ?? defaults?.clusterStyle ?? PlacesPlugin.settings.clusterStyle;
+      const threshold = value('clusterThreshold') ?? defaults?.clusterThreshold;
+      const tiled = (value('markerRenderer') ?? defaults?.markerRenderer) === 'tiled';
+      const globalThreshold = Platform.isMobile ? PlacesPlugin.settings.clusterThresholdMobile : PlacesPlugin.settings.clusterThresholdDesktop;
+      const fallback = tiled ? 0 : PlacesPlugin.getMapProviderDefaults(selected()).clusterThreshold ?? globalThreshold;
+
+      return appearance !== 'heatmap' || !(Number(threshold ?? fallback) >= 1);
+    };
+
     return [
       {
         displayName: 'Map',
         type: 'group',
         items: [
-          text('From template', 'fromTemplate'),
           {
             displayName: 'Use default template',
             type: 'toggle',
             key: 'useDefaultTemplate',
             default: true,
           },
+          text('From template', 'fromTemplate'),
           dropdown('Map provider', 'mapProvider', providers.maps),
           ...styles,
           text('Height', 'height', DEFAULT_MAP_HEIGHT),
-          text('Initial zoom', 'initialZoom'),
           text('Initial center', 'initialCenter'),
+          text('Initial zoom', 'initialZoom'),
           text('Minimum zoom', 'minZoom'),
+          {
+            displayName: 'Map diagnostics',
+            type: 'dropdown',
+            key: 'debug',
+            default: 'false',
+            options: { false: 'Off', context: 'Context menu', true: 'Live overlay' },
+          },
+        ]
+      },
+      {
+        displayName: 'Map controls',
+        type: 'group',
+        items: MAP_CONTROLS.map(({ label, name }) => ({
+          displayName: label, type: 'dropdown' as const, key: `mapControls.${name}`,
+          default: '', options: { '': '', true: 'Show', false: 'Hide' },
+        })),
+      },
+      {
+        displayName: 'Markers',
+        type: 'group',
+        items: [
+          dropdown('Marker renderer', 'markerRenderer', MARKER_RENDERERS),
+          text('Marker icon rules', 'markerIconRules'),
+          text('Waypoint icons', 'waypointIconMappings'),
+          text('Icon styles', 'iconStyles'),
+          text('Icon rotation', 'iconRotation'),
+        ]
+      },
+      {
+        displayName: 'Labels',
+        type: 'group',
+        items: [
           {
             displayName: 'Show labels',
             type: 'toggle',
             key: 'showLabels',
             default: true,
           },
-          dropdown('Marker renderer', 'markerRenderer', MARKER_RENDERERS),
+          text('Marker label template', 'labelTemplate'),
+          text('Label styles', 'labelStyles'),
+          dropdown('Track label positions', 'track.labels.visibility', ['all', 'none', 'start', 'midpoint', 'end', 'start, midpoint', 'start, end', 'midpoint, end']),
+          { ...text('Track start label', 'track.labels.start'), shouldHide: () => !roles().has('start') },
+          { ...text('Track midpoint label', 'track.labels.midpoint'), shouldHide: () => !roles().has('mid') },
+          { ...text('Track end label', 'track.labels.end'), shouldHide: () => !roles().has('end') },
+        ]
+      },
+      {
+        displayName: 'Clustering and heatmaps',
+        type: 'group',
+        items: [
           text('Cluster threshold', 'clusterThreshold'),
           {
             displayName: 'Cluster GeoJSON overlays',
@@ -812,45 +901,39 @@ export class PlacesBasesView extends BasesView {
           },
           dropdown('Cluster appearance', 'clusterStyle', ['circles', 'heatmap']),
           {
-            displayName: 'POI discovery',
-            type: 'toggle',
-            key: 'poiDiscovery',
-            default: PlacesPlugin.settings.poiDiscovery,
-          },
-          {
-            displayName: 'Enable pitch/tilt',
-            type: 'toggle',
-            key: 'pitch',
-            default: false,
-          },
-          {
-            displayName: 'Map diagnostics',
-            type: 'dropdown',
-            key: 'debug',
-            default: 'false',
-            options: { false: 'Off', context: 'Context menu', true: 'Live overlay' },
-          },
-          {
             displayName: 'Heatmap layer',
             type: 'toggle',
             key: 'heatmapLayer',
             default: false,
           },
-          text('Heatmap color scheme', 'heatmapColorScheme'),
+          { ...text('Heatmap color scheme', 'heatmapColorScheme'), shouldHide: hidePalette },
         ]
       },
       {
-        displayName: 'Map controls',
-        type: 'group',
-        items: MAP_CONTROLS.map(({ label, name }) => ({
-          displayName: label, type: 'dropdown' as const, key: `mapControls.${name}`,
-          default: '', options: { '': 'Inherit', true: 'Show', false: 'Hide' },
-        })),
-      },
-      {
-        displayName: 'Terrain',
+        displayName: 'Map layers',
         type: 'group',
         items: [
+          text('Overlays', 'overlays'),
+          {
+            displayName: 'POI discovery',
+            type: 'toggle',
+            key: 'poiDiscovery',
+            default: PlacesPlugin.settings.poiDiscovery,
+          },
+          text('POI filter patterns', 'poiFilterPatterns'),
+          text('Vector map label renames', 'vectorLabelRenames'),
+        ]
+      },
+      {
+        displayName: 'Terrain and perspective',
+        type: 'group',
+        items: [
+          {
+            displayName: 'Allow map tilt',
+            type: 'toggle',
+            key: 'pitch',
+            default: false,
+          },
           ...withCustom(dropdown('Terrain provider', 'terrain.provider', providers.terrain), 'Terrain tile URL', 'customTerrainUrl'),
           text('Exaggeration', 'terrain.exaggeration'),
           text('Color relief opacity', 'terrain.colorRelief.opacity'),
@@ -860,46 +943,21 @@ export class PlacesBasesView extends BasesView {
         displayName: 'Tracks',
         type: 'group',
         items: [
-          dropdown('Color tracks by', 'track.colorBy', TRACK_COLOR_BY_MODES),
-          text('Direction arrows', 'track.directionArrows'),
           dropdown('Default track visibility', 'track.defaultVisibility', ['hidden', 'visible']),
-          text('Grade window', 'track.gradeWindow', DEFAULT_SETTINGS.gradeWindow),
+          dropdown('Color tracks by', 'track.colorBy', TRACK_COLOR_BY_MODES),
+          { ...text('Grade window', 'track.gradeWindow', DEFAULT_SETTINGS.gradeWindow), shouldHide: () => colorBy() !== 'grade' },
+          { ...dropdown('Color legend', 'legend', ['hidden', 'top', 'bottom']), shouldHide: () => colorBy() !== 'grade' && colorBy() !== 'elevation' },
+          text('Direction arrows', 'track.directionArrows'),
           {
             displayName: 'Track outline',
             type: 'toggle',
             key: 'track.outline',
             default: false,
           },
-          dropdown('Color legend', 'legend', ['hidden', 'top', 'bottom']),
-          dropdown('Track labels', 'track.labels.visibility', ['all', 'none', 'start', 'midpoint', 'end', 'start, midpoint', 'start, end', 'midpoint, end']),
-          text('Track start label', 'track.labels.start'),
-          text('Track midpoint label', 'track.labels.midpoint'),
-          text('Track end label', 'track.labels.end'),
         ]
       },
       {
-        displayName: 'Overlays',
-        type: 'group',
-        items: [
-          text('Overlays', 'overlays'),
-        ]
-      },
-      {
-        displayName: 'Styling',
-        type: 'group',
-        items: [
-          text('Marker icon rules', 'markerIconRules'),
-          text('Waypoint icons', 'waypointIconMappings'),
-          text('POI filter patterns', 'poiFilterPatterns'),
-          text('Vector map label renames', 'vectorLabelRenames'),
-          text('Icon styles', 'iconStyles'),
-          text('Label styles', 'labelStyles'),
-          text('Label template', 'labelTemplate'),
-          text('Icon rotation', 'iconRotation'),
-        ]
-      },
-      {
-        displayName: 'Property Mappings',
+        displayName: 'Property mappings',
         type: 'group',
         items: [
           {

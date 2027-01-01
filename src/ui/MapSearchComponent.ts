@@ -1,5 +1,4 @@
-import { createSearchPanel, SearchClasses, stopSearchEvent } from '../ui/MapSearchPanel';
-import { positionFloatingPanel } from "places-shared/ui";
+import { MapSearchPanel, SearchClasses, stopSearchEvent } from './MapSearchPanel';
 import { MapPlace } from "places-shared/place";
 import { renderSearchResult } from "places-shared/map";
 import { getPlaceId } from "places-shared/track";
@@ -20,27 +19,22 @@ export interface MapSearchCallbacks {
 
 export { SearchClasses } from './MapSearchPanel';
 
-export class MapSearchComponent {
+export class MapSearchComponent extends MapSearchPanel {
   private markerObserver?: MutationObserver;
-  private container: HTMLElement;
-  private input!: HTMLInputElement;
-  private resultsEl!: HTMLElement;
 
   private places: MapPlace[] = [];
   private results: SearchResult[] = [];
   private currentIndex = 0;
   private firstResult = 0;
   private callbacks: MapSearchCallbacks;
-  private isVisible = false;
   private loading = false;
   private awaitingMatch = false;
-  private destroyed = false;
-  private disposePosition: (() => void) | null = null;
   private disposeDocumentKeys: (() => void) | null = null;
 
-  constructor(private readonly parentContainer: HTMLElement, callbacks: MapSearchCallbacks) {
+  constructor(parentContainer: HTMLElement, callbacks: MapSearchCallbacks) {
+    super(parentContainer, 'Search markers and waypoints...');
     this.callbacks = callbacks;
-    this.container = this.createSearchBar(parentContainer);
+    this.bindSearchEvents();
   }
 
   setLoading(loading: boolean): void {
@@ -57,47 +51,17 @@ export class MapSearchComponent {
     }
   }
 
-  show(): void {
-    if (this.destroyed) return;
-    this.container.removeClass(SearchClasses.hidden);
-    this.isVisible = true;
-    this.disposePosition?.();
-    this.disposePosition = positionFloatingPanel(this.parentContainer, this.container, 'map');
-    this.input.focus();
-  }
-
-  hide(): void {
-    if (this.destroyed) return;
-    this.container.addClass(SearchClasses.hidden);
-    this.isVisible = false;
-    this.disposePosition?.();
-    this.disposePosition = null;
-    this.input.value = '';
+  protected resetSearch(): void {
     this.awaitingMatch = false;
     this.results = [];
     this.currentIndex = 0;
-    this.resultsEl.empty();
     this.clearHighlight();
     this.callbacks.onClose?.();
   }
 
-  toggle(): void {
-    if (this.isVisible) {
-      this.hide();
-    } else {
-      this.show();
-    }
-  }
+  private bindSearchEvents(): void {
+    const results = this.resultsEl;
 
-  get visible(): boolean {
-    return this.isVisible;
-  }
-
-  private createSearchBar(parent: HTMLElement): HTMLElement {
-    const { container, input, results } = createSearchPanel(parent, 'Search markers and waypoints...', () => this.hide());
-
-    this.input = input;
-    this.resultsEl = results;
     results.addEventListener('scroll', () => {
       if (results.scrollTop + results.clientHeight >= results.scrollHeight - 100) this.appendResults();
     });
@@ -150,8 +114,6 @@ export class MapSearchComponent {
       ownerDocument.removeEventListener('keyup', documentKeyHandler, true);
       ownerDocument.removeEventListener('keypress', documentKeyHandler, true);
     };
-
-    return container;
   }
 
   private performSearch(query: string, preserveSelection = false): void {
@@ -221,9 +183,7 @@ export class MapSearchComponent {
     this.markerObserver = new MutationObserver(records => {
       for (const record of records) {
         record.addedNodes.forEach(node => {
-          const win = node.ownerDocument?.defaultView;
-
-          if (!win || !(node instanceof win.Element)) return;
+          if (!node.instanceOf(Element)) return;
           if (node.matches(selector)) mark(node);
           node.querySelectorAll(selector).forEach(mark);
         });
@@ -346,14 +306,9 @@ export class MapSearchComponent {
     this.input.focus();
   }
 
-  destroy(): void {
-    if (this.destroyed) return;
-    this.hide();
-    this.destroyed = true;
-    this.disposePosition?.();
-    this.disposePosition = null;
+  override destroy(): void {
+    super.destroy();
     this.disposeDocumentKeys?.();
     this.disposeDocumentKeys = null;
-    this.container.remove();
   }
 }

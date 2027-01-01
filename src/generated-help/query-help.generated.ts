@@ -166,7 +166,7 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   const row = thead.createEl('tr');
   row.createEl('th', { text: "View" });
   row.createEl('th', { text: "Columns" });
-  row.createEl('th', { text: "Use Case" });
+  row.createEl('th', { text: "Use case" });
   const tbody = table.createEl('tbody');
   const row1 = tbody.createEl('tr');
   row1.createEl('td', { text: "places" });

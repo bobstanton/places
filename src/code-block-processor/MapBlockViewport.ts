@@ -2,7 +2,7 @@ import { scanMarkdownFences, fenceBody } from 'places/core';
 import type { MarkdownPostProcessorContext, TFile } from 'obsidian';
 import type { MapSourceContext } from 'places-shared/settings';
 import { MapStateManager } from 'places-shared/map';
-import { hashString36, nextSharedSequence, sharedRegistryValue } from 'places-shared/utils';
+import { hashString36, nextSharedSequence, sharedRegistryWeakMap } from 'places-shared/utils';
 
 interface BlockPosition {
   signature: string;
@@ -13,7 +13,7 @@ interface ViewportBlock extends BlockPosition {
   id: string;
 }
 
-const notes = sharedRegistryValue(Symbol.for('places.map.viewport-blocks'), () => new WeakMap<TFile, ViewportBlock[]>());
+const notes = sharedRegistryWeakMap<TFile, ViewportBlock[]>(Symbol.for('places.map.viewport-blocks'));
 
 export type NoteMapLanguage = 'places' | 'places-heatmap';
 

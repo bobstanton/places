@@ -1,5 +1,6 @@
 import { createFloatingRefreshButton, beginLoading } from "places-shared/obsidian/ui";
 import { MarkdownPostProcessorContext, MarkdownRenderChild } from "obsidian";
+import { renderErrorWithHelp, type ErrorWithHelpOptions } from "places-shared/utils";
 import { parseBooleanOptional } from "places-shared/settings";
 import { MapRefreshService } from "../services/MapRefreshService";
 import { createRefreshContext, resolveCurrentSourcePath } from '../services/SourcePathRenames';
@@ -50,6 +51,11 @@ export function registerRefreshableCodeBlock(options: RefreshableCodeBlockOption
     onRefresh: () => MapRefreshService.getInstance().refreshBlockForElement(el),
     onError: options.onError,
   });
+}
+
+export function replaceBlockError(el: HTMLElement, options: ErrorWithHelpOptions): void {
+  el.querySelectorAll(':scope > .places-error, :scope > .places-floating-buttons').forEach(node => node.remove());
+  renderErrorWithHelp(el, options);
 }
 
 export function clearBlockOutput(el: HTMLElement): void {

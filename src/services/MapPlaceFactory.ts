@@ -94,6 +94,12 @@ export function compactOverlayBlobs<T extends Record<string, unknown>>(record: T
   return record;
 }
 
+export function markerIconProperties(properties: Record<string, unknown>, note?: Record<string, unknown>, plan?: QueryPlacePlan) {
+  const explicitIcon = (plan ? plan.icon(properties) : readNormalizedProperty(properties, 'icon')) ?? readNormalizedProperty(note, 'icon');
+
+  return { icon: resolveMarkerIcon(explicitIcon), useDefaultIcon: !scalarToString(explicitIcon).trim() };
+}
+
 export function createMapPlaceFromProperties(options: MapPlaceFactoryOptions): MapPlace | null {
   const properties = options.properties;
   const plan = options.queryPlan;
@@ -133,13 +139,13 @@ export function createMapPlaceFromProperties(options: MapPlaceFactoryOptions): M
   if (!prepared && options.queryRow) settingsLayers.push({ source: 'query', values: parsePlaceSettings(options.queryRow, 'query') });
   const tags = options.tags ?? normalizeFrontmatterTags(readNormalizedProperty(properties, 'tags'));
   const settings = prepared?.merged ?? mergePlaceSettings(settingsLayers);
-  const explicitIcon = (plan ? plan.icon(properties) : readNormalizedProperty(properties, 'icon')) ?? (options.noteProperties && readNormalizedProperty(options.noteProperties, 'icon'));
+  const { icon, useDefaultIcon } = markerIconProperties(properties, options.noteProperties, plan);
   const place: MapPlace = {
     latitude: coordinates.latitude,
     longitude: coordinates.longitude,
     name: options.name,
-    icon: resolveMarkerIcon(explicitIcon),
-    useDefaultIcon: !scalarToString(explicitIcon).trim(),
+    icon,
+    useDefaultIcon,
     tags,
     metadata: plan && !options.metadata && !noteProperties ? plan.metadata(properties) : buildPlaceMetadata(options.noteProperties, options.metadata ?? properties),
     settingsLayers,

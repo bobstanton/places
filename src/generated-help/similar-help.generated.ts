@@ -64,7 +64,7 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   td1.createEl('code', { cls: 'places-help-code', text: "50" });
   const row3 = tbody.createEl('tr');
   row3.createEl('td', { text: "tolerance" });
-  row3.createEl('td', { text: "Maximum deviation in degrees for Frechet similarity" });
+  row3.createEl('td', { text: "Maximum deviation in degrees for Fréchet similarity" });
   const td2 = row3.createEl('td');
   td2.createEl('strong', { cls: 'places-help-bold', text: "0.01" });
   td2.appendText(" (");

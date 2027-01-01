@@ -16,11 +16,12 @@ import PlacesPlugin from "../main";
 import { renderMissingMapProvider } from "./MissingPluginError";
 import { resolveMapSettings } from "./MapSettingsResolver";
 import { MapCleanupRenderChild } from "../code-block-processor/MapCleanupRenderChild";
-import { MapSurfaceController, type MapSurfaceControllerOptions } from "./MapSurfaceController";
+import { MapSurfaceController, type MapSurfaceControllerOptions, type MapRebuildHistory } from "./MapSurfaceController";
 import { createDomMapSurfaceDriver } from "./MapSurfaceDriverDom";
 import { disposeMapSurfaceController, setMapSurfaceController, setMapSurfaceProviderWaiter } from "./MapSurfaceControllers";
 import { attachMapSurfaceChrome } from "./MapSurfaceChrome";
 
+const rebuildHistory = new WeakMap<HTMLElement, MapRebuildHistory>();
 const logger = rootLogger.scope('MapSurface');
 
 interface MapSurfaceRenderOptionsBase {
@@ -139,6 +140,7 @@ export async function renderMapSurface(options: MapSurfaceRenderOptions): Promis
   const controller = createMapSurfaceController(options, mapContainer, initialPlan);
 
   setMapRecoveryState(mapContainer, {
+    retryMap: () => controller.restartSurface('overlay retry'),
     rehydrate: () => controller.restartSurface('webgl-context-lost'),
   });
 
@@ -146,7 +148,7 @@ export async function renderMapSurface(options: MapSurfaceRenderOptions): Promis
   await controller.reconcile();
   const state = controller.getState();
 
-  if (state.appliedPlanSignature !== state.desiredPlanSignature && state.pending?.reason !== 'awaiting-size') {
+  if (!controller.hasRetry && state.appliedPlanSignature !== state.desiredPlanSignature && state.pending?.reason !== 'awaiting-size' && state.pending?.reason !== 'awaiting-initialization') {
     logger.debug('map surface render discarded - initial plan never applied', {
       source: planSource.path,
       desired: state.desiredPlanSignature,
@@ -186,6 +188,11 @@ function createMapSurfaceController(options: MapSurfaceRenderOptions, mapContain
   const getProvider = () => PlacesPlugin.getMapProvider(options.providerName) ?? null;
   const driver = createDomMapSurfaceDriver({
     container: () => mapContainer,
+    beforeRender: () => {
+      if (!mapContainer.classList.contains('places-map-surface-error')) return;
+      mapContainer.empty();
+      configureMapSurfaceContainer(mapContainer, options);
+    },
     provider: getProvider,
     providerName: () => options.providerName,
     rerender: options.onRerenderRequested ?? (reason => {
@@ -201,7 +208,20 @@ function createMapSurfaceController(options: MapSurfaceRenderOptions, mapContain
   const overlays = new ManagedOverlayController({ host: options.host, mapContainer, preset: id => PlacesPlugin.getOverlayPreset(id), provider: getProvider, publish: plan => controller.setPlan(plan, { source: 'overlay-data' }) });
   const unsubscribePresets = PlacesPlugin.subscribeOverlayPresets(() => overlays.registryChanged());
   const trackPoints = new MapTrackPoints(mapContainer, () => controller.canRevealTrackPoint());
+  const history = rebuildHistory.get(options.host) ?? {};
+  rebuildHistory.set(options.host, history);
   const controller: MapSurfaceController = new MapSurfaceController(driver, {
+    rebuildHistory: history,
+    showRetry: (message, retry) => {
+      const error = mapContainer.querySelector<HTMLElement>('.places-error');
+      const notice = error ? error.createDiv() : mapContainer.createDiv({ cls: 'places-map-retry', text: message });
+      const button = notice.createEl('button', { text: 'Retry map', attr: { type: 'button' } });
+      button.addEventListener('click', event => {
+        event.stopPropagation();
+        retry();
+      });
+      return () => notice.remove();
+    },
     preparePlan: plan => {
       const prepared = overlays.prepare(plan);
 

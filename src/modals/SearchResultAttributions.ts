@@ -37,7 +37,7 @@ export class SearchResultAttributions {
   setResults(results: Place[]): void {
     this.credits.clear();
 
-    for (const raw of new Set(results.map(place => place.attribution).filter(Boolean))) {
+    for (const raw of new Set(results.flatMap(place => place.attributions ?? [place.attribution]).filter(Boolean))) {
       const fragment = sanitizeHTMLToDom(raw);
       const text = fragment.textContent?.trim() ?? '';
 

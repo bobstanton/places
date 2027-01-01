@@ -267,13 +267,31 @@ export class PlacesHelpCodeBlockProcessor {
       paragraph.appendText('.');
     }
 
+    const types = new Set(presets.flatMap(preset => 'layers' in preset ? preset.layers.map(layer => layer.layerType) : []));
+
+    if (types.size) {
+      const settings = {
+        line: 'color, width, dashArray',
+        fill: 'fillColor, fillOpacity, strokeColor',
+        circle: 'color, circleRadius, strokeColor, strokeWidth, strokeOpacity',
+        symbol: 'textColor, textSize, textHaloColor, textHaloWidth',
+        heatmap: 'circleRadius',
+        'fill-extrusion': 'fillColor, fillOpacity',
+      };
+
+      container.createEl('p', { text: 'Vector layer styles' });
+      const styles = container.createEl('ul');
+
+      for (const type of types) styles.createEl('li', { text: `${type} — ${settings[type]}, opacity` });
+    }
+
     const list = container.createEl('ul');
 
     for (const preset of presets) {
       const item = list.createEl('li');
 
       item.createEl('code', { text: preset.id });
-      item.appendText(`: ${preset.description}.${'layers' in preset ? ` Layers: ${preset.layers.map(layer => layer.sourceLayer).join(', ')}.` : ''}`);
+      item.appendText(`: ${preset.description}.${'layers' in preset ? ` Layers: ${preset.layers.map(layer => `${layer.sourceLayer} (${layer.layerType})`).join(', ')}.` : ''}`);
     }
   }
 

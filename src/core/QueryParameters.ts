@@ -13,7 +13,7 @@ export interface QueryParameterMapMarker {
 
 const PARAMETER_HELPERS_NAMESPACE = '__placesParameterHelpers';
 
-function containsParameterPlaceholder(value: string): boolean {
+export function containsParameterPlaceholder(value: string): boolean {
   return value.includes('{parameter.') || value.includes('{parameter[');
 }
 
@@ -49,49 +49,75 @@ export async function resolveSettingsParameters(settings: Record<string, unknown
     escapeValue: value => JSON.stringify(value),
     formatArray: items => JSON.stringify(items),
   });
+  return resolveSettingsPlaceholders(settings, {
+    prefix: 'parameter', resolver, literalResolver,
+    contains: containsParameterPlaceholder,
+    skip: (key, root) => key === 'query' || (root && key === 'queryParameters'),
+    expand: item => expandListItem(item, context),
+    missing: 'no such parameter is declared',
+  });
+}
+
+export async function resolveSettingsPlaceholders(settings: Record<string, unknown>, options: {
+  prefix: 'parameter' | 'note';
+  resolver: PlaceholderResolver;
+  literalResolver: PlaceholderResolver;
+  contains: (value: string) => boolean;
+  skip: (key: string, root: boolean) => boolean;
+  expand?: (item: string) => string[] | undefined;
+  rootText?: (key: string, value: string) => string;
+  track?: (value: string) => void;
+  missing: string;
+}) {
   const errors: string[] = [];
 
-  async function resolveText(text: string, path: string, formatter: PlaceholderResolver): Promise<string> {
-    const result = await formatter.resolveWithDetails(text);
-
-    for (const diagnostic of result.diagnostics) {
-      errors.push(diagnostic.kind === 'unresolved-placeholder'
-        ? `The ${path} setting references ${diagnostic.placeholder} but no such parameter is declared.`
-        : `Failed to resolve ${diagnostic.placeholder} in ${path}: ${diagnostic.message ?? 'unknown error'}`);
-    }
-
-    return result.result;
-  }
-
-  async function resolveValue(value: unknown, path: string): Promise<unknown> {
+  async function resolveValue(value: unknown, key: string, path: string): Promise<unknown> {
     if (typeof value === 'string') {
-      if (!containsParameterPlaceholder(value)) return value;
+      if (!options.contains(value)) return value;
+      options.track?.(value);
+      const resolve = async (text: string, formatter: PlaceholderResolver) => {
+        const result = await formatter.resolveWithDetails(text);
 
-      return resolveMarkerRuleText(value, path.split('.').pop() ?? path, 'parameter', text => resolveText(text, path, resolver), text => resolveText(text, path, literalResolver));
+        for (const diagnostic of result.diagnostics) {
+          errors.push(diagnostic.kind === 'unresolved-placeholder'
+            ? `The ${path} setting references ${diagnostic.placeholder} but ${options.missing}.`
+            : `Failed to resolve ${diagnostic.placeholder} in ${path}: ${diagnostic.message ?? 'unknown error'}`);
+        }
+
+        return result.result;
+      };
+
+      return resolveMarkerRuleText(value, key, options.prefix, text => resolve(text, options.resolver), text => resolve(text, options.literalResolver));
     }
 
     if (Array.isArray(value)) {
       const items: unknown[] = [];
 
       for (const item of value) {
-        for (const entry of (typeof item === 'string' ? expandListItem(item, context) : undefined) ?? [item]) items.push(await resolveValue(entry, path));
+        const entries = typeof item === 'string' ? options.expand?.(item) : undefined;
+
+        for (const entry of entries ?? [item]) items.push(await resolveValue(entry, key, path));
       }
 
       return items;
     }
 
-    return isRecord(value) && !(value instanceof Date) ? resolveRecord(value, `${path}.`, ['query']) : value;
+    return isRecord(value) && !(value instanceof Date) ? resolveRecord(value, path) : value;
   }
 
-  async function resolveRecord(record: Record<string, unknown>, prefix: string, unresolved: readonly string[]): Promise<Record<string, unknown>> {
+  async function resolveRecord(record: Record<string, unknown>, parent?: string) {
     const resolved: Record<string, unknown> = {};
 
-    for (const [key, entry] of Object.entries(record)) resolved[key] = unresolved.includes(key) ? entry : await resolveValue(entry, `${prefix}${key}`);
+    for (const [key, entry] of Object.entries(record)) {
+      const value = !parent && typeof entry === 'string' && options.rootText ? options.rootText(key, entry) : entry;
+
+      resolved[key] = options.skip(key, parent === undefined) ? entry : await resolveValue(value, key, parent ? `${parent}.${key}` : key);
+    }
 
     return resolved;
   }
 
-  return { settings: await resolveRecord(settings, '', ['query', 'queryParameters']), errors };
+  return { settings: await resolveRecord(settings), errors };
 }
 
 const WHOLE_ITEM_PLACEHOLDER_PATTERN = /^\{parameter\.([A-Za-z_]\w*)\}$/;

@@ -17,6 +17,7 @@ import { placesHighlightPlugin } from "./editor/PlacesHighlightExtension";
 import { getVaultQueryAPI, VAULTQUERY_API_READY_EVENT } from 'vaultquery/api';
 import type { IVaultQueryAPI } from 'vaultquery/api';
 import { placesIndentExtension } from "./editor/PlacesIndentExtension";
+import { searchProviderNames } from "./ui/SearchProviderIcons";
 import { AggregatorApiService } from "./places-services/AggregatorApiService";
 import { configureOverlayDecodeCache } from "./services/OverlayDecodeCache";
 import { configureMarkerIconRules, configureWaypointIconMappings, resolveTerrainRuntime, type PopupRenderer, type TerrainRuntime } from "places-shared/map";
@@ -24,7 +25,7 @@ import { TileCache } from "places-shared/obsidian/map";
 import { IPlacesPluginSettings, DEFAULT_SETTINGS, isPopupRendererId, type IPlacesExtensionHostSettings } from "places-shared/settings";
 import { API_USAGE_SERVICES, IPlacesService, IMapBlockProcessor, IElevationService, type ElevationProfile, ITrackMatchService, type ApiUsageOrigin, type RouteOverlayService, type ISnapService, type ITerrainDemProvider } from "places-shared/services";
 import { type IPlacesHostServices, PLACES_EXTENSION_READY_EVENT, PLACES_EXTENSION_UNLOADED_EVENT, PLACES_EXTENSION_API_VERSION, type IPlacePluginExtension, type IPlacePluginExtensionExports, type ImageAlignmentProcessor, type PlaceProviderExport, type PlaceExtensionReadyEvent, type PlaceExtensionUnloadedEvent, type ExtensionSettingsGroup, type ExtensionBlockIndexDependencies } from "places-shared/obsidian/services";
-import { ServiceRegistry } from "./services/ServiceRegistry";
+import { ServiceRegistry, TrackedServiceRegistry } from "./services/ServiceRegistry";
 import { PluginDiscoveryService } from "./services/PluginDiscoveryService";
 import type { Place } from "places-shared/place";
 import { SessionCacheStorage } from "./services/ServiceCache";
@@ -35,7 +36,7 @@ import { configureHostPrimitives } from "places-shared/services";
 import { DebugLogFile } from "./services/DebugLogFile";
 import { initOverlayCompression } from "places-shared/compression";
 import { PlacesSettingsTab } from "./PlacesSettingsTab";
-import { placeDetailsPopupRenderer } from "./popup/PlaceDetailsPopupRenderer";
+import { createPlaceDetailsPopupRenderer } from "./popup/PlaceDetailsPopupRenderer";
 import { createImagePopupRenderer } from "./popup/ImagePopupRenderer";
 import { readKnapTemplateFile } from "places-shared/obsidian/services";
 import { createKnapPopupRenderer } from "./popups/KnapPopupRenderer";
@@ -77,7 +78,7 @@ import { TemplateNoteService } from "./services/TemplateNoteService";
 import { PlaceNoteCreationService } from "./services/PlaceNoteCreationService";
 import { TemplateRenameQueue } from "./services/TemplateReferenceRenamer";
 import { parseExtensionBlock } from "./code-block-processor/ExtensionBlockSource";
-import { registerRefreshableCodeBlock, createOwnNoteEditRefreshGuard, createTrackFileRefreshGuard } from "./code-block-processor/RefreshableCodeBlock";
+import { clearBlockOutput, registerRefreshableCodeBlock, createOwnNoteEditRefreshGuard, createTrackFileRefreshGuard } from "./code-block-processor/RefreshableCodeBlock";
 import { RouteOverlayGenerator } from "./services/RouteOverlayGenerator";
 import { blockSyntaxErrorOptions } from "./code-block-processor/BlockSyntaxErrorOptions";
 import { BlockSyntaxError } from "places-shared/settings";
@@ -115,6 +116,7 @@ import "places-shared/loading-styles.css";
 import "places-shared/settings-trace-styles.css";
 import "places-shared/marker-styles.css";
 import "places-shared/popup-styles.css";
+import "places-shared/maplibre-styles.css";
 import "places-shared/search-styles.css";
 import "places-shared/waypoint-styles.css";
 import "places-shared/button-styles.css";
@@ -445,15 +447,7 @@ export default class PlacesPlugin extends Plugin {
   }
 
   static getSnapService(providerName: string, origin?: ApiUsageOrigin): ISnapService | undefined {
-    if (!origin) return PlacesPlugin._instance?.snapServices.get(providerName);
-
-    return PlacesPlugin._instance?.originScopedSnap.get(providerName, origin);
-  }
-
-  static getFirstSnapService(origin?: ApiUsageOrigin): ISnapService | undefined {
-    const first = PlacesPlugin._instance?.snapServices.getNames()[0];
-
-    return first === undefined ? undefined : PlacesPlugin.getSnapService(first, origin);
+    return PlacesPlugin._instance?.snapServices.get(providerName, origin);
   }
 
   static getSnapServiceNames(): string[] {
@@ -461,15 +455,7 @@ export default class PlacesPlugin extends Plugin {
   }
 
   static getElevationService(providerName: string, origin?: ApiUsageOrigin): IElevationService | undefined {
-    if (!origin) return PlacesPlugin._instance?.elevationServices.get(providerName);
-
-    return PlacesPlugin._instance?.originScopedElevation.get(providerName, origin);
-  }
-
-  static getFirstElevationService(origin?: ApiUsageOrigin): IElevationService | undefined {
-    const first = PlacesPlugin._instance?.elevationServices.getNames()[0];
-
-    return first === undefined ? undefined : PlacesPlugin.getElevationService(first, origin);
+    return PlacesPlugin._instance?.elevationServices.get(providerName, origin);
   }
 
   static getElevationServiceNames(): string[] {
@@ -500,9 +486,7 @@ export default class PlacesPlugin extends Plugin {
   }
 
   static getTrackMatchService(providerName: string, origin?: ApiUsageOrigin): ITrackMatchService | undefined {
-    if (!origin) return PlacesPlugin._instance?.trackMatchServices.get(providerName);
-
-    return PlacesPlugin._instance?.originScopedTrackMatch.get(providerName, origin);
+    return PlacesPlugin._instance?.trackMatchServices.get(providerName, origin);
   }
 
   static resolveTerrainRuntime(config: import('places-shared/obsidian/settings').ResolvedMapConfig): TerrainRuntime {
@@ -541,47 +525,17 @@ export default class PlacesPlugin extends Plugin {
     return PlacesPlugin._instance?.app;
   }
 
-  private placesServices = new ServiceRegistry<IPlacesService>();
+  private readonly placesServices = new TrackedServiceRegistry<IPlacesService>((raw, name, origin) => this.wrapPlacesService(raw, name, origin));
   private placesServiceAggregator = new AggregatorApiService(this.placesServices, () => PlacesPlugin.settings.placeSearchExclusions);
   private mapBlockProcessors = new ServiceRegistry<IMapBlockProcessor>();
   private mapProviderDefaults = new ServiceRegistry<import('places-shared/obsidian/settings').MapConfigPatch>();
-  private elevationServices = new ServiceRegistry<IElevationService>();
-  private routeOverlayServices = new ServiceRegistry<RouteOverlayService>();
-  private snapServices = new ServiceRegistry<ISnapService>();
-  private trackMatchServices = new ServiceRegistry<ITrackMatchService>();
-  private readonly rawPlacesServices = new Map<string, IPlacesService>();
-  private readonly rawElevationServices = new Map<string, IElevationService>();
-  private readonly rawRouteOverlayServices = new Map<string, RouteOverlayService>();
-  private readonly rawSnapServices = new Map<string, ISnapService>();
-  private readonly rawTrackMatchServices = new Map<string, ITrackMatchService>();
-  private readonly originScopedPlaces = new OriginScopedServices<IPlacesService>((name, origin) => {
-    const raw = this.rawPlacesServices.get(name.toLowerCase());
-
-    return raw && this.wrapPlacesService(raw, name.toLowerCase(), origin);
-  });
-  private readonly originScopedElevation = new OriginScopedServices<IElevationService>((name, origin) => {
-    const raw = this.rawElevationServices.get(name.toLowerCase());
-
-    return raw && this.wrapElevationService(raw, name.toLowerCase(), origin);
-  });
-  private readonly originScopedRouteOverlay = new OriginScopedServices<RouteOverlayService>((name, origin) => {
-    const raw = this.rawRouteOverlayServices.get(name.toLowerCase());
-
-    return raw && this.wrapRouteOverlayService(raw, name.toLowerCase(), origin);
-  });
-  private readonly originScopedSnap = new OriginScopedServices<ISnapService>((name, origin) => {
-    const raw = this.rawSnapServices.get(name.toLowerCase());
-
-    return raw && new SnapTrackingDecorator(raw, name.toLowerCase(), this.apiUsage, origin);
-  });
-  private readonly originScopedTrackMatch = new OriginScopedServices<ITrackMatchService>((name, origin) => {
-    const raw = this.rawTrackMatchServices.get(name.toLowerCase());
-
-    return raw && new TrackMatchTrackingDecorator(raw, name.toLowerCase(), this.apiUsage, origin);
-  });
+  private readonly elevationServices = new TrackedServiceRegistry<IElevationService>((raw, name, origin) => this.wrapElevationService(raw, name, origin));
+  private readonly routeOverlayServices = new TrackedServiceRegistry<RouteOverlayService>((raw, name, origin) => this.wrapRouteOverlayService(raw, name, origin));
+  private readonly snapServices = new TrackedServiceRegistry<ISnapService>((raw, name, origin) => new SnapTrackingDecorator(raw, name, this.apiUsage, origin));
+  private readonly trackMatchServices = new TrackedServiceRegistry<ITrackMatchService>((raw, name, origin) => new TrackMatchTrackingDecorator(raw, name, this.apiUsage, origin));
   private readonly originScopedAggregators = new OriginScopedServices<AggregatorApiService>((_providerName, origin) => new AggregatorApiService({
     getAll: () => this.placesServices.getNames()
-      .map(name => this.originScopedPlaces.get(name, origin))
+      .map(name => this.placesServices.get(name, origin))
       .filter((service): service is IPlacesService => service !== undefined),
   }, () => PlacesPlugin.settings.placeSearchExclusions));
   private readonly apiUsage = new ApiUsageStore(
@@ -659,9 +613,12 @@ export default class PlacesPlugin extends Plugin {
     const loadPerf = createPerformanceMonitor('plugin-load');
 
     PlacesPlugin._instance = this;
-    this.codeBlockStartup = new CodeBlockStartup(this.app, (error, el) => {
+    this.codeBlockStartup = new CodeBlockStartup(this.app, (error, el, retry) => {
       rootLogger.error('Error rendering block after startup:', error);
-      renderError(el, { title: 'Error loading block', message: getErrorMessage(error) });
+      const panel = renderError(el, {
+        title: 'Error loading block', message: getErrorMessage(error),
+        retry: retry && (() => { panel.remove(); return retry(); }),
+      });
     });
     this.register(() => this.codeBlockStartup.cleanup());
     configureHostPrimitives({
@@ -727,10 +684,7 @@ export default class PlacesPlugin extends Plugin {
     this.placeDataService = new PlaceDataService(this.app, this.trackDataService, this.vaultQueryService);
     this.routeOverlayGenerator = new RouteOverlayGenerator(
       this.app,
-      {
-        get: (name, origin) => origin ? this.originScopedRouteOverlay.get(name, origin) : this.routeOverlayServices.get(name),
-        getNames: () => this.routeOverlayServices.getNames(),
-      },
+      this.routeOverlayServices,
       this.vaultQueryService,
       () => PlacesPlugin.settings.units,
     );
@@ -969,16 +923,6 @@ export default class PlacesPlugin extends Plugin {
     this.routeOverlayServices.clear();
     this.snapServices.clear();
     this.trackMatchServices.clear();
-    this.rawPlacesServices.clear();
-    this.rawElevationServices.clear();
-    this.rawRouteOverlayServices.clear();
-    this.rawSnapServices.clear();
-    this.rawTrackMatchServices.clear();
-    this.originScopedPlaces.clear();
-    this.originScopedElevation.clear();
-    this.originScopedRouteOverlay.clear();
-    this.originScopedSnap.clear();
-    this.originScopedTrackMatch.clear();
     this.originScopedAggregators.clear();
     this.terrainDemProviders.clear();
     this.providerStyles.clear();
@@ -986,6 +930,7 @@ export default class PlacesPlugin extends Plugin {
     this.extensionCodeBlockHandlers.clear();
     this.extensionColonTextKeys.clear();
     this.extensionIndexDependencies.clear();
+    searchProviderNames.clear();
     this.registeredProviderExports = [];
     this.registeredPopupRenderers = [];
     this.registeredOverlayPresets = new Map();
@@ -1007,7 +952,7 @@ export default class PlacesPlugin extends Plugin {
     const popupRenderers = new Map<string, PopupRenderer>();
     const overlayPresets = new Map<string, OverlayPreset>();
 
-    for (const renderer of [placeDetailsPopupRenderer, createImagePopupRenderer(this.app), createKnapPopupRenderer((reference, sourcePath) => readKnapTemplateFile(this.app, reference, sourcePath))]) {
+    for (const renderer of [createPlaceDetailsPopupRenderer(() => PlacesPlugin.settings.units), createImagePopupRenderer(this.app), createKnapPopupRenderer((reference, sourcePath) => readKnapTemplateFile(this.app, reference, sourcePath))]) {
       popupRenderers.set(renderer.id, renderer);
     }
 
@@ -1052,8 +997,8 @@ export default class PlacesPlugin extends Plugin {
           const providerName = provider.name;
 
           if (provider.geocoding) {
-            this.rawPlacesServices.set(providerName.toLowerCase(), provider.geocoding.service);
-            this.placesServices.register(providerName, this.wrapPlacesService(provider.geocoding.service, providerName.toLowerCase()));
+            this.placesServices.register(providerName, provider.geocoding.service);
+            searchProviderNames.set(providerName, exports.settingsGroup?.heading ?? providerName);
             addIcon(providerName, provider.geocoding.icon);
           }
 
@@ -1068,13 +1013,11 @@ export default class PlacesPlugin extends Plugin {
           }
 
           if (provider.elevation) {
-            this.rawElevationServices.set(providerName.toLowerCase(), provider.elevation);
-            this.elevationServices.register(providerName, this.wrapElevationService(provider.elevation, providerName.toLowerCase()));
+            this.elevationServices.register(providerName, provider.elevation);
           }
 
           if (provider.trackMatch) {
-            this.rawTrackMatchServices.set(providerName.toLowerCase(), provider.trackMatch);
-            this.trackMatchServices.register(providerName, new TrackMatchTrackingDecorator(provider.trackMatch, providerName.toLowerCase(), this.apiUsage));
+            this.trackMatchServices.register(providerName, provider.trackMatch);
           }
 
           if (provider.terrain) {
@@ -1082,13 +1025,11 @@ export default class PlacesPlugin extends Plugin {
           }
 
           if (provider.routeOverlay) {
-            this.rawRouteOverlayServices.set(providerName.toLowerCase(), provider.routeOverlay);
-            this.routeOverlayServices.register(providerName, this.wrapRouteOverlayService(provider.routeOverlay, providerName.toLowerCase()));
+            this.routeOverlayServices.register(providerName, provider.routeOverlay);
           }
 
           if (provider.snap) {
-            this.rawSnapServices.set(providerName.toLowerCase(), provider.snap);
-            this.snapServices.register(providerName, new SnapTrackingDecorator(provider.snap, providerName.toLowerCase(), this.apiUsage));
+            this.snapServices.register(providerName, provider.snap);
           }
 
           if (provider.imageAlignment) {
@@ -1200,10 +1141,14 @@ export default class PlacesPlugin extends Plugin {
 
     const processExtensionBlock = async (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> => {
       const handler = this.extensionCodeBlockHandlers.get(blockType);
+      const retry = () => {
+        clearBlockOutput(el);
+        return processExtensionBlock(source, el, ctx);
+      };
 
       if (!handler) {
         renderError(el, {
-          title: "Plugin unavailable",
+          title: "Plugin unavailable", retry,
           message: `The plugin that renders ${blockType} blocks is disabled.`
         });
 
@@ -1242,7 +1187,7 @@ export default class PlacesPlugin extends Plugin {
         parameters?.renderStrip();
       } catch (error) {
         rootLogger.error(`Error processing ${blockType} code block:`, error);
-        this.renderCodeBlockError(el, blockType, error);
+        this.renderCodeBlockError(el, blockType, error, el.querySelector('.places-floating-buttons') ? undefined : retry);
       }
     };
 
@@ -1250,7 +1195,7 @@ export default class PlacesPlugin extends Plugin {
   }
 
   // Keep processor failures inside the code block instead of falling through to Obsidian's generic notice.
-  private renderCodeBlockError(el: HTMLElement, blockType: string, error: unknown): void {
+  private renderCodeBlockError(el: HTMLElement, blockType: string, error: unknown, retry?: () => Promise<void>): void {
     if (error instanceof BlockSyntaxError) {
       renderError(el, blockSyntaxErrorOptions(blockType, error));
 
@@ -1259,7 +1204,7 @@ export default class PlacesPlugin extends Plugin {
 
     renderError(el, {
       icon: "⚠️",
-      title: "Error",
+      title: "Error", retry,
       message: getErrorMessage(error),
     });
   }
@@ -1428,6 +1373,10 @@ export default class PlacesPlugin extends Plugin {
   }
 
   private async processImageAlignCodeBlock(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
+    const retry = () => {
+      clearBlockOutput(el);
+      return this.processImageAlignCodeBlock(source, el, ctx);
+    };
     try {
       const settings = parseCodeBlock(source).settings;
 
@@ -1438,7 +1387,7 @@ export default class PlacesPlugin extends Plugin {
       if (availableProviders.length === 0) {
         renderError(el, {
           icon: "🖼️",
-          title: "No Image Alignment Providers",
+          title: "No Image Alignment Providers", retry,
           message: "Enable a map provider plugin that supports image alignment. `places-help` lists what each installed provider supports.",
           className: "image-align-error"
         });
@@ -1449,7 +1398,7 @@ export default class PlacesPlugin extends Plugin {
       if (requested && !this.imageAlignmentProcessors.has(requested)) {
         renderError(el, {
           icon: "🖼️",
-          title: "Image Alignment Provider Not Found",
+          title: "Image Alignment Provider Not Found", retry,
           message: `"${requested}" does not support image alignment.`,
           className: "image-align-error"
         });
@@ -1468,12 +1417,12 @@ export default class PlacesPlugin extends Plugin {
       const overlayService = this.imageAlignmentOverlayService ??= new OverlayService(this.app);
 
       await processor(source, el, ctx, {
-        loadOverlays: definitions => overlayService.loadOverlays(definitions, undefined, { units: PlacesPlugin.settings.units }),
+        loadOverlays: definitions => overlayService.loadOverlays(definitions, undefined, { sourcePath: ctx.sourcePath, units: PlacesPlugin.settings.units }),
         formatDistance: value => formatMetersInSystem(meters(value), PlacesPlugin.settings.units, 1),
       });
     } catch (error) {
       rootLogger.error('Error processing places-image-align code block:', error);
-      this.renderCodeBlockError(el, 'places-image-align', error);
+      this.renderCodeBlockError(el, 'places-image-align', error, retry);
     }
   }
 

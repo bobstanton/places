@@ -33,8 +33,8 @@ export class AggregatorApiService implements IPlacesService {
     return this.servicesRegistry.getAll();
   }
 
-  async lookupPlace(query: string, onPartialResults?: PartialResultsCallback): Promise<Array<Place>> {
-    return this.search(query, onPartialResults);
+  async lookupPlace(query: string, onPartialResults?: PartialResultsCallback, options?: BoundedSearchOptions): Promise<Array<Place>> {
+    return this.search(query, onPartialResults, undefined, options);
   }
 
   private async search(query: string, onPartialResults?: PartialResultsCallback, bounds?: readonly PlacesBoundingBox[], options?: BoundedSearchOptions): Promise<Place[]> {
@@ -163,7 +163,7 @@ export class AggregatorApiService implements IPlacesService {
   }
 
   private getDeduplicationKey(place: Place): string {
-    const nameNorm = this.normalizeText(place.name);
+    const nameNorm = this.normalizeText(place.name || place.address);
 
     // Pending coordinates are placeholders (Mapbox suggest): keying them on
     // 0,0 would collapse every same-name result. Until they resolve, the
@@ -183,9 +183,27 @@ export class AggregatorApiService implements IPlacesService {
       const key = this.getDeduplicationKey(result);
       const existing = accumulated.get(key);
 
-      if (!existing || this.compareCompleteness(result, existing) < 0) {
+      if (!existing) {
         accumulated.set(key, result);
+        continue;
       }
+
+      const primary = this.compareCompleteness(result, existing) < 0 ? result : existing;
+      const sources = new Set([...(existing.sources ?? [existing.source]), ...(result.sources ?? [result.source])]);
+
+      if (sources.size === 1) {
+        accumulated.set(key, primary);
+        continue;
+      }
+
+      sources.delete(primary.source);
+      const credits = new Set([...(existing.attributions ?? [existing.attribution]), ...(result.attributions ?? [result.attribution])]);
+
+      accumulated.set(key, {
+        ...primary,
+        sources: [primary.source, ...Array.from(sources).sort()],
+        attributions: Array.from(credits).filter(Boolean).sort(),
+      });
     }
   }
 
@@ -235,9 +253,11 @@ export class AggregatorApiService implements IPlacesService {
       new Notice("Every enabled reverse-geocoding provider failed. Check the developer console for details.");
     }
 
-    const allResults = outcomes.flatMap(outcome => outcome.results);
+    const accumulated = new Map<string, Place>();
 
-    return allResults.sort((a, b) => {
+    for (const outcome of outcomes) this.accumulateResults(accumulated, outcome.results);
+
+    return Array.from(accumulated.values()).sort((a, b) => {
       const aAddressScore = this.getAddressCompleteness(a);
       const bAddressScore = this.getAddressCompleteness(b);
 
@@ -321,11 +341,11 @@ export class AggregatorApiService implements IPlacesService {
     return this.services.some(service => service.supportsUnboundedSearch !== false);
   }
 
-  lookupPlaceNameInArea(name: string, boxes: readonly PlacesBoundingBox[], onPartialResults: PartialResultsCallback): Promise<Place[]> {
-    return this.search(name, onPartialResults, boxes, { literalName: true });
+  lookupPlaceNameInArea(name: string, boxes: readonly PlacesBoundingBox[], onPartialResults: PartialResultsCallback, options?: BoundedSearchOptions): Promise<Place[]> {
+    return this.search(name, onPartialResults, boxes, { ...options, literalName: true });
   }
 
-  async lookupPlaceInBounds(query: string, bounds: PlacesBoundingBox, onPartialResults?: PartialResultsCallback): Promise<Place[]> {
-    return this.search(query, onPartialResults, [bounds]);
+  async lookupPlaceInBounds(query: string, bounds: PlacesBoundingBox, onPartialResults?: PartialResultsCallback, options?: BoundedSearchOptions): Promise<Place[]> {
+    return this.search(query, onPartialResults, [bounds], options);
   }
 }

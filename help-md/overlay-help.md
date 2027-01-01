@@ -593,18 +593,18 @@ overlays:
   - preset: <preset name>
 ~~~
 
-For a vector tileset, use `sourceLayers` to select layers and `filter` to select features. Set `style` to override individual paint settings.
+Select vector layers with `sourceLayer` or `sourceLayers`. A feature must match both the preset filter and your `filter`. Set `textField` to replace the label on symbol layers with a feature property. Use `style` and `hoverStyle` to change individual settings. For raster imagery, use `style.opacity`.
 
 ~~~places
 overlays:
-  - preset: <preset name>
-    sourceLayers: [<source layer>]
-    filter: <property> == true
+  - preset: peaks-openfreemap
+    filter: ele >= 1000
+    textField: name
     style:
-      color: "#7c3aed"
+      textColor: "#7c3aed"
 ~~~
 
-Installed overlay presets:
+Installed overlay presets
 
 {{dynamic:overlayPresets}}
 
@@ -663,7 +663,7 @@ Set `track.details: panel` to show those details in a fixed map panel instead of
 | `speedWindow`       | Distance or time for averaging speed and pace                                                           | **200m**                                                                                  |
 | `outline`           | Border around track lines                                                                               | `true` - always draw a border<br>`false` - hide the border<br>Omitted - outline tracks colored by a measurement |
 | `details`           | Clicked-point details presentation.                                                                     | **popup**, panel                                                                          |
-| `labels`            | Track start, midpoint, and end labels; see Track Labels below                                           | `labels:`<br>`  visibility: all`                                                          |
+| `labels`            | Labels for the start, midpoint, and end of a track                                           | `labels:`<br>`  visibility: all`                                                          |
 
 Nest block options under `track`. See `places-style-help` for per-place note properties and query columns such as `track.colorBy`, `track.style`, `track.defaultVisibility`, `track.outline` and `track.labels.visibility`.
 

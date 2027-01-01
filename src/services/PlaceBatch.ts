@@ -1,13 +1,12 @@
 import { hasGpxWaypoints, type MapPlace } from 'places-shared/overlay';
 import { applyWaypointIconsToGeoJson, matchMarkerIconRule, resolveDefaultMarkerIcon, resolveWaypointIcon, resolveMarkerIcon, waypointMappings, type MarkerStyleConfig, MarkerStyleService } from 'places-shared/map';
 import { cascadeRules, type MapBlockSettings } from 'places-shared/settings';
-import { logger, type PerformanceMonitor } from 'places-shared/utils';
+import type { PerformanceMonitor } from 'places-shared/utils';
 import PlacesPlugin from '../main';
-import { applyIconRotation } from './IconRotationService';
-import { applyIconImages } from './IconImageService';
+import { applyMarkerPresentation } from './MarkerPresentation';
 import { applyPlaceTrackSettings } from './MapPlaceFactory';
 import { prepareWaypointLabels } from './OverlayService';
-import { getLabelTemplateService, type LabelTemplateResult, type PlaceLabelOutcome } from './LabelTemplateService';
+import type { LabelTemplateResult, PlaceLabelOutcome } from './LabelTemplateService';
 import { injectPathLabels } from './PathLabelService';
 import type { PlaceLabelCaches } from './LabelResultCache';
 import type { ResolvedMapSettings } from './MapSettingsResolver';
@@ -80,15 +79,7 @@ export async function postProcessPlaces(places: MapPlace[], blockSettings: MapBl
     place.overlay = { ...overlay, geojson };
   }
 
-  await perf.measureAsync('process-labels', () => processLabels(places, blockSettings, options.labelCaches, options.labelOutcomes));
-
-  await perf.measureAsync('resolve-icon-rotation', () => applyIconRotation(places, blockSettings.iconRotation));
-
-  if (hasImages) {
-    const app = PlacesPlugin.getApp();
-
-    if (app) await perf.measureAsync('resolve-icon-images', () => applyIconImages(app, places, blockSettings.iconImage));
-  }
+  await applyMarkerPresentation(places, blockSettings, options.labelCaches, hasImages ? PlacesPlugin.getApp() : undefined, options);
 
   if (hasGeometry) {
     const pathLabelProfile = await perf.measureAsync('inject-path-labels', () => injectPathLabels(places, blockSettings, PlacesPlugin.settings.units, options.labelCaches?.paths));
@@ -131,12 +122,8 @@ export function buildStyleConfig(blockSettings: MapBlockSettings, selfNoteMap: b
   };
 }
 
-function hasLabelTemplates(places: MapPlace[], settings: MapBlockSettings) {
-  return !!settings.labelTemplate || places.some(place => place.settings?.labelTemplate !== undefined);
-}
-
 export function summarizeLabelOutcomes(places: MapPlace[], blockSettings: MapBlockSettings, outcomes: WeakMap<MapPlace, PlaceLabelOutcome>): LabelTemplateResult | undefined {
-  if (!hasLabelTemplates(places, blockSettings)) return;
+  if (!blockSettings.labelTemplate && !places.some(place => place.settings?.labelTemplate !== undefined)) return;
   const result: LabelTemplateResult = { successCount: 0, errors: [] };
   const reported = new Set<string>();
 
@@ -154,24 +141,4 @@ export function summarizeLabelOutcomes(places: MapPlace[], blockSettings: MapBlo
   }
 
   return result;
-}
-
-async function processLabels(places: MapPlace[], blockSettings: MapBlockSettings, caches: PlaceLabelCaches | undefined, outcomes: WeakMap<MapPlace, PlaceLabelOutcome>): Promise<void> {
-  if (!hasLabelTemplates(places, blockSettings)) return;
-  const groups = new Map<string, MapPlace[]>();
-
-  for (const place of places) {
-    const template = place.settings?.labelTemplate ?? blockSettings.labelTemplate ?? '';
-    const group = groups.get(template) ?? [];
-
-    group.push(place);
-    groups.set(template, group);
-  }
-
-  const labelService = getLabelTemplateService();
-  const report = (place: MapPlace, outcome: PlaceLabelOutcome) => { outcomes.set(place, outcome); };
-  const results = await Promise.all(Array.from(groups, ([template, group]) => labelService.processPlaces(group, template, caches?.markers, report)));
-  const errors = results.reduce((count, entry) => count + entry.errors.length, 0);
-
-  if (errors) logger.warn(`${errors} label template error(s)`);
 }

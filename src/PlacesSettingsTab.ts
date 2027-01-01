@@ -15,7 +15,7 @@ import { parseTagFilterPatterns } from "places/core";
 import type { IPlacesPluginSettings } from "places-shared/settings";
 import { isSettingKey, LINE_LIST_KEYS } from "./settings/SettingKeys";
 import type { PlacesSettingKey } from "./settings/SettingKeys";
-import { API_USAGE_SERVICES } from "places-shared/services";
+import { API_USAGE_SERVICES, clearProviderQuotas, providerQuotas } from "places-shared/services";
 import { type PlaceProviderExport, type ExtensionSettingsGroup } from "places-shared/obsidian/services";
 import * as PlacesStatsCalculator from "./places-services/PlacesStatsCalculator";
 import { type OriginSummary, type ServiceSummary } from "./places-services/PlacesStatsCalculator";
@@ -100,6 +100,7 @@ export class PlacesSettingsTab extends PluginSettingTab {
       if (group?.reloadOn?.includes(localKey)) {
         const cleared = (localKey === 'apiKey' || localKey === 'accessToken') && normalizedValue === '';
 
+        if (['apiKey', 'accessToken', 'baseUrl'].includes(localKey)) clearProviderQuotas(plugin.replace(/^places-/, ''));
         await this.plugin.scheduleExtensionReload(plugin, cleared);
       }
       if (group?.updateOn?.includes(localKey)) this.update();
@@ -202,52 +203,76 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
   public override getSettingDefinitions(): SettingDefinitionItem[] {
     return [
+      this.generalPage(),
       this.placesAndNotesPage(),
-      this.mapsAndMarkersPage(),
+      this.mapsPage(),
+      this.markersAndLabelsPage(),
       this.tracksAndImportsPage(),
       this.extensionsPage(),
       this.cacheAndStoragePage(),
-      this.diagnosticsPage(),
     ];
+  }
+
+  private generalPage(): SettingDefinitionPage {
+    return {
+      type: "page",
+      name: "General",
+      desc: "Units, update checks and diagnostics.",
+      displayValue: () => PlacesPlugin.settings.units === "metric" ? "Metric" : "Imperial",
+      items: [
+        { type: "group", cls: "places-settings-group", items: [
+          {
+            name: "Unit system",
+            control: {
+              type: "dropdown",
+              key: "units",
+              options: { imperial: "Imperial (miles, mph, feet)", metric: "Metric (kilometers, kph, meters)" },
+            },
+          },
+          releaseCheckSetting(this.plugin),
+        ] },
+        ...this.groupWhenUseful("Diagnostics", [...this.debugItems(), this.apiUsagePage()]),
+      ],
+    };
   }
 
   private placesAndNotesPage(): SettingDefinitionPage {
     return {
       type: "page",
       name: "Places and notes",
-      desc: "Configure place searches and notes created or updated by Places.",
+      desc: "Place searches, note names and templates.",
       items: [
-        ...this.groupWhenUseful("Note creation", this.placeNoteItems()),
-        {
-          name: "Default search area",
-          desc: "Limit searches to a region. Enter west, south, east and north in decimal degrees.",
-          control: {
-            type: "text", key: "defaultSearchArea",
-            validate: value => value.trim() && !parseSearchAreaText(value) ? "Enter four bounds in west, south, east, north order." : undefined,
+        ...this.groupWhenUseful("Place search", [
+          {
+            name: "Default search area",
+            desc: "Limit searches to a region. Enter west, south, east and north in decimal degrees.",
+            render: setting => this.renderTextSetting(setting, "defaultSearchArea", value =>
+              value.trim() && !parseSearchAreaText(value) ? "Enter four bounds in west, south, east, north order." : undefined),
           },
-        },
-        {
-          name: "Place search exclusions",
-          desc: "Hide matching places from search results.",
-          render: setting => this.renderTextAreaSetting(setting, "placeSearchExclusions", 10, value => {
-            const { invalid } = parsePlaceSearchExclusions(value.split("\n"));
+          {
+            name: "Place search exclusions",
+            desc: "Hide matching places from search results.",
+            render: setting => this.renderTextAreaSetting(setting, "placeSearchExclusions", 10, value => {
+              const { invalid } = parsePlaceSearchExclusions(value.split("\n"));
 
-            if (invalid.length) return "Invalid search rules: " + invalid.join(", ");
-          }),
-        },
+              if (invalid.length) return "Invalid search rules: " + invalid.join(", ");
+            }),
+          },
+        ]),
+        ...this.groupWhenUseful("Note creation", this.placeNoteItems()),
       ],
     };
   }
 
-  private mapsAndMarkersPage(): SettingDefinitionPage {
+  private mapsPage(): SettingDefinitionPage {
     return {
       type: "page",
-      name: "Maps and markers",
-      desc: "Set map, marker, label, and discovery defaults.",
+      name: "Maps",
+      desc: "Map defaults, controls and vector map features.",
       displayValue: () => {
         const provider = PlacesPlugin.settings.defaultMapProvider;
 
-        return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "First available";
+        return provider ? this.providerDisplayName(provider) : "First available";
       },
       items: [
         ...this.groupWhenUseful("Map defaults", this.mapDefaultItems()),
@@ -256,9 +281,19 @@ export class PlacesSettingsTab extends PluginSettingTab {
           desc: description + ".",
           control: { type: "toggle", key: setting },
         }))),
+        ...this.groupWhenUseful("Vector maps", this.vectorMapItems()),
+      ],
+    };
+  }
+
+  private markersAndLabelsPage(): SettingDefinitionPage {
+    return {
+      type: "page",
+      name: "Markers and labels",
+      desc: "Icons, labels and marker clustering.",
+      items: [
+        ...this.groupWhenUseful("Icons", this.iconItems()),
         ...this.groupWhenUseful("Labels", this.labelItems()),
-        ...this.groupWhenUseful("Styles", this.styleItems()),
-        ...this.groupWhenUseful("POI discovery", this.poiDiscoveryItems()),
         ...this.groupWhenUseful("Marker clustering", this.clusteringItems()),
       ],
     };
@@ -268,17 +303,14 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return {
       type: "page",
       name: "Tracks and imports",
-      desc: "Configure measurements and imported track or overlay files.",
-      displayValue: () => PlacesPlugin.settings.units === "metric" ? "Metric" : "Imperial",
+      desc: "Track measurements, file viewers and imports.",
       items: [
-        ...this.groupWhenUseful("Measurements", this.measurementItems()),
+        ...this.groupWhenUseful("Track measurements", this.measurementItems()),
         ...this.groupWhenUseful("File viewers", [
           { name: "", desc: "Open these files on a map in Places. Reload the plugin to apply changes. Import settings are independent." },
           ...FILE_VIEWERS.map(({ name, key }) => ({ name, control: { type: "toggle" as const, key } })),
         ]),
         ...this.groupWhenUseful("Import behavior", this.fileImportItems()),
-        ...this.groupWhenUseful("Track notes", this.trackNoteItems()),
-        ...this.groupWhenUseful("Overlay storage", this.overlayStorageItems()),
       ],
     };
   }
@@ -307,36 +339,15 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return {
       type: "page",
       name: "Cache and storage",
-      desc: "Manage map tile caching on desktop and mobile.",
+      desc: "Map tiles, thumbnails, track memory and overlay storage.",
       displayValue: () => this.tileCacheSummary(),
       items: [
-        ...this.groupWhenUseful("Desktop tile cache", this.desktopTileCacheItems()),
-        ...this.groupWhenUseful("Mobile tile cache", this.mobileTileCacheItems()),
-        ...this.groupWhenUseful("Provider caching", this.tileCacheProviderItems()),
-        this.cachedTilesItem(),
-        this.markerThumbnailsItem(),
-      ],
-    };
-  }
-
-  private diagnosticsPage(): SettingDefinitionPage {
-    const logLabels: Record<string, string> = {
-      none: "Logging off",
-      error: "Errors",
-      warn: "Warnings and errors",
-      info: "Info and above",
-      debug: "Debug and above",
-    };
-
-    return {
-      type: "page",
-      name: "Diagnostics",
-      desc: "Configure update checks, control logging, and review provider API usage.",
-      displayValue: () => logLabels[PlacesPlugin.settings.consoleLogLevel] ?? "Logging configured",
-      items: [
-        releaseCheckSetting(this.plugin),
-        ...this.groupWhenUseful("Logging", this.debugItems()),
-        this.apiUsagePage(),
+        ...this.groupWhenUseful("Desktop tile cache", this.tileCacheItems("Desktop")),
+        ...this.groupWhenUseful("Mobile tile cache", this.tileCacheItems("Mobile")),
+        ...this.groupWhenUseful("Tile caching by provider", this.tileCacheProviderItems()),
+        ...this.groupWhenUseful("Decoded track cache", this.decodedTrackCacheItems()),
+        ...this.groupWhenUseful("Overlay storage", this.overlayStorageItems()),
+        ...this.groupWhenUseful("Clear cached data", [this.cachedTilesItem(), this.markerThumbnailsItem()]),
       ],
     };
   }
@@ -355,25 +366,16 @@ export class PlacesSettingsTab extends PluginSettingTab {
         render: setting => this.renderTextSetting(setting, "noteNameFormat"),
       },
       {
+        name: "Track note name format",
+        desc: "For GPX, FIT and recorded tracks. Accepts {this.name}, {this.filename}, {this.yyyymmdd}, {this.state} and {this.activity}.",
+        render: setting => this.renderTextSetting(setting, "gpxNoteNameFormat"),
+      },
+      {
         name: "New place content template",
         desc: "Set the initial content of new place notes.",
         render: (setting: Setting) => this.renderNewPlaceTemplate(setting),
       },
-      {
-        name: "New place tag filters",
-        desc: "Exclude tags when creating or updating place notes.",
-        render: setting => this.renderTextAreaSetting(setting, "newPlaceTagFilterPatterns", 6),
-      },
-      {
-        name: "Default marker icon",
-        desc: "Display this icon when no other icon is available.",
-        render: setting => this.renderTextSetting(setting, "defaultMarkerIcon"),
-      },
-      {
-        name: "Default marker icon rules",
-        desc: MAP_RULE_DESCRIPTIONS.markerIconRules,
-        render: setting => this.renderTextAreaSetting(setting, "markerIconRules", 8),
-      },
+      this.textAreaItem("newPlaceTagFilterPatterns", "New place tag filters", "Exclude tags when creating or updating place notes.", 6),
     ];
   }
 
@@ -382,10 +384,20 @@ export class PlacesSettingsTab extends PluginSettingTab {
     const providerOptions: Record<string, string> = { "": "First available" };
 
     for (const provider of installedProviders) {
-      providerOptions[provider] = provider.charAt(0).toUpperCase() + provider.slice(1);
+      providerOptions[provider] = this.providerDisplayName(provider);
     }
 
     return [
+      {
+        name: "Default map provider",
+        desc: "Provider used when a map or template omits mapProvider.",
+        control: { type: "dropdown", key: "defaultMapProvider", options: providerOptions, defaultValue: DEFAULT_SETTINGS.defaultMapProvider },
+      },
+      {
+        name: "Default template",
+        desc: "Apply common settings to map blocks, Bases maps and file views.",
+        render: (setting: Setting) => this.renderDefaultTemplate(setting),
+      },
       {
         name: "Initial center",
         desc: "Latitude, longitude in decimal degrees for empty maps.",
@@ -398,16 +410,6 @@ export class PlacesSettingsTab extends PluginSettingTab {
         name: "Initial zoom",
         desc: "Zoom level for empty maps.",
         control: { type: "number", key: "initialZoom", min: 0, max: 24 },
-      },
-      {
-        name: "Default map provider",
-        desc: "Provider used when a map or template omits mapProvider.",
-        control: { type: "dropdown", key: "defaultMapProvider", options: providerOptions, defaultValue: DEFAULT_SETTINGS.defaultMapProvider },
-      },
-      {
-        name: "Default template",
-        desc: "Apply common settings to map blocks, Bases maps and file views.",
-        render: (setting: Setting) => this.renderDefaultTemplate(setting),
       },
       {
         name: "Show help with empty map",
@@ -465,14 +467,6 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
     return [
       {
-        name: "Unit system",
-        control: {
-          type: "dropdown",
-          key: "units",
-          options: { imperial: "Imperial (miles, mph, feet)", metric: "Metric (kilometers, kph, meters)" },
-        },
-      },
-      {
         name: "Speed window",
         desc: "Distance or time span used to average speed and pace.",
         control: { type: "text", key: "speedWindow", validate: metricWindowValidator(DEFAULT_SETTINGS.speedWindow) },
@@ -485,62 +479,36 @@ export class PlacesSettingsTab extends PluginSettingTab {
     ];
   }
 
+  private textAreaItem(key: PlacesSettingKey, name: string, desc: string, rows: number): SettingGroupItem {
+    return { name, desc, render: setting => this.renderTextAreaSetting(setting, key, rows) };
+  }
+
   private labelItems(): SettingGroupItem[] {
     return [
-      {
-        name: "Default label template",
-        desc: "Control the text beside place markers.",
-        render: setting => this.renderTextAreaSetting(setting, "defaultLabelTemplate", 1),
-      },
-      {
-        name: "Default route label template",
-        desc: "Control the text along routes.",
-        render: setting => this.renderTextAreaSetting(setting, "defaultRouteLabelTemplate", 1),
-      },
-      {
-        name: "Waypoint label template",
-        desc: "Control the text beside waypoints.",
-        render: setting => this.renderTextAreaSetting(setting, "waypointLabelTemplate", 1),
-      },
-      {
-        name: "Track start label",
-        desc: "Label the beginning of a track.",
-        render: setting => this.renderTextAreaSetting(setting, "pathStartLabelTemplate", 1),
-      },
-      {
-        name: "Track midpoint label",
-        desc: "Label the midpoint of a track.",
-        render: setting => this.renderTextAreaSetting(setting, "pathMidpointLabelTemplate", 1),
-      },
-      {
-        name: "Track end label",
-        desc: "Label the end of a track.",
-        render: setting => this.renderTextAreaSetting(setting, "pathEndLabelTemplate", 1),
-      },
+      this.textAreaItem("defaultLabelTemplate", "Default label template", "Control the text beside place markers.", 1),
+      this.textAreaItem("defaultRouteLabelTemplate", "Default route label template", "Control the text along routes.", 1),
+      this.textAreaItem("waypointLabelTemplate", "Waypoint label template", "Control the text beside waypoints.", 1),
+      this.textAreaItem("pathStartLabelTemplate", "Track start label", "Label the beginning of a track.", 1),
+      this.textAreaItem("pathMidpointLabelTemplate", "Track midpoint label", "Label the midpoint of a track.", 1),
+      this.textAreaItem("pathEndLabelTemplate", "Track end label", "Label the end of a track.", 1),
+      this.textAreaItem("defaultLabelStyles", "Default label styles", MAP_RULE_DESCRIPTIONS.labelStyles, 6),
     ];
   }
 
-  private styleItems(): SettingGroupItem[] {
+  private iconItems(): SettingGroupItem[] {
     return [
       {
-        name: "Default icon styles",
-        desc: MAP_RULE_DESCRIPTIONS.iconStyles,
-        render: setting => this.renderTextAreaSetting(setting, "defaultIconStyles", 6),
+        name: "Default marker icon",
+        desc: "Display this icon when no other icon is available.",
+        render: setting => this.renderTextSetting(setting, "defaultMarkerIcon"),
       },
-      {
-        name: "Default label styles",
-        desc: MAP_RULE_DESCRIPTIONS.labelStyles,
-        render: setting => this.renderTextAreaSetting(setting, "defaultLabelStyles", 6),
-      },
-      {
-        name: "Waypoint icons",
-        desc: MAP_RULE_DESCRIPTIONS.waypointIconMappings,
-        render: setting => this.renderTextAreaSetting(setting, "waypointIconMappings", 8),
-      },
+      this.textAreaItem("markerIconRules", "Default marker icon rules", MAP_RULE_DESCRIPTIONS.markerIconRules, 8),
+      this.textAreaItem("waypointIconMappings", "Waypoint icons", MAP_RULE_DESCRIPTIONS.waypointIconMappings, 8),
+      this.textAreaItem("defaultIconStyles", "Default icon styles", MAP_RULE_DESCRIPTIONS.iconStyles, 6),
     ];
   }
 
-  private poiDiscoveryItems(): SettingGroupItem[] {
+  private vectorMapItems(): SettingGroupItem[] {
     return [
       {
         name: "POI discovery",
@@ -569,14 +537,26 @@ export class PlacesSettingsTab extends PluginSettingTab {
     setting: Setting,
     key: PlacesSettingKey,
     text: TextComponent | TextAreaComponent,
-    check?: (value: string) => boolean,
+    validate?: (value: string) => string | void,
   ): (value: string) => void {
+    const validation = validate ? setting.controlEl.createDiv({ cls: "places-settings-validation places-settings-validation-error" }) : undefined;
+    const check = (value: string): boolean => {
+      if (!validate) return true;
+      const error = validate(value) ?? "";
+
+      text.inputEl.setCustomValidity(error);
+      text.inputEl.setAttribute("aria-invalid", String(Boolean(error)));
+      validation?.setText(error);
+
+      return !error;
+    };
     const initial = DEFAULT_SETTINGS[key];
     const defaultText = Array.isArray(initial) ? initial.join("\n") : scalarToString(initial);
     const current = scalarToString(this.getControlValue(key));
     let updateReset!: (value: string) => void;
 
     setting.setClass("places-setting-text");
+    setting.settingEl.querySelectorAll(":scope > .places-settings-reset").forEach(button => button.remove());
     setting.addExtraButton(button => {
       updateReset = value => {
         const disabled = value === defaultText;
@@ -587,10 +567,10 @@ export class PlacesSettingsTab extends PluginSettingTab {
       updateReset(current);
       button.setIcon("rotate-ccw").setTooltip("Reset to default");
       button.extraSettingsEl.addClass("places-settings-reset");
-      text.inputEl.before(button.extraSettingsEl);
+      setting.controlEl.before(button.extraSettingsEl);
       button.onClick(async () => {
         text.setValue(defaultText);
-        check?.(defaultText);
+        check(defaultText);
         updateReset(defaultText);
         await this.setControlValue(key, defaultText);
       });
@@ -598,35 +578,23 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
     const save = (value: string): void => {
       updateReset(value);
-      if (!check || check(value)) void this.setControlValue(key, value);
+      if (check(value)) void this.setControlValue(key, value);
     };
 
     text.setValue(current).onChange(save);
-    check?.(current);
+    check(current);
 
     return save;
   }
 
-  private renderTextSetting(setting: Setting, key: PlacesSettingKey): void {
-    setting.addText(text => { this.bindResettableText(setting, key, text); });
+  private renderTextSetting(setting: Setting, key: PlacesSettingKey, validate?: (value: string) => string | void): void {
+    setting.addText(text => { this.bindResettableText(setting, key, text, validate); });
   }
 
   private renderTextAreaSetting(setting: Setting, key: PlacesSettingKey, rows: number, validate?: (value: string) => string | void): void {
-    const validation = validate ? setting.controlEl.createDiv({ cls: "places-settings-validation places-settings-validation-error" }) : undefined;
-
     setting.addTextArea(text => {
-      const check = (value: string): boolean => {
-        const error = validate?.(value) ?? "";
-
-        text.inputEl.setCustomValidity(error);
-        text.inputEl.setAttribute("aria-invalid", String(Boolean(error)));
-        validation?.setText(error);
-
-        return !error;
-      };
-
       text.inputEl.rows = rows;
-      this.bindResettableText(setting, key, text, check);
+      this.bindResettableText(setting, key, text, validate);
     });
   }
 
@@ -660,43 +628,17 @@ export class PlacesSettingsTab extends PluginSettingTab {
   }
 
   private fileImportItems(): SettingGroupItem[] {
+    const mode = (format: string, key: PlacesSettingKey, options: Record<string, string> = { "single-note": "Import as a single note" }): SettingGroupItem => ({
+      name: `${format} import mode`,
+      desc: `How Places handles ${format} files dropped into notes.`,
+      control: { type: "dropdown", key, options: { disabled: "Do nothing", ...options } },
+    });
+
     return [
-      {
-        name: "GPX import mode",
-        desc: "How Places handles GPX files dropped into notes.",
-        control: {
-          type: "dropdown",
-          key: "gpxImportMode",
-          options: { disabled: "Do nothing", "single-note": "All tracks in one note", "one-per-track": "Each track as a separate note" },
-        },
-      },
-      {
-        name: "FIT import mode",
-        desc: "How Places handles FIT files dropped into notes.",
-        control: {
-          type: "dropdown",
-          key: "fitImportMode",
-          options: { disabled: "Do nothing", "single-note": "Import as a single note" },
-        },
-      },
-      {
-        name: "GeoJSON import mode",
-        desc: "How Places handles GeoJSON files dropped into notes.",
-        control: {
-          type: "dropdown",
-          key: "geoJsonImportMode",
-          options: { disabled: "Do nothing", "single-note": "All features in one note", "one-per-feature": "Each feature as a separate note" },
-        },
-      },
-      {
-        name: "CSV import mode",
-        desc: "How Places handles CSV files dropped into notes.",
-        control: {
-          type: "dropdown",
-          key: "csvImportMode",
-          options: { disabled: "Do nothing", "single-note": "Import as a single note" },
-        },
-      },
+      mode("GPX", "gpxImportMode", { "single-note": "All tracks in one note", "one-per-track": "Each track as a separate note" }),
+      mode("FIT", "fitImportMode"),
+      mode("GeoJSON", "geoJsonImportMode", { "single-note": "All features in one note", "one-per-feature": "Each feature as a separate note" }),
+      mode("CSV", "csvImportMode"),
       {
         name: "Drop on existing note",
         control: {
@@ -706,14 +648,6 @@ export class PlacesSettingsTab extends PluginSettingTab {
         },
       },
     ];
-  }
-
-  private trackNoteItems(): SettingGroupItem[] {
-    return [{
-      name: "Track note name format",
-      desc: "For GPX, FIT and recorded tracks. Accepts {this.name}, {this.filename}, {this.yyyymmdd}, {this.state} and {this.activity}.",
-      render: setting => this.renderTextSetting(setting, "gpxNoteNameFormat"),
-    }];
   }
 
   private overlayStorageItems(): SettingGroupItem[] {
@@ -739,46 +673,43 @@ export class PlacesSettingsTab extends PluginSettingTab {
     return buildExtensionSettingsPages(this.extensionSettingsGroups);
   }
 
-  private desktopTileCacheItems(): SettingGroupItem[] {
+  private tileCacheItems(platform: "Desktop" | "Mobile"): SettingGroupItem[] {
+    const duration = `tileCacheDurationHours${platform}` as const;
+
     return [
       {
         name: "Cache duration",
         desc: `How long to keep cached tiles, in hours.`,
-        control: { type: "number", key: "tileCacheDurationHoursDesktop", min: 0, max: 999 },
+        control: { type: "number", key: duration, min: 0, max: 999 },
       },
       {
         name: "Cache size",
         desc: "Approximate rolling cache size in MB.",
-        visible: () => PlacesPlugin.settings.tileCacheDurationHoursDesktop > 0,
-        control: { type: "number", key: "tileCacheMaxSizeMBDesktop", min: 1 },
-      },
-      {
-        name: "Decoded track cache",
-        desc: "Memory in MB for decoded track geometry. A map whose tracks exceed it decodes some of them again on every render.",
-        control: { type: "number", key: "overlayCacheMaxSizeMBDesktop", min: 1 },
+        visible: () => PlacesPlugin.settings[duration] > 0,
+        control: { type: "number", key: `tileCacheMaxSizeMB${platform}`, min: 1 },
       },
     ];
   }
 
-  private mobileTileCacheItems(): SettingGroupItem[] {
+  private decodedTrackCacheItems(): SettingGroupItem[] {
     return [
       {
-        name: "Cache duration",
-        desc: `How long to keep cached tiles, in hours.`,
-        control: { type: "number", key: "tileCacheDurationHoursMobile", min: 0, max: 999 },
+        name: "Desktop memory limit",
+        aliases: ["Decoded track cache"],
+        desc: "Memory in MB for decoded track geometry. A map whose tracks exceed it decodes some of them again on every render.",
+        control: { type: "number", key: "overlayCacheMaxSizeMBDesktop", min: 1 },
       },
       {
-        name: "Cache size",
-        desc: "Approximate rolling cache size in MB.",
-        visible: () => PlacesPlugin.settings.tileCacheDurationHoursMobile > 0,
-        control: { type: "number", key: "tileCacheMaxSizeMBMobile", min: 1 },
-      },
-      {
-        name: "Decoded track cache",
+        name: "Mobile memory limit",
+        aliases: ["Decoded track cache"],
         desc: "Memory in MB for decoded track geometry on mobile.",
         control: { type: "number", key: "overlayCacheMaxSizeMBMobile", min: 1 },
       },
     ];
+  }
+
+  private providerDisplayName(name: string): string {
+    return this.extensionSettingsGroups[name.toLowerCase()]?.heading ?? name;
   }
 
   private tileCacheProviderItems(): SettingGroupItem[] {
@@ -788,7 +719,7 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
     if (providers.length === 0) {
       return [{
-        name: "Provider caching",
+        name: "Tile caching by provider",
         desc: "No map providers are currently available.",
       }];
     }
@@ -798,8 +729,8 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
   private cachedTilesItem(): SettingGroupItem {
     return {
-      name: "Cached tiles",
-      aliases: ["Clear cache"],
+      name: "Map tiles",
+      aliases: ["Clear cache", "Cached tiles"],
       render: (setting: Setting) => this.renderCachedTiles(setting),
     };
   }
@@ -814,25 +745,32 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
   private renderMarkerThumbnails(setting: Setting): void {
     const updateStats = async (): Promise<void> => {
-      const stats = await getStoredPictureStats();
+      try {
+        const stats = await getStoredPictureStats();
 
-      setting.setDesc(`${stats.count.toLocaleString()} thumbnails, ${(stats.sizeBytes / 1024 / 1024).toFixed(1)} MB. Clear after replacing an image file in place.`);
+        setting.setDesc(`${stats.count.toLocaleString()} thumbnails, ${(stats.sizeBytes / 1024 / 1024).toFixed(1)} MB. Shared across vaults on this device. Visible markers reload after clearing.`);
+      } catch (error) {
+        setting.setDesc(getErrorMessage(error));
+      }
     };
 
-    setting.setName("Marker thumbnail cache").setDesc("Loading thumbnail statistics...");
+    setting.setDesc("Loading thumbnail statistics...");
     void updateStats();
-    setting.addButton((button) => {
+    setting.addButton(button => {
       button.setButtonText("Clear thumbnails");
       button.buttonEl.addClass("mod-warning");
       button.onClick(async () => {
-        const cleared = await clearStoredPictures();
+        button.setDisabled(true);
+        try {
+          const cleared = await clearStoredPictures();
 
-        await updateStats();
-        button.setButtonText("Thumbnails cleared!");
-        new Notice(`Cleared ${cleared.toLocaleString()} marker thumbnails`);
-        window.setTimeout(() => {
-          button.setButtonText("Clear thumbnails");
-        }, 2000);
+          new Notice(`Cleared ${cleared.toLocaleString()} marker thumbnails`);
+          await updateStats();
+        } catch (error) {
+          new Notice(`Could not clear marker thumbnails. ${getErrorMessage(error)}`);
+        } finally {
+          button.setDisabled(false);
+        }
       });
     });
   }
@@ -841,11 +779,11 @@ export class PlacesSettingsTab extends PluginSettingTab {
     const desktop = PlacesPlugin.settings.tileCacheDurationHoursDesktop > 0;
     const mobile = PlacesPlugin.settings.tileCacheDurationHoursMobile > 0;
 
-    if (desktop && mobile) return "Desktop and mobile";
-    if (desktop) return "Desktop";
-    if (mobile) return "Mobile";
+    if (desktop && mobile) return "Tiles on desktop and mobile";
+    if (desktop) return "Tiles on desktop";
+    if (mobile) return "Tiles on mobile";
 
-    return "Off";
+    return "Tile caching off";
   }
 
   private tileCacheProviderItem(provider: PlaceProviderExport): SettingGroupItem {
@@ -853,7 +791,7 @@ export class PlacesSettingsTab extends PluginSettingTab {
     const supportsTileCache = provider.features?.tileCache === true;
 
     return {
-      name: provider.name,
+      name: this.providerDisplayName(provider.name),
       desc: supportsTileCache ? undefined : "Tile caching is not supported.",
       control: {
         type: "toggle",
@@ -865,17 +803,17 @@ export class PlacesSettingsTab extends PluginSettingTab {
   }
 
   private renderCachedTiles(setting: Setting): void {
-    setting.setName("Cached tiles").setDesc("Loading cache statistics...");
+    setting.setDesc("Loading cache statistics...");
     setting.addButton((button) => {
-      button.setButtonText("Clear cache");
+      button.setButtonText("Clear tiles");
       button.buttonEl.addClass("mod-warning");
       button.onClick(async () => {
         await TileCache.clear();
-        setting.setDesc("0 entries, 0 MB");
+        setting.setDesc("The tile cache is empty.");
         button.setButtonText("Cache cleared!");
         new Notice("Places tile cache cleared");
         window.setTimeout(() => {
-          button.setButtonText("Clear cache");
+          button.setButtonText("Clear tiles");
         }, 2000);
       });
     });
@@ -937,6 +875,18 @@ export class PlacesSettingsTab extends PluginSettingTab {
     const statsEl = containerEl.createDiv({ cls: "places-settings-stats" });
     const summaries = this.serviceSummaries();
 
+    for (const quota of providerQuotas()) {
+      const unit = quota.provider === "graphhopper" ? "credits" : "requests";
+      const details = [];
+      if (quota.remaining !== undefined) details.push(`${quota.remaining}${quota.limit === undefined ? "" : " of " + quota.limit} ${unit} left`);
+      else if (quota.limit !== undefined) details.push(`Limit of ${quota.limit} ${unit}`);
+      if (quota.cost !== undefined) details.push(`Last call used ${quota.cost} credits`);
+      if (quota.reset) details.push(`Resets ${new Date(quota.reset).toLocaleString()}`);
+      if (quota.retryAt && quota.retryAt > Date.now()) details.push(`Retry after ${new Date(quota.retryAt).toLocaleString()}`);
+      details.push(`Checked ${new Date(quota.observed).toLocaleTimeString()}`);
+      new Setting(statsEl).setName(`${this.titleCase(quota.provider)} · ${quota.operation}`).setDesc(details.join(" · "));
+    }
+
     if (summaries.length === 0) {
       statsEl.createEl("p", {
         text: "No API calls have been made yet.",
@@ -961,6 +911,7 @@ export class PlacesSettingsTab extends PluginSettingTab {
 
         try {
           await this.plugin.resetApiStats();
+          clearProviderQuotas();
           this.renderUsageStatistics(containerEl);
           new Notice("API usage statistics reset");
         } catch (error) {

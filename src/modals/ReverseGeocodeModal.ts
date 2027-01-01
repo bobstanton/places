@@ -1,5 +1,6 @@
+import { renderSearchProviderIcons } from '../ui/SearchProviderIcons';
 import { logger } from "places-shared/utils";
-import { App, SuggestModal, setIcon, debounce, Debouncer } from "obsidian";
+import { App, SuggestModal, debounce, Debouncer } from "obsidian";
 import { Place } from "places-shared/place";
 import { UnitsSystem, km, formatKmInSystem } from "places-shared/units";
 import { Coordinate, DistanceCalculator, parseCoordinate, parseCoordinatePair } from "places-shared/geo";
@@ -67,7 +68,6 @@ export class ReverseGeocodeModal extends SuggestModal<Place> {
     el.addClass("place-suggestion-item");
 
     renderSearchResult(el, place, {
-      renderIcon: (iconContainer, source) => setIcon(iconContainer, source),
       showWebsite: true,
       showTags: true,
       renderCustomDetails: (contentContainer, p) => {
@@ -83,6 +83,7 @@ export class ReverseGeocodeModal extends SuggestModal<Place> {
         }
       }
     });
+    renderSearchProviderIcons(el, place);
   }
 
   onChooseSuggestion(place: Place, _evt: MouseEvent | KeyboardEvent) {

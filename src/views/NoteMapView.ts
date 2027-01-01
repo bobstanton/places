@@ -10,6 +10,7 @@ import { mapBlocks, type NoteMapBlock } from '../code-block-processor/MapBlockVi
 type RenderMap = (source: string, host: HTMLElement, ctx: MapParameterContext, language: NoteMapBlock['language']) => void | Promise<void>;
 const viewType = 'places-note-map';
 export const MAP_VIEW_LABEL = 'Map view';
+const NOTE_VIEW_LABEL = 'Note view';
 const returnPositions = new WeakMap<WorkspaceLeaf, { file: TFile; top: number }>();
 
 export async function openNoteMap(app: App, path: string, line?: number, leaf = app.workspace.getLeaf(false)): Promise<void> {
@@ -170,7 +171,7 @@ export class NoteMapView extends FileView {
   }
 
   override onPaneMenu(menu: Menu, source: string): void {
-    menu.addItem(item => item.setTitle('Note view').setIcon('file-text').onClick(() => this.openNote()));
+    menu.addItem(item => item.setTitle(NOTE_VIEW_LABEL).setIcon('file-text').onClick(() => this.openNote()));
     super.onPaneMenu(menu, source);
   }
 
@@ -187,7 +188,16 @@ export class NoteMapView extends FileView {
       if (this.file === file && text !== this.text) this.showNote(file, text);
     } catch (error) {
       loading.remove();
-      if (this.file === file) renderError(this.contentEl, { title: 'Could not open map', message: getErrorMessage(error) });
+      if (this.file === file && this.reading === loading) {
+        const panel = renderError(this.contentEl, {
+          title: 'Could not open map', message: getErrorMessage(error),
+          retry: async () => {
+            if (this.file !== file || this.reading !== loading) return;
+            panel.remove();
+            await this.onLoadFile(file);
+          },
+        });
+      }
     }
   }
 
@@ -215,7 +225,7 @@ export class NoteMapView extends FileView {
     const blocks = mapBlocks(text, parameterBlocks);
 
     if (!blocks.length) {
-      renderError(this.contentEl, { title: 'No map found', message: 'Add a places or places-heatmap code block to this note.' });
+      renderError(this.contentEl, { title: 'No map found', retryLabel: NOTE_VIEW_LABEL, retry: () => this.openNote(), message: 'Add a places or places-heatmap code block to this note.' });
 
       return;
     }
@@ -252,6 +262,7 @@ export class NoteMapView extends FileView {
         get sourcePath() { return file.path; },
         frontmatter: cache?.frontmatter,
         parameterBlocks,
+        noteViewAction: { text: NOTE_VIEW_LABEL, icon: '📄', onClick: () => this.openNote() },
         onMapParameters: picker && ((values, shared) => {
           if (this.owner !== owner) return;
           local.set(block, Object.fromEntries(Object.entries(values).filter(([key]) => !(key in shared))));

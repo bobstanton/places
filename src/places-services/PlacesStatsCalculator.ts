@@ -146,12 +146,6 @@ export function aggregate(summaries: ServiceSummary[]): {
   };
 }
 
-export function dailySeries(raw: unknown, dates: string[]): number[] {
-  const { dailyHistory } = normalizeUsageStats(raw);
-
-  return dates.map(date => dailyHistory[date]?.totalCalls ?? 0);
-}
-
 export function summarizeOrigins(apiOrigins: Record<string, unknown>, dimension: 'notes' | 'blocks', onlyService?: string): OriginSummary[] {
   const merged = new Map<string, OriginSummary & { providerCalls: Map<string, number> }>();
 
@@ -178,14 +172,4 @@ export function summarizeOrigins(apiOrigins: Record<string, unknown>, dimension:
       providers: [...providerCalls.entries()].sort((left, right) => right[1] - left[1]).map(([name]) => name),
     }))
     .sort((left, right) => right.calls - left.calls);
-}
-
-export function lastDays(count: number, now = new Date()): string[] {
-  return Array.from({ length: count }, (_unused, index) => {
-    const date = new Date(now);
-
-    date.setDate(now.getDate() - (count - 1 - index));
-
-    return DateParser.formatDateISO(date);
-  });
 }

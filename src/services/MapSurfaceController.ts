@@ -15,7 +15,7 @@ function shouldYieldBeforeUpdate(previous: MapRenderPlan, next: MapRenderPlan): 
     && previous.places.some(place => !place.metadata?.boundsAnchor);
 }
 
-export type MapSurfacePendingReason = 'awaiting-load' | 'awaiting-size' | `temporarily-unavailable:${string}` | `declined-detached:${string}`;
+export type MapSurfacePendingReason = 'awaiting-initialization' | 'awaiting-load' | 'awaiting-size' | `temporarily-unavailable:${string}` | `declined-detached:${string}`;
 
 export interface MapSurfaceDriver {
   isAttached(): boolean;
@@ -33,7 +33,13 @@ export interface MapSurfaceDriver {
   debug(message: string, details?: Record<string, unknown>): void;
 }
 
+export interface MapRebuildHistory {
+  attempted?: { signature: string; reason: string };
+}
+
 export interface MapSurfaceControllerOptions {
+  rebuildHistory?: MapRebuildHistory;
+  showRetry?: (message: string, retry: () => void) => () => void;
   // Warn when an intent stays pending this long (default 10s, aligned with the provider load timeout).
   pendingWarnMs?: number;
   preparePlan?: (plan: MapRenderPlan) => MapRenderPlan;
@@ -56,6 +62,9 @@ export interface MapSurfaceControllerState {
 }
 
 export class MapSurfaceController {
+  private initializingPlan: MapRenderPlan | null = null;
+  private readonly history: MapRebuildHistory;
+  private retryNotice?: { message: string; remove: () => void };
   private desiredPlan: MapRenderPlan | null = null;
   private appliedPlan: MapRenderPlan | null = null;
   private fittedBoundsSignature: string | null = null;
@@ -78,6 +87,7 @@ export class MapSurfaceController {
   private readonly now: () => number;
 
   constructor(private readonly driver: MapSurfaceDriver, private readonly options: MapSurfaceControllerOptions = {}) {
+    this.history = options.rebuildHistory ?? {};
     this.pendingWarnMs = options.pendingWarnMs ?? 10000;
     this.scheduler = options.scheduler ?? {
       schedule: (fn, ms) => window.setTimeout(fn, ms),
@@ -95,7 +105,10 @@ export class MapSurfaceController {
     next = this.options.preparePlan?.(next) ?? next;
     this.desiredPlan = next;
     if (this.renderFailedSignature !== next.signature) this.renderFailedSignature = null;
-    if (this.declinedSignature !== next.signature) this.declinedSignature = null;
+    if (this.declinedSignature && this.declinedSignature !== next.signature) {
+      this.declinedSignature = null;
+      this.clearRetry();
+    }
     this.driver.debug('map surface plan set', { source: meta?.source });
     void this.reconcile();
   }
@@ -109,6 +122,8 @@ export class MapSurfaceController {
     }, { source: 'marker-filter' });
   }
 
+  get hasRetry(): boolean { return !!this.retryNotice; }
+
   restartSurface(reason: string): void {
     if (this.disposed) return;
     this.driver.debug('map surface restart', { reason });
@@ -117,6 +132,8 @@ export class MapSurfaceController {
       this.desiredPlan = withPlanCamera(this.desiredPlan, this.driver.resolveCamera(this.desiredPlan));
     }
 
+    this.initializingPlan = null;
+    this.clearRetry();
     this.appliedPlan = null;
     this.fittedBoundsSignature = null;
     this.fittedCameraValid = false;
@@ -177,6 +194,7 @@ export class MapSurfaceController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearRetry();
     this.unsubscribeLifecycle();
     this.options.onDispose?.();
     this.clearPending();
@@ -193,33 +211,47 @@ export class MapSurfaceController {
 
     this.userCameraInteracted ||= this.driver.lifecycle().userCameraInteracted;
 
-    if (!this.appliedPlan) {
+    if (!this.appliedPlan && !this.initializingPlan) {
       if (!this.driver.hasLayoutSize()) {
         this.setPending('awaiting-size');
-
         return;
       }
 
       if (this.renderFailedSignature === desired.signature) return;
+      this.clearRetry();
       const result = await this.driver.render(desired);
 
       if (this.disposed) return;
-
       if (!result.rendered) {
         this.renderFailedSignature = desired.signature;
         this.driver.warn('map surface render failed', { reason: result.reason });
-
+        if (result.reason !== 'superseded' && result.reason !== 'no map provider') this.offerRetry('Map rendering failed.');
         return;
       }
-
-      this.appliedPlan = desired;
-      this.fittedBoundsSignature = desired.camera.kind !== 'fit-data' || this.driver.lifecycle().sized
-        ? desired.boundsSignature
-        : null;
-      this.fittedCameraValid = desired.camera.kind === 'fit-data' && this.driver.lifecycle().sized;
-      this.options.onPlanApplied?.(desired);
+      this.initializingPlan = desired;
     }
 
+    if (this.initializingPlan) {
+      const phase = this.driver.lifecycle().initialization;
+      if (phase && phase !== 'ready') {
+        this.setPending('awaiting-initialization');
+        if (phase === 'slow' || phase === 'failed') {
+          this.offerRetry(phase === 'slow' ? 'Map is still loading.' : 'Map initialization failed.');
+        }
+        return;
+      }
+      const initial = this.initializingPlan;
+      this.initializingPlan = null;
+      this.appliedPlan = initial;
+      this.fittedBoundsSignature = initial.camera.kind !== 'fit-data' || this.driver.lifecycle().sized
+        ? initial.boundsSignature
+        : null;
+      this.fittedCameraValid = initial.camera.kind === 'fit-data' && this.driver.lifecycle().sized;
+      this.planApplied(initial);
+      if (this.desiredPlan !== desired || this.disposed) return;
+    }
+
+    if (!this.appliedPlan) return;
     if (this.appliedPlan.signature !== desired.signature) {
       if (this.declinedSignature === desired.signature) {
         this.clearPending();
@@ -241,25 +273,23 @@ export class MapSurfaceController {
 
       if (result.refreshed) {
         this.appliedPlan = desired;
-        this.options.onPlanApplied?.(desired);
+        this.planApplied(desired);
       } else if (result.status === 'requires-rebuild') {
         if (this.driver.isAttached()) {
+          if (this.desiredPlan !== desired) return;
+          const reason = result.reason ?? 'update declined';
+          const last = this.history.attempted;
+          if (last?.signature === desired.signature && last.reason === reason) {
+            this.declinedSignature = desired.signature;
+            this.clearPending();
+            this.driver.warn('map surface repeated rebuild stopped', { reason, signature: desired.signature });
+            this.offerRetry('Map update failed.');
+            return;
+          }
+          this.history.attempted = { signature: desired.signature, reason };
           if (desired.dataState === 'loading' || this.appliedPlan.dataState === 'loading') {
-            const camera = this.driver.resolveCamera(desired);
-            const rebuilt = await this.driver.render(withPlanCamera(desired, camera));
-
-            if (this.disposed) return;
-
-            if (!rebuilt.rendered) {
-              this.declinedSignature = desired.signature;
-              this.driver.warn('map surface loading rebuild failed', { reason: rebuilt.reason });
-
-              return;
-            }
-
-            this.appliedPlan = desired;
-            this.appliedMarkerVisibilityKey = null;
-            this.options.onPlanApplied?.(desired);
+            this.restartSurface('loading update declined');
+            return;
           } else {
             this.driver.debug('map surface update declined; rebuilding', { reason: result.reason });
             await this.driver.rerender(result.reason ?? 'update declined');
@@ -338,6 +368,28 @@ export class MapSurfaceController {
     this.clearPending();
   }
 
+  private planApplied(plan: MapRenderPlan): void {
+    this.clearRetry();
+    if (this.history.attempted?.signature === plan.signature) delete this.history.attempted;
+    this.options.onPlanApplied?.(plan);
+  }
+
+  private clearRetry(): void {
+    this.retryNotice?.remove();
+    this.retryNotice = undefined;
+  }
+
+  private offerRetry(message: string): void {
+    if (!this.options.showRetry || this.retryNotice?.message === message) return;
+    this.clearRetry();
+    const remove = this.options.showRetry(message, () => {
+      if (this.disposed || this.retryNotice?.remove !== remove) return;
+      delete this.history.attempted;
+      this.restartSurface('manual retry');
+    });
+    this.retryNotice = { message, remove };
+  }
+
   // Apply the plan's live marker-visibility deny-list when it changed. A plan
   // with `undefined` ids is not a live-visibility block and leaves the map
   // untouched. Idempotent: the same key skips the driver call.
@@ -356,6 +408,7 @@ export class MapSurfaceController {
     if (this.pending?.reason === reason) return;
     this.clearPending();
     this.pending = { reason, since: this.now() };
+    if (reason === 'awaiting-initialization') return;
     this.pendingWarnTimer = this.scheduler.schedule(() => {
       this.pendingWarnTimer = null;
       if (!this.pending || this.disposed) return;

@@ -1,7 +1,7 @@
 import { combineMapPlaces, searchWaypoints } from './MarkerCollection';
 import { archiveExportData, createMapExportButton, mapExportData } from './MapExportMenu';
 import { readSearchArea, resolveSearchResult } from '../modals/PlaceSearchArea';
-import { CREATE_NOTE_ACTION, CREATE_NOTE_ACTION_ID } from 'places-shared/map';
+import { hasPlaceMarker, CREATE_NOTE_ACTION, CREATE_NOTE_ACTION_ID } from 'places-shared/map';
 import { resolveOverlayTrackData } from "places-shared/track";
 import { mapControlSettings } from "places-shared/settings";
 import { Notice, type MarkdownPostProcessorContext } from "obsidian";
@@ -48,10 +48,6 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
   let loadMarkers: (() => Promise<MapPlace[] | undefined>) | undefined;
   let markerRead: AbortController | undefined;
 
-  function isMarker(place: MapPlace): boolean {
-    return !place.metadata?.boundsAnchor && place.markerEnabled !== false;
-  }
-
   const disposeButtons = (): void => {
     markerSearch?.destroy();
     markerSearch = undefined;
@@ -84,7 +80,7 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
 
   const renderButtons = (plan: MapRenderPlan): void => {
     source = plan.runtime.source;
-    const places = plan.places.filter(isMarker);
+    const places = plan.places.filter(hasPlaceMarker);
     const loaders = new Set(plan.overlays.flatMap(overlay =>
       overlay.type === 'vector-tile' && overlay.loadQueryPlaces ? [overlay.loadQueryPlaces] : []));
 
@@ -116,7 +112,7 @@ export function attachMapSurfaceChrome(options: MapSurfaceChromeOptions): MapSur
       const rows = load ? await load() : plan.places;
 
       if (!rows) return;
-      const markers = load ? rows.filter(isMarker) : places;
+      const markers = load ? rows.filter(hasPlaceMarker) : places;
 
       return hasGeometry ? markers.concat(searchWaypoints(rows, plan.overlays)) : markers;
     } : undefined;
@@ -284,13 +280,14 @@ export interface MapContentError {
   type: string;
 }
 
-export function renderMapContentErrors(host: HTMLElement, errors: readonly MapContentError[], className: string): void {
+export function renderMapContentErrors(host: HTMLElement, errors: readonly MapContentError[], className: string, retry?: () => Promise<unknown>): void {
   for (const existing of host.querySelectorAll(`.${className}`)) existing.remove();
   if (errors.length === 0) return;
 
   const errorContainer = renderError(host, {
     icon: "⚠️",
     title: "Some map content failed to load",
+    retry,
     className: `overlay-error places-error-below-map ${className}`,
   });
   const errorList = errorContainer.createEl("ul");

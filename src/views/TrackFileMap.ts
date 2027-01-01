@@ -151,10 +151,11 @@ export class TrackFileMap {
     if (isStale()) return;
     renderMapContentErrors(this.footer, [
       ...errors, ...configurationErrors(resolved),
-    ], 'places-file-config-error');
+    ], 'places-file-config-error', this.refresh);
     renderMapContentErrors(this.footer, [], OVERLAY_ERRORS_CLASS);
     if (block.settings.overlays) {
       await loadSurfaceOverlays({
+        sourcePath: file.path,
         host: this.footer, container: mapContainer, service: this.overlayService, isStale,
         overlays: block.settings.overlays, waypointLabelTemplate: resolved.config.waypointLabelTemplate, waypointIconMappings: resolved.config.waypointIconMappings,
         buildPlan: ({ overlays, presetRequests }) => buildMapSurfacePlan({

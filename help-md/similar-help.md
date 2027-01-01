@@ -20,7 +20,7 @@ minSimilarity: 70
 | ---------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | minSimilarity    | Minimum end-to-end route similarity (0-100)                                           | **70** (or 0.7), 50, 85, 90                                                                 |
 | minOverlap       | Minimum shared route percentage (0-100)                                               | `50`                                                                                        |
-| tolerance        | Maximum deviation in degrees for Frechet similarity                                   | **0.01** (~1.1km), 0.05 (~5.5km), 0.1 (~11km)                                               |
+| tolerance        | Maximum deviation in degrees for Fréchet similarity                                   | **0.01** (~1.1km), 0.05 (~5.5km), 0.1 (~11km)                                               |
 | overlapTolerance | Maximum separation in meters for overlapping points                                   | **50**                                                                                      |
 | maxResults       | Maximum number of tracks                                                              | **unlimited**, 5, 10, 20                                                                    |
 | radius           | Search radius. Accepts mi, km, m, ft, or yd. A bare number uses the configured units. | `2`                                                                                         |

@@ -2,7 +2,7 @@
 
 Manage points of interest, GPX and GeoJSON data in Obsidian notes and visualize them on maps.
 
-Try in a sandbox: https://sandbox.obsidian.stanton.dev/places/
+See the [sandbox](https://sandbox.places.md/) for interactive examples, configuration options, and usage details.
 
 ![Scranton](images/Scranton.png)
 
@@ -19,11 +19,11 @@ Rendering a map requires at least one plugin with the map capability.
 | [places-leaflet](https://community.obsidian.md/plugins/places-leaflet)                   | yes |        |            |            |           |         |      |             |
 | [places-mapbox](https://community.obsidian.md/plugins/places-mapbox)                     | yes | yes    | yes        | yes        | yes       | yes     | yes  | yes         |
 | [places-maptiler](https://community.obsidian.md/plugins/places-maptiler)                 | yes | yes    | yes        |            | yes       | yes     |      |             |
-| places-maptoolkit                                                                        | yes | yes    | yes        | yes        | yes       | yes     | yes  | yes         |
+| [places-maptoolkit](https://community.obsidian.md/plugins/places-maptoolkit)             | yes | yes    | yes        | yes        | yes       | yes     | yes  | yes         |
 | [places-nominatim](https://community.obsidian.md/plugins/places-nominatim)               |     | yes    |            |            |           |         |      |             |
 | [places-openfreemap](https://community.obsidian.md/plugins/places-openfreemap)           | yes |        |            |            |           |         |      |             |
 | [places-openrouteservice](https://community.obsidian.md/plugins/places-openrouteservice) |     | yes    | yes        | yes        | yes       |         | yes  |             |
-| places-overture                                                                          |     | yes    |            |            |           |         |      |             |
+| [places-overture](https://community.obsidian.md/plugins/places-overture)                 |     | yes    |            |            |           |         |      |             |
 | [places-photon](https://community.obsidian.md/plugins/places-photon)                     |     | yes    |            |            |           |         |      |             |
 | [places-protomaps](https://community.obsidian.md/plugins/places-protomaps)               | yes |        |            |            |           |         |      |             |
 | [places-radar](https://community.obsidian.md/plugins/places-radar)                       | yes | yes    | yes        |            |           |         | yes  |             |
@@ -31,6 +31,7 @@ Rendering a map requires at least one plugin with the map capability.
 | [places-thunderforest](https://community.obsidian.md/plugins/places-thunderforest)       | yes |        |            |            |           |         |      |             |
 | [places-utilities](https://community.obsidian.md/plugins/places-utilities)               |     |        |            |            |           |         |      |             |
 | [places-valhalla](https://community.obsidian.md/plugins/places-valhalla)                 |     |        | yes        | yes        | yes       |         | yes  | yes         |
+| [places-versatiles](https://community.obsidian.md/plugins/places-versatiles)             | yes | yes    |            |            | yes       | yes     |      |             |
 | [places-wikipedia](https://github.com/bobstanton/places-wikipedia)                       |     |        |            |            |           |         |      |             |
 
 ## Network requests

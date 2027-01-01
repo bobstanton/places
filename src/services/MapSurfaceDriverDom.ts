@@ -11,6 +11,7 @@ const logger = rootLogger.scope('MapSurface');
 
 export interface DomMapSurfaceDriverOptions {
   container: () => HTMLElement;
+  beforeRender?: () => void;
   provider: () => IMapBlockProcessor | null;
   providerName: () => string;
   rerender: (reason: string) => Promise<void>;
@@ -46,6 +47,7 @@ export function createDomMapSurfaceDriver(options: DomMapSurfaceDriverOptions): 
       }
 
       try {
+        options.beforeRender?.();
         await provider.processPlaceCodeBlock(plan.places, mapContainer, { config: plan.config, runtime: plan.runtime });
 
         if (plan.runtime.isStale?.()) {
@@ -56,6 +58,7 @@ export function createDomMapSurfaceDriver(options: DomMapSurfaceDriverOptions): 
 
         return { rendered: true };
       } catch (error) {
+        if (plan.runtime.isStale?.()) return { rendered: false, reason: 'superseded' };
         logger.error('Error rendering map surface', error);
         cleanupMapProviderStates(mapContainer, cleanupError => logger.error('Error cleaning up failed map surface:', cleanupError));
         const reason = getErrorMessage(error);

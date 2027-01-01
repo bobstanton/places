@@ -626,7 +626,7 @@ export class VaultQueryService extends VaultQueryServiceBase {
             for (const raw of batch) {
               plan ??= new QueryRowPlan(Object.keys(raw));
               const row = plan.normalize(raw);
-              const point = queryPoint(row, queryName(row.title ?? row.name), queryPlaceId(row), undefined, progress?.markerIconRules);
+              const point = queryPoint(row, queryName(row.title ?? row.name), queryPlaceId(row), undefined, progress?.markerIconRules, plan.placePlan);
 
               if (point) points.set(point.fields.placeId, point);
               if (++processed % 256 === 0) {
@@ -1017,7 +1017,7 @@ export class VaultQueryService extends VaultQueryServiceBase {
           const noteProperties = path ? this.app.metadataCache?.getCache(path)?.frontmatter : undefined;
 
           if (vectorTiles && !current.requiresFullMarker(row, noteProperties)) {
-            const point = queryPoint(row, name, placeId ?? path, noteProperties, progress?.markerIconRules);
+            const point = queryPoint(row, name, placeId, noteProperties, progress?.markerIconRules, current.placePlan);
 
             if (point) {
               point.precedingMarkers = places.length;

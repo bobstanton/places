@@ -1,3 +1,5 @@
+import { positionFloatingPanel } from "places-shared/ui";
+
 export const SearchClasses = {
   container: 'places-geocoding-search',
   input: 'places-geocoding-input',
@@ -14,7 +16,7 @@ export function stopSearchEvent(event: Event): void {
   event.stopImmediatePropagation();
 }
 
-export function createSearchPanel(parent: HTMLElement, placeholder: string, close: () => void, refresh?: () => void) {
+function createSearchPanel(parent: HTMLElement, placeholder: string, close: () => void, refresh?: () => void) {
   const container = parent.createDiv({ cls: [SearchClasses.container, SearchClasses.hidden] });
 
   container.dataset.ignoreSwipe = 'true';
@@ -49,4 +51,56 @@ export function createSearchPanel(parent: HTMLElement, placeholder: string, clos
   for (const type of ['keydown', 'keyup', 'keypress']) container.addEventListener(type, stopSearchEvent);
 
   return { container, input, results };
+}
+
+export abstract class MapSearchPanel {
+  protected readonly container: HTMLElement;
+  protected readonly input: HTMLInputElement;
+  protected readonly resultsEl: HTMLElement;
+  protected destroyed = false;
+  private disposePosition?: () => void;
+
+  constructor(protected readonly parentContainer: HTMLElement, placeholder: string, refresh?: () => void) {
+    const panel = createSearchPanel(parentContainer, placeholder, () => this.hide(), refresh);
+
+    this.container = panel.container;
+    this.input = panel.input;
+    this.resultsEl = panel.results;
+  }
+
+  get visible(): boolean {
+    return !this.container.classList.contains(SearchClasses.hidden);
+  }
+
+  show(): void {
+    if (this.destroyed) return;
+    this.container.removeClass(SearchClasses.hidden);
+    this.disposePosition?.();
+    this.disposePosition = positionFloatingPanel(this.parentContainer, this.container, 'map');
+    this.input.focus();
+  }
+
+  hide(): void {
+    if (this.destroyed) return;
+    this.container.addClass(SearchClasses.hidden);
+    this.disposePosition?.();
+    this.disposePosition = undefined;
+    this.input.value = '';
+    this.resultsEl.empty();
+    this.resetSearch();
+  }
+
+  protected abstract resetSearch(): void;
+
+  toggle(): void {
+    if (this.visible) this.hide();
+    else this.show();
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.hide();
+    this.destroyed = true;
+    this.container.remove();
+  }
 }

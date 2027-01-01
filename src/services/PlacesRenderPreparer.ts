@@ -11,7 +11,7 @@ import { getErrorMessage, scalarToString, logger, createPerformanceMonitor, runC
 import PlacesPlugin from "../main";
 import { appendedPlacesStart, PlaceDataService } from "./PlaceDataService";
 import { OverlayService } from "./OverlayService";
-import { RouteOverlayGenerator, waypointKeys } from "./RouteOverlayGenerator";
+import { RouteOverlayGenerator } from "./RouteOverlayGenerator";
 import { type LabelTemplateResult, type PlaceLabelOutcome } from "./LabelTemplateService";
 import { PlaceLabelCaches } from './LabelResultCache';
 import { ParsedCodeBlock, parseCodeBlock } from 'places/core';
@@ -634,8 +634,12 @@ export class PlacesRenderPreparer {
     );
 
     if (options.isCanceled?.()) throw new QueryPreparationCanceled();
-    const tileStops = collected.vectorTiles ? await collected.vectorTiles.waypointPlaces(
-      waypointKeys({ directions: blockSettings.directions ?? [], isochrones: blockSettings.isochrones ?? [] }, transformResult?.parameterMarkers ?? []),
+    const tileStops = collected.vectorTiles && this.routeOverlayGenerator ? await collected.vectorTiles.waypointPlaces(
+      this.routeOverlayGenerator.waypointKeys(
+        { directions: blockSettings.directions ?? [], isochrones: blockSettings.isochrones ?? [] },
+        transformResult?.parameterMarkers ?? [],
+        options.ctx.sourcePath,
+      ),
       new AbortController().signal,
     ) : [];
     const routePlaces = (rows: MapPlace[]) => tileStops.length ? [...rows, ...tileStops] : rows;
@@ -719,7 +723,7 @@ export class PlacesRenderPreparer {
     }
     const finalSettings = settingsForRows(places.length);
     const overlayLoadPromise: Promise<OverlayResult> = overlaysSetting
-      ? this.overlayService.loadOverlays(overlaysSetting, finalSettings.config.waypointLabelTemplate, { units: PlacesPlugin.settings.units, forceRefresh: options.bypassOverlayCache, waypointIconMappings: finalSettings.config.waypointIconMappings })
+      ? this.overlayService.loadOverlays(overlaysSetting, finalSettings.config.waypointLabelTemplate, { sourcePath: options.ctx.sourcePath, units: PlacesPlugin.settings.units, forceRefresh: options.bypassOverlayCache, waypointIconMappings: finalSettings.config.waypointIconMappings })
       : Promise.resolve({ overlays: [], errors: [] });
 
     const final = await prepareRows(places, finalSettings, true);

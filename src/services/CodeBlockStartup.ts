@@ -1,5 +1,6 @@
 import { App, MarkdownRenderChild, type MarkdownPostProcessorContext } from 'obsidian';
 import { createLoadingIndicator, beginLoading, MAP_LOADING } from "places-shared/obsidian/ui";
+import { DEFAULT_MAP_HEIGHT } from 'places-shared/settings';
 import { createLiveCodeBlockContext } from './SourcePathRenames';
 
 type Processor = (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) => void | Promise<void>;
@@ -10,13 +11,14 @@ class PendingBlock extends MarkdownRenderChild {
 }
 
 export class CodeBlockStartup {
+  private readonly renders = new WeakMap<HTMLElement, () => Promise<void>>();
   private layoutReady: boolean;
   private metadataResolved = false;
   private disposed = false;
   private readonly pending = new Map<HTMLElement, { ctx: MarkdownPostProcessorContext; requireNote?: boolean; render: () => void; cancel: () => void }>();
   private readonly unsubscribe: Array<() => void> = [];
 
-  constructor(private readonly app: App, private readonly onError: (error: unknown, el: HTMLElement) => void) {
+  constructor(private readonly app: App, private readonly onError: (error: unknown, el: HTMLElement, retry?: () => Promise<void>) => void) {
     this.layoutReady = app.workspace.layoutReady;
     const created = app.vault.on('create', () => this.flush());
     this.unsubscribe.push(() => app.vault.offref(created));
@@ -39,14 +41,28 @@ export class CodeBlockStartup {
     this.pending.get(el)?.cancel();
     ctx = createLiveCodeBlockContext(this.app, ctx);
 
-    const render = (): void | Promise<void> => {
-      if (mode === 'block') return this.render(source, el, ctx, handler);
-
-      void Promise.resolve(handler(source, el, ctx)).catch(error => this.onError(error, el));
+    const current = () => !this.disposed && this.renders.get(el) === run;
+    const run = async (): Promise<void> => {
+      if (!current()) return;
+      try {
+        if (mode === 'block') await this.render(source, el, ctx, handler);
+        else await handler(source, el, ctx);
+      } catch (error) {
+        if (current()) this.onError(error, el, run);
+      }
+    };
+    this.renders.set(el, run);
+    ctx.addChild(new PendingBlock(el, () => {
+      if (current()) this.renders.delete(el);
+    }));
+    const render = () => {
+      if (mode === 'block') return run();
+      void run();
     };
 
     if (this.canRender(ctx)) return render();
 
+    if (mode === 'progressive-map') el.setCssProps({ '--places-map-height': DEFAULT_MAP_HEIGHT });
     const loading = mode === 'block' ? createLoadingIndicator(el) : beginLoading(el, MAP_LOADING);
     ctx.addChild(new PendingBlock(el, this.defer(el, ctx, render, loading)));
   }
@@ -60,6 +76,14 @@ export class CodeBlockStartup {
       if (this.pending.get(el) === entry) this.pending.delete(el);
       loading?.remove();
     };
+    const attempt = async (): Promise<void> => {
+      if (!active || this.disposed) return;
+      try {
+        await render();
+      } catch (error) {
+        if (active && !this.disposed) this.onError(error, el, attempt);
+      }
+    };
     const entry = {
       ctx, requireNote, cancel,
       render: (): void => {
@@ -70,8 +94,8 @@ export class CodeBlockStartup {
           if (!active || this.disposed) return;
           this.pending.delete(el);
 
-          return render();
-        }).catch(error => this.onError(error, el));
+          return attempt();
+        });
       },
     };
 

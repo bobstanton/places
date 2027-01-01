@@ -1,3 +1,4 @@
+import { resolveCurrentSourcePath, resolveVaultLink } from './SourcePathRenames';
 import { resolveMarkerIcon } from "places-shared/map";
 import type { UnitsSystem } from "places-shared/units";
 import type { ParameterScope } from 'vaultquery/api';
@@ -5,9 +6,9 @@ import { App, MarkdownPostProcessorContext, normalizePath, TFile } from "obsidia
 import { type MapPlace, type OverlayResult } from "places-shared/overlay";
 import { type DirectionsOverlayRequest, type IsochroneOverlayRequest, type RouteOverlayService, type RouteWaypoint, assertDirectionsRequestSupported, markGeneratedOverlayFeatures } from "places-shared/services";
 import type { ApiUsageOrigin } from "places-shared/services";
-import { getErrorMessage, logger as rootLogger, scalarToString } from "places-shared/utils";
+import { getErrorMessage, readNormalizedProperty, logger as rootLogger, scalarToString } from "places-shared/utils";
 import type { DirectionsDefinition, IsochroneDefinition, ResolvedMapConfig } from "places-shared/settings";
-import { CACHE_DISABLED, normalizePropertyName } from "places-shared/settings";
+import { CACHE_DISABLED, placeSourcePath } from "places-shared/settings";
 import { parseNamedCoordinate } from "places-shared/geo";
 import type { VaultQueryService } from "./VaultQueryService";
 import { buildDirectionsRequest, buildIsochroneRequests, routeWaypointCountError, type RouteRequestDefaults, type QueryParameterMapMarker } from "places/core";
@@ -84,6 +85,9 @@ export class RouteOverlayGenerator {
       }
 
       try {
+        if (isochrones.tolerance !== undefined && !resolved.service.getCapabilities().isochroneTolerance) {
+          throw new Error(`${resolved.service.getProviderName()} does not support isochrone tolerance.`);
+        }
         logger.debug("requesting isochrone overlay", summarizeIsochroneRequest(isochrones));
         const geojson = await resolved.service.getIsochroneOverlay(isochrones);
 
@@ -300,6 +304,34 @@ export class RouteOverlayGenerator {
   // identifier. Earlier places win a key.
   private waypointLookupByPlaces = new WeakMap<MapPlace[], Map<string, MapPlace>>();
 
+  private waypointTarget(value: string, sourcePath = '') {
+    const explicitLink = value.startsWith("[[") && value.endsWith("]]");
+    const target = explicitLink ? placeSourcePath(value) : value;
+    const linked = explicitLink ? resolveVaultLink(this.app, target, sourcePath) : null;
+    const keys = linked ? [linked.path] : [target, normalizePath(target.replace(/\.md$/i, "") + ".md")];
+
+    return { target, explicitLink, linked, keys };
+  }
+
+  waypointKeys(settings: Pick<ResolvedMapConfig, 'directions' | 'isochrones'>, markers: readonly QueryParameterMapMarker[], sourcePath: string): Set<string> {
+    const keys = new Set<string>();
+    const tokens = [
+      ...markers.map(marker => marker.token),
+      ...settings.directions.filter(d => d.visible).flatMap(d => d.routes.flatMap(route => route.kind === 'query' ? [] : route.waypoints)),
+      ...settings.isochrones.filter(d => d.visible).flatMap(d => d.centers),
+    ];
+
+    for (const token of tokens) {
+      const value = cleanToken(token);
+
+      if (parseNamedCoordinate(value) || /^\{?this(?:\.[^{}]+)?\}?$/i.test(value)) continue;
+      keys.add(value);
+      for (const key of this.waypointTarget(value, sourcePath).keys) keys.add(key);
+    }
+
+    return keys;
+  }
+
   private getWaypointLookup(places: MapPlace[]): Map<string, MapPlace> {
     let lookup = this.waypointLookupByPlaces.get(places);
 
@@ -330,7 +362,9 @@ export class RouteOverlayGenerator {
     const currentNoteReference = cleaned.match(/^\{?this(?:\.([^{}]+))?\}?$/i);
 
     if (currentNoteReference && sourcePath) {
-      return this.resolveFileWaypoint(sourcePath, currentNoteReference[1]);
+      const file = this.app.vault.getAbstractFileByPath(resolveCurrentSourcePath(sourcePath));
+
+      return file instanceof TFile ? this.resolveFileWaypoint(file, currentNoteReference[1]) : null;
     }
 
     const coordinate = parseNamedCoordinate(cleaned);
@@ -339,10 +373,9 @@ export class RouteOverlayGenerator {
       return coordinate.name ? coordinate : { ...coordinate, name: cleaned };
     }
 
-    const linkTarget = stripWikiLink(cleaned);
-    const normalizedPath = normalizePath(linkTarget.replace(/\.md$/i, "") + (linkTarget.endsWith(".md") ? "" : ".md"));
+    const { target, explicitLink, linked, keys } = this.waypointTarget(cleaned, sourcePath);
     const lookup = this.getWaypointLookup(places);
-    const fromPlaces = lookup.get(cleaned) ?? lookup.get(linkTarget) ?? lookup.get(normalizedPath);
+    const fromPlaces = lookup.get(keys[0]) ?? (keys.length > 1 ? lookup.get(keys[1]) : undefined);
 
     if (fromPlaces) {
       return {
@@ -354,42 +387,20 @@ export class RouteOverlayGenerator {
       };
     }
 
-    return this.resolveFileWaypoint(linkTarget);
+    const file = explicitLink ? linked : resolveVaultLink(this.app, target, sourcePath ?? "");
+
+    return file ? this.resolveFileWaypoint(file) : null;
   }
 
-  private resolveFileWaypoint(token: string, locationProperty?: string): RouteWaypoint | null {
-    const path = this.resolveFilePath(token);
-
-    if (!path) return null;
-    const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
-
-    if (!(file instanceof TFile)) return null;
+  private resolveFileWaypoint(file: TFile, locationProperty?: string): RouteWaypoint | null {
     const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    const location: unknown = this.readFrontmatterProperty(frontmatter, locationProperty ?? 'Location');
+    const location: unknown = readNormalizedProperty(frontmatter, locationProperty ?? 'Location');
     const coordinate = parseNamedCoordinate(location);
 
     if (!coordinate) return null;
-    const icon = scalarToString(this.readFrontmatterProperty(frontmatter, 'icon'));
+    const icon = scalarToString(readNormalizedProperty(frontmatter, 'icon'));
 
     return { ...coordinate, name: coordinate.name ?? file.basename, sourcePath: file.path, ...(icon ? { icon } : {}) };
-  }
-
-  private readFrontmatterProperty(frontmatter: Record<string, unknown> | undefined, property: string): unknown {
-    if (!frontmatter) return undefined;
-    const target = normalizePropertyName(property);
-    const key = Object.keys(frontmatter).find(candidate => normalizePropertyName(candidate) === target);
-
-    return key === undefined ? undefined : frontmatter[key];
-  }
-
-  private resolveFilePath(token: string): string | null {
-    const link = stripWikiLink(token);
-    const direct = normalizePath(link.endsWith(".md") ? link : `${link}.md`);
-
-    if (this.app.vault.getAbstractFileByPath(direct) instanceof TFile) return direct;
-    const destination = this.app.metadataCache.getFirstLinkpathDest(link.replace(/\.md$/i, ""), "");
-
-    return destination?.path ?? null;
   }
 }
 
@@ -408,35 +419,6 @@ function summarizeIsochroneRequest(request: IsochroneOverlayRequest): Record<str
     polygons: request.polygons,
     colorCount: request.style?.colors?.length ?? 0,
   };
-}
-
-export function waypointKeys(settings: Pick<ResolvedMapConfig, 'directions' | 'isochrones'>, markers: readonly QueryParameterMapMarker[]): Set<string> {
-  const keys = new Set<string>();
-  const tokens = [
-    ...markers.map(marker => marker.token),
-    ...settings.directions.filter(d => d.visible).flatMap(d => d.routes.flatMap(route => route.kind === 'query' ? [] : route.waypoints)),
-    ...settings.isochrones.filter(d => d.visible).flatMap(d => d.centers),
-  ];
-
-  for (const token of tokens) {
-    const value = cleanToken(token);
-
-    if (parseNamedCoordinate(value) || /^\{?this(?:\.[^{}]+)?\}?$/i.test(value)) continue;
-    const name = stripWikiLink(value);
-
-    keys.add(value);
-    keys.add(name);
-    keys.add(name.endsWith('.md') ? name : name + '.md');
-  }
-
-  return keys;
-}
-
-function stripWikiLink(value: string): string {
-  const trimmed = cleanToken(value);
-  const match = trimmed.match(/^\[\[([^|\]]+)(?:\|[^\]]+)?\]\]$/);
-
-  return match?.[1]?.trim() ?? trimmed;
 }
 
 function cleanToken(value: string): string {

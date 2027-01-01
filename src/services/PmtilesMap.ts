@@ -1,8 +1,8 @@
+import { TERRAIN_ENCODINGS } from 'places-shared/map';
 import { TileType } from 'pmtiles';
 import { rasterFormats, type VaultArchive } from 'places-shared/obsidian/maplibre';
-import type { RasterTileOverlay, OverlayRenderStyle } from 'places-shared/overlay';
+import type { RasterTileOverlay, VectorTileOverlay } from 'places-shared/overlay';
 import { archiveMarkerStyle, archiveOverlays } from 'places-shared/maplibre';
-import type { VectorTileOverlay } from 'places-shared/overlay';
 
 export { archiveOverlays };
 
@@ -30,17 +30,12 @@ export function logicalLayers(archive: VaultArchive) {
   return archive.layers.filter(layer => !parts.has(layer.id));
 }
 
-export interface ArchiveOptions {
+export interface ArchiveOptions extends Pick<VectorTileOverlay, 'style' | 'zoom' | 'filter' | 'attribution' | 'colorField'> {
   layers?: string[];
   exactLayers?: boolean;
   layerType?: VectorTileOverlay['layerType'] | 'raster' | 'hillshade';
-  style?: OverlayRenderStyle;
-  zoom?: VectorTileOverlay['zoom'];
-  filter?: VectorTileOverlay['filter'];
   tileSize?: number;
   encoding?: string;
-  attribution?: string;
-  colorField?: string;
   custom?: Partial<VectorTileOverlay>;
 }
 
@@ -56,10 +51,10 @@ export function resolveArchiveOverlays(source: string, url: string, archive: Vau
   if (rasterFormats.has(header.tileType)) {
     if (layers?.length || filter || custom) throw new Error('Raster PMTiles cannot use source layers, vector filters or feature styling.');
     if (layerType && layerType !== 'raster' && layerType !== 'hillshade') throw new Error('Expected raster or hillshade for an image archive.');
-    const hillshade = layerType === 'hillshade' ? options.encoding ?? info.encoding : undefined;
+    const hillshade = layerType === 'hillshade' ? TERRAIN_ENCODINGS.find(value => value === (options.encoding ?? info.encoding)) : undefined;
 
-    if (layerType === 'hillshade' && hillshade !== 'terrarium' && hillshade !== 'mapbox') {
-      throw new Error('Hillshade requires elevation tiles. Set encoding to terrarium or mapbox.');
+    if (layerType === 'hillshade' && !hillshade) {
+      throw new Error(`Hillshade requires elevation tiles. Set encoding to ${TERRAIN_ENCODINGS.join(' or ')}.`);
     }
     if (options.encoding && !hillshade) throw new Error('Elevation encoding requires layerType: hillshade.');
     const tileSize = Number(options.tileSize ?? info.tileSize ?? info.tile_size ?? 256);
@@ -68,7 +63,7 @@ export function resolveArchiveOverlays(source: string, url: string, archive: Vau
     if (opacity !== undefined && (typeof opacity !== 'number' || opacity < 0 || opacity > 1)) throw new Error('Raster opacity must be between 0 and 1.');
     if (style && Object.entries(style).some(([key, value]) => key !== 'opacity' && value !== undefined)) throw new Error('Raster styles only support opacity.');
     return [{ type: 'raster-tile', source, tiles: [], archiveUrl: url, archiveReader, attribution, tileSize,
-      hillshade: hillshade === 'mapbox' || hillshade === 'terrarium' ? hillshade : undefined,
+      hillshade,
       style: { opacity }, zoom, revision: url, renderBand: 'background', boundsPolicy: 'exclude' }];
   }
   if (header.tileType !== TileType.Mvt && header.tileType !== TileType.Mlt) throw new Error('Unsupported PMTiles tile format.');

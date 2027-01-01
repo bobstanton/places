@@ -207,9 +207,9 @@ Use `{note.*}` for note properties in settings. Top-level `name` and `style` als
 
 | Placeholder                                                                                              | Resolved against                               |
 | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `{note.*}`                                                                                               | the containing note's frontmatter, in settings |
-| `{this.*}` in `query:` / `optionsQuery:`                                                                 | the current note, by VaultQuery                |
-| `{this.*}` in `labelTemplate`, the other label templates, and per-place templates such as `iconRotation` | the place, feature, route, or waypoint         |
+| `{note.*}`                                                                                               | The containing note's frontmatter, in settings |
+| `{this.*}` in `query:` / `optionsQuery:`                                                                 | The current note, by VaultQuery                |
+| `{this.*}` in `labelTemplate`, the other label templates, and per-place templates such as `iconRotation` | The place, feature, route, or waypoint         |
 
 Use `{this.*}` in `query`, `optionsQuery`, `dataview` and `routes[].query`. SQL substitutions include quoting and escaping.
 

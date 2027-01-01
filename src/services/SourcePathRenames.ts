@@ -1,4 +1,4 @@
-import type { App, MarkdownPostProcessorContext } from 'obsidian';
+import type { App, MarkdownPostProcessorContext, TFile } from 'obsidian';
 
 // Session-scoped record of note renames. Obsidian's
 // MarkdownPostProcessorContext.sourcePath goes stale for already-rendered code
@@ -25,6 +25,18 @@ export function sourcePathStatePrefix(path: string): string {
 
 export function resolveCurrentSourcePath(sourcePath: string): string {
   return renamedSourcePaths.get(sourcePath) ?? sourcePath;
+}
+
+export function resolveVaultLink(app: App, target: string, sourcePath: string): TFile | null {
+  const source = resolveCurrentSourcePath(sourcePath);
+  const find = (path: string) => app.metadataCache.getFirstLinkpathDest(path, source)
+    ?? (/\.md$/i.test(path) ? app.metadataCache.getFirstLinkpathDest(path.slice(0, -3), source) : null);
+  const file = find(target);
+  const current = resolveCurrentSourcePath(target);
+
+  if (file || current === target) return file;
+
+  return find(current);
 }
 
 export function createRefreshContext(ctx: MarkdownPostProcessorContext, currentSourcePath?: string | (() => string)): MarkdownPostProcessorContext {

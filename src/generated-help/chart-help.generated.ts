@@ -259,7 +259,7 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   const table1 = tableWrapper1.createEl('table', { cls: 'places-help-table' });
   const thead1 = table1.createEl('thead');
   const row24 = thead1.createEl('tr');
-  row24.createEl('th', { text: "Chart Type" });
+  row24.createEl('th', { text: "Chart type" });
   row24.createEl('th', { text: "Description" });
   const tbody1 = table1.createEl('tbody');
   const row25 = tbody1.createEl('tr');

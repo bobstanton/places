@@ -18,6 +18,8 @@ export function applyExtensionDefaults(settings: IPlacesPluginSettings, pluginId
 
 export function loadSettings(stored: Record<string, unknown>, extensions: Extensions): IPlacesPluginSettings {
   const overrides = Object.fromEntries(Object.entries(stored).filter(([key]) => isSettingKey(key)));
+  if (overrides.noteNameFormat === '${name} (${city})') delete overrides.noteNameFormat;
+  if (overrides.gpxNoteNameFormat === '{yyyymmdd} - {TrackName}') delete overrides.gpxNoteNameFormat;
   const settings = { ...structuredClone(DEFAULT_SETTINGS), ...overrides };
 
   for (const [id, extension] of extensions) applyExtensionDefaults(settings, id, extension);

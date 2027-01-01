@@ -136,7 +136,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   para5.appendText("Tap the map to toggle controls. Panning preserves their visibility.");
   const para6 = container.createEl('p', { cls: 'places-help-paragraph' });
   para6.appendText("Override ");
-  para6.createEl('strong', { cls: 'places-help-bold', text: "Settings > Places > Maps and markers > Map controls" });
+  para6.createEl('strong', { cls: 'places-help-bold', text: "Settings > Places > Maps > Map controls" });
   para6.appendText(" per button. Omitted buttons inherit template or vault settings.");
   const codeBlock4 = container.createDiv();
   void MarkdownRenderer.render(ctx.app, "```places\nmapControls:\n  currentLocation: true\n  findMarker: true\n  searchPlaces: true\n  overlayActions: true\n  export: false\n  refresh: true\n```", codeBlock4, '', ctx.component);
@@ -150,7 +150,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   container.createEl('h2', { cls: 'places-help-heading places-help-h2', text: "Initial view" });
   const para8 = container.createEl('p', { cls: 'places-help-paragraph' });
   para8.appendText("Under ");
-  para8.createEl('strong', { cls: 'places-help-bold', text: "Settings > Places > Maps and markers" });
+  para8.createEl('strong', { cls: 'places-help-bold', text: "Settings > Places > Maps > Map defaults" });
   para8.appendText(", set ");
   para8.createEl('strong', { cls: 'places-help-bold', text: "Initial center" });
   para8.appendText(" (latitude, longitude) and ");
@@ -163,7 +163,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   para9.createEl('code', { cls: 'places-help-code', text: "initialZoom" });
   para9.appendText(" independently. With both omitted, maps fit the available data.");
   const para10 = container.createEl('p', { cls: 'places-help-paragraph' });
-  para10.createEl('strong', { cls: 'places-help-bold', text: "Places and notes > Default search area" });
+  para10.createEl('strong', { cls: 'places-help-bold', text: "Places and notes > Place search > Default search area" });
   para10.appendText(" limits place searches. Enter west, south, east, north in decimal degrees, such as ");
   para10.createEl('code', { cls: 'places-help-code', text: "-75.68, 41.39, -75.64, 41.42" });
   para10.appendText(". Leave blank for unrestricted searches.");
@@ -797,11 +797,15 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   td94.createEl('code', { cls: 'places-help-code', text: "parameters" });
   td94.appendText(" - trace values, substitutions and marker filters and inspect fields in marker popups");
   const para11 = container.createEl('p', { cls: 'places-help-paragraph' });
-  para11.appendText("In plugin settings, set a device's clustering threshold to ");
+  para11.appendText("Under ");
+  para11.createEl('strong', { cls: 'places-help-bold', text: "Markers and labels > Marker clustering" });
+  para11.appendText(", set the device threshold to ");
   para11.createEl('code', { cls: 'places-help-code', text: "0" });
-  para11.appendText(" to disable clustering or the tile cache duration to ");
+  para11.appendText(" to disable clustering. Under ");
+  para11.createEl('strong', { cls: 'places-help-bold', text: "Cache and storage" });
+  para11.appendText(", set the device tile cache duration to ");
   para11.createEl('code', { cls: 'places-help-code', text: "0" });
-  para11.appendText(" to disable caching.");
+  para11.appendText(" to disable tile caching.");
   const para12 = container.createEl('p', { cls: 'places-help-paragraph' });
   para12.createEl('code', { cls: 'places-help-code', text: "debug: settings" });
   para12.appendText(" lists ignored optional settings with their paths and values. Missing required inputs, conflicts and invalid values still produce errors.");

@@ -1,3 +1,4 @@
+import type * as GeoJSON from 'geojson';
 import { Supercluster } from '@maplibre/geojson-vt';
 import { fromGeojsonVt } from '@maplibre/vt-pbf';
 
@@ -23,8 +24,11 @@ self.onmessage = ({ data }: MessageEvent<Request>) => {
 
   const { id, z, x, y } = data;
   const features = index.getTile(z, x, y)?.features ?? [];
-  for (const feature of features) {
-    if (!heatmap && feature.tags?.cluster) feature.tags.expansionZoom = index.getClusterExpansionZoom(Number(feature.id));
+  if (!heatmap) {
+    for (const feature of features) {
+      if (feature.tags?.cluster) feature.tags.expansionZoom = index.getClusterExpansionZoom(Number(feature.id));
+      else feature.tags = { point_count: 1, point_count_abbreviated: 1 };
+    }
   }
   const extra = fromGeojsonVt({ groups: { features } }, { extent, version: 2 });
 

@@ -46,7 +46,7 @@ colorBy: grade
 
 ## Available chart types
 
-| Chart Type      | Description                                   |
+| Chart type      | Description                                   |
 | --------------- | --------------------------------------------- |
 | elevation       | Elevation profile over distance               |
 | elevation-grade | Combined elevation profile with grade overlay |

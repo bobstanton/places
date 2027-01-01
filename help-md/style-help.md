@@ -13,11 +13,11 @@ The default renderer uses native symbols. Experimental `tiled` draws local vecto
 
 | Mechanism                                                                       | Native markers (default)            | HTML markers                                              |
 | ------------------------------------------------------------------------------- | ----------------------------------- | --------------------------------------------------------- |
-| `iconStyles`/`labelStyles` structured properties                                | yes, translated to GL expressions   | yes                                                       |
-| `iconStyles` badges, halos, zoom sizing (`content:`, `drop-shadow`, `@z` stops) | yes, composited into the icon image | yes, generated `::before` classes and `--map-zoom` curves |
-| `iconStyles`/`labelStyles` arbitrary CSS, classes                               | no                                  | yes                                                       |
-| `css:` targeting `.places-marker*`                                              | no                                  | yes                                                       |
-| `css:` targeting popups, legends, containers, controls                          | yes                                 | yes                                                       |
+| `iconStyles`/`labelStyles` structured properties                                | Yes, translated to GL expressions   | Yes                                                       |
+| `iconStyles` badges, halos, zoom sizing (`content:`, `drop-shadow`, `@z` stops) | Yes, composited into the icon image | Yes, generated `::before` classes and `--map-zoom` curves |
+| `iconStyles`/`labelStyles` arbitrary CSS, classes                               | No                                  | Yes                                                       |
+| `css:` targeting `.places-marker*`                                              | No                                  | Yes                                                       |
+| `css:` targeting popups, legends, containers, controls                          | Yes                                 | Yes                                                       |
 
 ## Style rule syntax
 
@@ -144,19 +144,19 @@ iconStyles:
 
 On the default native renderer, these icon properties are translated to GL layer properties or baked into the marker's style image:
 
-| Property                                                                                                 | Native Translation                         | Example                                                                   |
+| Property                                                                                                 | Native translation                         | Example                                                                   |
 | -------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------- |
 | `opacity`                                                                                                | `icon-opacity`                             | `opacity: 0.25;`                                                          |
 | `font-size` (percentage)                                                                                 | `icon-size`                                | `font-size: 200%;`                                                        |
-| `font-size` with zoom stops                                                                              | zoom-interpolated `icon-size`              | `font-size: 25% @z7, 87.5% @z15;`                                         |
-| `content` (+ `content-size`, `content-opacity`, `content-order`, `content-offset-x`, `content-offset-y`) | badge glyph composited into the icon image | `content: "🚫"; content-opacity: 0.75;`                                   |
-| `filter: saturate(...)`                                                                                  | saturation of the rendered icon            | `filter: saturate(50%);`                                                  |
-| `filter: drop-shadow(...)`                                                                               | halo baked into the icon image             | `filter: drop-shadow(0 0 8px white);`                                     |
-| `text-shadow`                                                                                            | halo baked into the icon image             | `text-shadow: 0 0 3px black;`                                             |
-| `background-color`, `border`, `border-radius`                                                            | backing box baked into the icon image      | `background-color: #2563eb; border: 2px solid white; border-radius: 50%;` |
-| `min-zoom` / `max-zoom`                                                                                  | zoom filter on the symbol layer            | `min-zoom: 13;`                                                           |
-| `display: none` / `opacity: 0`                                                                           | marker excluded                            | `display: none;`                                                          |
-| `z-index`                                                                                                | label priority (`symbol-sort-key`)         | `z-index: 100;`                                                           |
+| `font-size` with zoom stops                                                                              | Zoom-interpolated `icon-size`              | `font-size: 25% @z7, 87.5% @z15;`                                         |
+| `content` (+ `content-size`, `content-opacity`, `content-order`, `content-offset-x`, `content-offset-y`) | Badge glyph composited into the icon image | `content: "🚫"; content-opacity: 0.75;`                                   |
+| `filter: saturate(...)`                                                                                  | Saturation of the rendered icon            | `filter: saturate(50%);`                                                  |
+| `filter: drop-shadow(...)`                                                                               | Halo baked into the icon image             | `filter: drop-shadow(0 0 8px white);`                                     |
+| `text-shadow`                                                                                            | Halo baked into the icon image             | `text-shadow: 0 0 3px black;`                                             |
+| `background-color`, `border`, `border-radius`                                                            | Backing box baked into the icon image      | `background-color: #2563eb; border: 2px solid white; border-radius: 50%;` |
+| `min-zoom` / `max-zoom`                                                                                  | Zoom filter on the symbol layer            | `min-zoom: 13;`                                                           |
+| `display: none` / `opacity: 0`                                                                           | Marker excluded                            | `display: none;`                                                          |
+| `z-index`                                                                                                | Label priority (`symbol-sort-key`)         | `z-index: 100;`                                                           |
 
 `iconImage` accepts a vault path, absolute path, URL or template such as `{this.path}`. Both renderers crop the picture to a borderless square and keep the glyph until the picture loads. Use `iconImageStyles` for a separate `background-color`, `border` or `border-radius`. Set `border-radius: 50%` for a circle.
 
@@ -207,9 +207,9 @@ Any CSS property is supported:
 
 Only these properties are translated:
 
-| CSS Property            | MapLibre Property             | Example                           |
+| CSS property            | MapLibre property             | Example                           |
 | ----------------------- | ----------------------------- | --------------------------------- |
-| `filter: saturate(...)` | saturation of the label color | `filter: saturate(50%);`          |
+| `filter: saturate(...)` | Saturation of the label color | `filter: saturate(50%);`          |
 | `color`                 | `text-color`                  | `color: #ffffff;`                 |
 | `font-size`             | `text-size`                   | `font-size: 16px;`                |
 | `opacity`               | `text-opacity`                | `opacity: 0.7;`                   |
@@ -220,7 +220,7 @@ Only these properties are translated:
 | `max-width`             | `text-max-width`              | `max-width: 8em;`                 |
 | `z-index`               | `symbol-sort-key`             | `z-index: 10;`                    |
 
-**Default label halo.** Labels have a subtle white halo for legibility. A rule that only applies `filter: saturate(...)` keeps that halo. Other matching declarations or CSS classes select custom label styling. Use `text-shadow` to give a custom label its own halo.
+**Default label halo.** Labels have a subtle white halo. Changing the text color, size, spacing, alignment, width or case removes it. A CSS class or custom shadow also replaces the default halo. Opacity, saturation, zoom limits and stacking order keep it. Use `text-shadow` to set your own halo.
 
 **Halo width** follows `text-shadow` offsets, or the blur radius when both offsets are zero. Blur controls softness. Use `2px 2px 0 black` for a crisp outline or `0 0 3px black` for a glow.
 

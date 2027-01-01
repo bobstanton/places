@@ -19,7 +19,7 @@ import { QueryPreparationCanceled, VaultQueryService, type VaultQueryPlaceResult
 import PlacesPlugin from "../main";
 import { overlayFormatFromPath } from 'places/core';
 import { readTrackFileContent } from './TrackFileReader';
-import { resolveCurrentSourcePath } from './SourcePathRenames';
+import { resolveVaultLink } from './SourcePathRenames';
 import { installedPlugins } from '../ObsidianInternals';
 
 interface DataviewTableData {
@@ -313,9 +313,7 @@ export class PlaceDataService {
     };
     const pending = new Map<number, { file: TFile; read: ReturnType<typeof loadGpx> }>();
     let queuedUntil = 0;
-    const resolveLink = (link: string) => this.app.metadataCache.getFirstLinkpathDest(
-      resolveCurrentSourcePath(link), resolveCurrentSourcePath(sourcePath),
-    );
+    const resolveLink = (link: string) => resolveVaultLink(this.app, link, sourcePath);
     const queueFollowingTracks = (index: number) => {
       queuedUntil = Math.max(queuedUntil, index + 1);
       const end = Math.min(sources.length, index + GPX_READ_WINDOW);

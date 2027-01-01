@@ -1,6 +1,7 @@
 import { archiveStyleOverlays, archiveTileSize, rasterFormats, readPmtiles } from 'places-shared/obsidian/maplibre';
 import { resolveArchiveOverlays } from './PmtilesMap';
-import { parseBoolean } from 'places-shared/settings';
+import { resolveVaultLink } from './SourcePathRenames';
+import { parseBoolean, placeSourcePath } from 'places-shared/settings';
 import { readOverlayFields } from 'places-shared/services';
 import { isManagedOverlayPreset, parseOverlayParameters, type OverlayPresetRequest, type RasterTileOverlay } from 'places-shared/overlay';
 import { parseCacheSetting } from 'places-shared/settings';
@@ -35,6 +36,13 @@ function isCoverageBounds(value: unknown): value is [number, number, number, num
   return Array.isArray(value) && value.length === 4 && value.every(item => typeof item === 'number' && Number.isFinite(item));
 }
 
+export function resolveOverlayPath(app: App, path: string, sourcePath: string): string {
+  if (/^\w+:/.test(path) || (!sourcePath && !path.startsWith('[['))) return path;
+  const target = path.startsWith('[[') ? placeSourcePath(path) : path;
+
+  return resolveVaultLink(app, target, sourcePath)?.path ?? target;
+}
+
 export class OverlayService {
   private trackDataService: TrackDataService;
   private readonly rawRasterRevisions = new Map<string, string>();
@@ -45,11 +53,11 @@ export class OverlayService {
     this.trackDataService = new TrackDataService(app);
   }
 
-  async loadOverlays(overlaysSetting: unknown, waypointLabelTemplate: string | undefined, options: { units: UnitsSystem; forceRefresh?: boolean; waypointIconMappings?: readonly string[] }): Promise<OverlayResult> {
+  async loadOverlays(overlaysSetting: unknown, waypointLabelTemplate: string | undefined, options: { sourcePath?: string; units: UnitsSystem; forceRefresh?: boolean; waypointIconMappings?: readonly string[] }): Promise<OverlayResult> {
     let definitions: ExpandedOverlayDefinition[];
 
     try {
-      definitions = normalizeOverlayDefinitions('overlays', overlaysSetting);
+      definitions = normalizeOverlayDefinitions(overlaysSetting, this.app, options.sourcePath ?? '');
     } catch (error) {
       return { overlays: [], errors: [{ path: 'overlays', error: getErrorMessage(error) }] };
     }
@@ -282,7 +290,15 @@ export class OverlayService {
       if (url && !isPmtilesUrl(url)) {
         const resolvedTileJson = await this.loadVectorTileJson(url, definition.source, forceRefresh);
 
-        for (const layer of layers) layer.resolvedTileJson = resolvedTileJson;
+        for (const layer of layers) {
+          const maxzoom = resolvedTileJson.vectorLayers?.find(item => item.id === layer.sourceLayer)?.maxzoom;
+
+          layer.resolvedTileJson = resolvedTileJson;
+          if (maxzoom !== undefined && maxzoom >= (resolvedTileJson.minzoom ?? 0) && maxzoom < (resolvedTileJson.maxzoom ?? Infinity)) {
+            layer.tileZoom = { ...layer.tileZoom, maxZoom: maxzoom };
+            layer.resolvedTileJson = { ...resolvedTileJson, maxzoom };
+          }
+        }
       }
 
       return layers;
@@ -440,6 +456,7 @@ export class OverlayService {
 
     return expandVectorTileOverlayPreset(preset, {
       source: definition.source,
+      textField: definition.get('textfield'),
       ...(sourceLayers.length > 0 ? { sourceLayers } : {}),
       ...(zoom ? { zoom } : {}),
       ...(filter ? { filter } : {}),
@@ -527,13 +544,10 @@ export class OverlayService {
   }
 
   private resolveVaultFile(path: string): TFile | null {
-    const direct = this.app.vault.getAbstractFileByPath(normalizePath(path));
+    if (/^\w+:/.test(path)) return null;
+    const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
 
-    if (direct instanceof TFile) return direct;
-
-    const linked = this.app.metadataCache.getFirstLinkpathDest(path.replace(/\.md$/i, ''), '');
-
-    return linked instanceof TFile ? linked : null;
+    return file instanceof TFile ? file : null;
   }
 
   private async loadImageOverlayDefinition(definition: ExpandedOverlayDefinition): Promise<ImageOverlay> {
@@ -596,9 +610,9 @@ export class OverlayService {
       return path;
     }
 
-    const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
+    const file = this.resolveVaultFile(path);
 
-    if (!file || !(file instanceof TFile)) {
+    if (!file) {
       throw new Error(`Image file not found: ${path}`);
     }
 
@@ -618,9 +632,9 @@ export class OverlayService {
       }
     }
 
-    const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
+    const file = this.resolveVaultFile(path);
 
-    if (!file || !(file instanceof TFile)) {
+    if (!file) {
       throw new Error(`File not found: ${path}`);
     }
 
@@ -835,19 +849,12 @@ export function inferOverlayKind(definition: ExpandedOverlayDefinition): 'geodat
     ? 'image' : 'geodata';
 }
 
-function normalizeOverlayDefinitions(settingName: string, setting: unknown): ExpandedOverlayDefinition[] {
-  if (Array.isArray(setting) || isRecord(setting)) {
-    return parseStructuredOverlayDefinitions(settingName, setting);
-  }
-
-  throw new Error(`${settingName} must be a YAML object or list, not a string.`);
-}
-
-function parseStructuredOverlayDefinitions(settingName: string, setting: Record<string, unknown> | unknown[]): ExpandedOverlayDefinition[] {
+function normalizeOverlayDefinitions(setting: unknown, app: App, sourcePath: string): ExpandedOverlayDefinition[] {
+  if (!Array.isArray(setting) && !isRecord(setting)) throw new Error('overlays must be a YAML object or list, not a string.');
   const items = Array.isArray(setting) ? setting : [setting];
 
   if (items.length === 0) {
-    throw new Error(`${settingName} must contain at least one overlay definition.`);
+    throw new Error(`overlays must contain at least one overlay definition.`);
   }
 
   return items.map((item, index) => {
@@ -872,11 +879,15 @@ function parseStructuredOverlayDefinitions(settingName: string, setting: Record<
       values.set('path', stripSurroundingQuotes(item));
       rawValues.set('path', stripSurroundingQuotes(item));
     } else {
-      throw new Error(`Invalid ${settingName} item ${index + 1}`);
+      throw new Error(`Invalid overlays item ${index + 1}`);
     }
 
+    const path = values.get('path');
+
+    if (path) values.set('path', resolveOverlayPath(app, path, sourcePath));
+
     return {
-      source: values.get('name') ?? values.get('path') ?? values.get('preset') ?? values.get('tiles') ?? values.get('url') ?? `${settingName} item ${index + 1}`,
+      source: values.get('name') ?? values.get('path') ?? values.get('preset') ?? values.get('tiles') ?? values.get('url') ?? `overlays item ${index + 1}`,
       get: (key: string) => values.get(normalizeVectorOptionKey(key)),
       getRaw: (key: string) => rawValues.get(normalizeVectorOptionKey(key)),
     };

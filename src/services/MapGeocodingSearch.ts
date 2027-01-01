@@ -1,10 +1,10 @@
-import { createSearchPanel, SearchClasses, stopSearchEvent } from '../ui/MapSearchPanel';
+import { renderSearchProviderIcons } from '../ui/SearchProviderIcons';
+import { MapSearchPanel, SearchClasses, stopSearchEvent } from '../ui/MapSearchPanel';
 import { distinctSearchResults } from '../places-services/SearchResults';
 import { resolveSearchResult, searchAreaFromBounds } from '../modals/PlaceSearchArea';
 import type { PlaceSearchArea } from 'places-shared/settings';
 import { beginLoading, type LoadingHandle } from 'places-shared/obsidian/ui';
-import { positionFloatingPanel } from "places-shared/ui";
-import { logger } from "places-shared/utils";
+import { logger, renderError } from "places-shared/utils";
 import { Place } from "places-shared/place";
 import { PlacesBoundingBox } from "places-shared/geo";
 import { renderSearchResult } from "places-shared/map";
@@ -26,16 +26,10 @@ export interface GeocodingSearchCallbacks {
   onResultsChanged?: (places: Place[], area?: PlaceSearchArea | null) => void;
 }
 
-export class MapGeocodingSearch {
-  private container: HTMLElement;
-  private input!: HTMLInputElement;
-  private resultsEl!: HTMLElement;
+export class MapGeocodingSearch extends MapSearchPanel {
   private loading?: LoadingHandle;
 
   private callbacks: GeocodingSearchCallbacks;
-  private isVisible = false;
-  private destroyed = false;
-  private disposePosition: (() => void) | null = null;
   private searchTimeout: number | null = null;
   private focusTimeout: number | null = null;
   private resultsArea: PlaceSearchArea | null = null;
@@ -44,56 +38,26 @@ export class MapGeocodingSearch {
   private activeInputQuery = '';
   private abortController: AbortController | null = null;
 
-  constructor(private readonly parentContainer: HTMLElement, callbacks: GeocodingSearchCallbacks) {
+  constructor(parentContainer: HTMLElement, callbacks: GeocodingSearchCallbacks) {
+    super(parentContainer, 'Search for places', () => this.refreshSearch());
     this.callbacks = callbacks;
-    this.container = this.createSearchBar(parentContainer);
+    this.bindSearchEvents();
   }
 
-  show(): void {
-    if (this.destroyed) return;
-    this.container.removeClass(SearchClasses.hidden);
-    this.isVisible = true;
-    this.disposePosition?.();
-    this.disposePosition = positionFloatingPanel(this.parentContainer, this.container, 'map');
-    this.input.focus();
-  }
-
-  hide(): void {
-    if (this.destroyed) return;
+  protected resetSearch(): void {
     this.cancelPendingSearch();
     if (this.focusTimeout !== null) window.clearTimeout(this.focusTimeout);
     this.focusTimeout = null;
 
-    this.isVisible = false;
-    this.container.addClass(SearchClasses.hidden);
-    this.disposePosition?.();
-    this.disposePosition = null;
-    this.input.value = '';
     this.currentResults = [];
     this.lastSearchedQuery = '';
     this.activeInputQuery = '';
-    this.resultsEl.empty();
     this.callbacks.onResultsChanged?.([]);
     this.callbacks.onClose?.();
   }
 
-  toggle(): void {
-    if (this.isVisible) {
-      this.hide();
-    } else {
-      this.show();
-    }
-  }
-
-  get visible(): boolean {
-    return this.isVisible;
-  }
-
-  private createSearchBar(parent: HTMLElement): HTMLElement {
-    const { container, input, results } = createSearchPanel(parent, 'Search for places', () => this.hide(), () => this.refreshSearch());
-
-    this.input = input;
-    this.resultsEl = results;
+  private bindSearchEvents(): void {
+    const container = this.container;
     this.input.addEventListener('input', (e) => {
       stopSearchEvent(e);
       this.debouncedSearch(this.input.value);
@@ -113,7 +77,7 @@ export class MapGeocodingSearch {
     });
 
     container.addEventListener('focusout', () => {
-      if (!this.isVisible || this.destroyed) return;
+      if (!this.visible || this.destroyed) return;
       if (this.focusTimeout !== null) window.clearTimeout(this.focusTimeout);
       this.focusTimeout = window.setTimeout(() => {
         this.focusTimeout = null;
@@ -126,8 +90,6 @@ export class MapGeocodingSearch {
     container.addEventListener('focusin', () => {
       this.expandResults();
     });
-
-    return container;
   }
 
   private collapseResults(): void {
@@ -180,7 +142,7 @@ export class MapGeocodingSearch {
 
     this.abortController = searchAbortController;
     const isCurrent = () => this.abortController === searchAbortController && !searchAbortController.signal.aborted
-      && query === this.lastSearchedQuery && query === this.activeInputQuery && this.isVisible;
+      && query === this.lastSearchedQuery && query === this.activeInputQuery && this.visible;
 
     this.loading?.remove();
     const loading = this.loading = beginLoading(this.container, { independent: true });
@@ -215,7 +177,13 @@ export class MapGeocodingSearch {
 
       logger.error('Geocoding search error:', error);
       this.resultsEl.empty();
-      this.resultsEl.createDiv({ text: 'Search failed.' });
+      renderError(this.resultsEl, {
+        title: 'Search failed.',
+        retry: () => {
+          if (this.visible && !this.abortController && query === this.input.value.trim()) return this.performSearch(query);
+        },
+      });
+      this.expandResults();
       this.currentResults = [];
       this.callbacks.onResultsChanged?.([]);
     } finally {
@@ -249,7 +217,7 @@ export class MapGeocodingSearch {
       renderSearchResult(item, place, {
         renderIcon: ruleIcon
           ? (iconEl) => { iconEl.textContent = ruleIcon; }
-          : this.callbacks.renderIcon,
+          : undefined,
         showWebsite: false,
         renderActions: (actionsEl) => {
           const createButton = actionsEl.createEl('button', { cls: 'places-button mod-cta places-geocoding-create-note', text: 'Create note' });
@@ -263,6 +231,8 @@ export class MapGeocodingSearch {
         },
       });
 
+      renderSearchProviderIcons(item, place, this.callbacks.renderIcon);
+
       // A row click only focuses the map on the result's preview marker;
       // creating a note takes the explicit button.
       item.addEventListener('click', (e) => {
@@ -271,6 +241,26 @@ export class MapGeocodingSearch {
         void this.selectResult(this.currentResults[index], false);
       });
     });
+    const current = this.currentResults;
+    const page = current.find(place => place.loadMoreResults);
+    if (page?.loadMoreResults) {
+      const more = page.loadMoreResults;
+      const button = this.resultsEl.createEl("button", { text: "More results" });
+      button.addEventListener("click", () => {
+        button.disabled = true;
+        void more().then(results => {
+          if (current !== this.currentResults || !button.isConnected) return;
+          delete page.loadMoreResults;
+          this.currentResults = current.concat(results);
+          this.renderResults();
+          this.callbacks.onResultsChanged?.(this.currentResults, this.resultsArea);
+        }).catch((error: unknown) => {
+          logger.error("Could not load more results", error);
+          button.disabled = false;
+          button.setText("Retry loading more results");
+        });
+      });
+    }
   }
 
   private async selectResult(place: Place, createNote: boolean): Promise<void> {
@@ -279,7 +269,7 @@ export class MapGeocodingSearch {
     if (index < 0) return;
     const resolved = await resolveSearchResult(place, this.resultsArea);
 
-    if (!resolved || !this.isVisible || (this.currentResults[index] !== place && this.currentResults[index] !== resolved)) return;
+    if (!resolved || !this.visible || (this.currentResults[index] !== place && this.currentResults[index] !== resolved)) return;
 
     if (createNote) {
       this.callbacks.onCreateNote(resolved);
@@ -292,13 +282,6 @@ export class MapGeocodingSearch {
 
       this.callbacks.centerOnPlace?.(resolved);
     }
-  }
-
-  destroy(): void {
-    if (this.destroyed) return;
-    this.hide();
-    this.destroyed = true;
-    this.container.remove();
   }
 
   private cancelPendingSearch(): void {

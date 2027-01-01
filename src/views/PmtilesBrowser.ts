@@ -34,6 +34,7 @@ export class PmtilesBrowser {
   private controller?: AbortController;
   private url?: string;
   private readonly starts = [0];
+  private retry?: () => void;
   private cursor: Cursor = { kind: 'page', index: 0 };
   private selection = 0;
   private readonly controls: HTMLElement;
@@ -64,10 +65,11 @@ export class PmtilesBrowser {
 
   private error(message: string): void {
     this.options.status.empty();
-    renderError(this.options.status, { title: 'Could not read tile', message });
+    renderError(this.options.status, { title: 'Could not read tile', message, retry: this.retry });
   }
 
   private stop(): void {
+    this.retry = undefined;
     this.controller?.abort();
     this.image.hidden = true;
     this.image.removeAttribute('src');
@@ -89,6 +91,7 @@ export class PmtilesBrowser {
     this.controller = new AbortController();
     const { signal } = this.controller;
 
+    this.retry = () => { if (!signal.aborted) this.run(task); };
     void task(signal).catch(error => {
       if (!signal.aborted) this.error(getErrorMessage(error));
     });

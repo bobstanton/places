@@ -1,12 +1,13 @@
+import { TileJsonLayerIndex } from './TileJsonLayerIndex';
 import { type Coordinate, viewportBounds } from 'places-shared/geo';
 import { beginLoading, type LoadingHandle } from 'places-shared/obsidian/ui';
-import { buildPopupContent } from 'places-shared/map';
+import { buildPopupContent, ensureMapSurfaceLifecycle } from 'places-shared/map';
 import { DateParser } from 'places-shared/settings';
 import type { MapContextAction } from 'places-shared/settings';
 import { createMapRenderPlan, type MapRenderPlan } from 'places-shared/render';
 import { isManagedOverlayPreset, supportsOverlay, type Overlay, type OverlayField, type OverlayMetadata, type OverlayOutput, type OverlayPreset, type OverlayPresetRequest, type OverlaySession, type OverlayViewport } from 'places-shared/overlay';
 import type { IMapBlockProcessor, MapControlHandle } from 'places-shared/services';
-import { getErrorMessage, renderError } from 'places-shared/utils';
+import { createRetryButton, getErrorMessage, renderError } from 'places-shared/utils';
 
 interface Entry {
   request: OverlayPresetRequest;
@@ -62,7 +63,7 @@ export class ManagedOverlayController {
   private readonly status: HTMLElement;
   private readonly legends: HTMLElement;
   private readonly metadata = new Map<string, OverlayMetadata>();
-  private readonly issues = new Map<string, Map<string, OverlayMetadata>>();
+  private readonly issues = new Map<string, Map<string, OverlayMetadata & { retry?: () => void }>>();
   private disposed = false;
   private viewportQueued = false;
   private lastViewport = '';
@@ -74,7 +75,17 @@ export class ManagedOverlayController {
     if (!detail) return;
     const entry = [...this.entries.values()].find(entry => detail.source.startsWith(`managed-overlay:${entry.request.id}:`));
 
-    this.showStatus(entry?.request.id ?? detail.source, { status: 'stale', message: detail.message }, `tile:${detail.source}`);
+    const id = entry?.request.id ?? detail.source;
+    const channel = 'tile:' + detail.source;
+
+    if (detail.cleared) {
+      if (this.issues.get(id)?.has(channel)) {
+        if (entry) this.showStatus(id, { status: 'ready' }, channel);
+        else this.removeStatus(id);
+      }
+      return;
+    }
+    this.showStatus(id, { status: 'stale', message: detail.message }, channel, detail.retry);
   };
 
   constructor(private readonly options: { host: HTMLElement; mapContainer: HTMLElement; preset(id: string): OverlayPreset | undefined; provider(): IMapBlockProcessor | null; publish(plan: MapRenderPlan): void }) {
@@ -127,7 +138,8 @@ export class ManagedOverlayController {
   registryChanged(): void {
     if (this.disposed || !this.basePlan) return;
     this.options.publish(this.prepare(this.basePlan));
-    this.applied();
+    const phase = ensureMapSurfaceLifecycle(this.options.mapContainer).getState().initialization;
+    if (!phase || phase === 'ready') this.applied();
   }
 
   applied(): void {
@@ -172,11 +184,13 @@ export class ManagedOverlayController {
     this.options.mapContainer.removeEventListener('places-overlay-error', this.onTileError);
     for (const entry of this.entries.values()) this.release(entry);
     this.entries.clear();
+    this.issues.clear();
+    this.metadata.clear();
     this.status.remove();
     this.legends.remove();
   }
 
-  private async loadMetadata(entry: Entry, includeLegends: boolean): Promise<void> {
+  private async loadMetadata(entry: Entry, includeLegends: boolean, refresh = false): Promise<void> {
     entry.metadataAbort?.abort();
     entry.metadataLegends = includeLegends;
     const abort = new AbortController();
@@ -187,7 +201,7 @@ export class ManagedOverlayController {
     entry.abort.signal.addEventListener('abort', cancel, { once: true });
 
     try {
-      const metadata = await entry.session.metadata!({ reason: 'render', signal: abort.signal, forceRefresh: Boolean(entry.request.forceRefresh), viewport: this.viewport(), includeLegends });
+      const metadata = await entry.session.metadata!({ reason: refresh ? 'refresh' : 'render', signal: abort.signal, forceRefresh: refresh || Boolean(entry.request.forceRefresh), viewport: this.viewport(), includeLegends });
 
       if (!this.owns(entry) || abort.signal.aborted) return;
       this.showStatus(entry.request.id, metadata, 'metadata');
@@ -238,7 +252,7 @@ export class ManagedOverlayController {
     entry.abort.signal.addEventListener('abort', cancel, { once: true });
 
     try {
-      const result = await entry.session.load({ reason, ...(action === undefined ? {} : { action }), viewport, signal: abort.signal, forceRefresh: reason === 'refresh' });
+      const result = await entry.session.load({ resolveTileJson: TileJsonLayerIndex.instance.resolve, reason, ...(action === undefined ? {} : { action }), viewport, signal: abort.signal, forceRefresh: reason === 'refresh' });
 
       if (!this.owns(entry) || sequence !== entry.sequence) return;
       if (result.outputs) entry.outputs = result.outputs;
@@ -335,23 +349,28 @@ export class ManagedOverlayController {
     }
   }
 
-  private async fillInspection(entry: Entry, coordinate: Coordinate, content: HTMLElement, signal: AbortSignal): Promise<void> {
+  private async fillInspection(entry: Entry, coordinate: Coordinate, content: HTMLElement, signal: AbortSignal, forceRefresh = false): Promise<void> {
     if (!this.owns(entry) || !entry.session.inspect || signal.aborted) return;
     const body = content.createDiv();
+    const retry = () => {
+      body.remove();
+      return this.fillInspection(entry, coordinate, content, signal, true);
+    };
     const loading = beginLoading(body, { independent: true });
 
     signal.addEventListener('abort', loading.remove, { once: true });
     try {
-      const result = await entry.session.inspect({ reason: 'render', coordinate, signal, forceRefresh: false, viewport: this.viewport() });
+      const result = await entry.session.inspect({ reason: forceRefresh ? 'refresh' : 'render', coordinate, signal, forceRefresh, viewport: this.viewport() });
 
       if (signal.aborted || !this.owns(entry)) return;
       body.replaceChildren();
       if (result.status !== 'value') body.createEl('p', { text: result.status === 'no-data' ? 'No data at this location.' : 'Data is unavailable at this location.' });
+      if (result.status !== 'value' && result.status !== 'no-data') createRetryButton(body, retry);
       for (const field of result.fields) body.createEl('p', { text: fieldText(field) });
     } catch (error) {
       if (!signal.aborted) {
         body.replaceChildren();
-        renderError(body, { title: 'Inspection unavailable', message: getErrorMessage(error) });
+        renderError(body, { title: 'Inspection unavailable', retry, message: getErrorMessage(error) });
       }
     } finally {
       signal.removeEventListener('abort', loading.remove);
@@ -371,7 +390,7 @@ export class ManagedOverlayController {
   }
 
   private removeStatusNode(id: string): void { for (const child of Array.from(this.status.children)) if (child.getAttribute('data-overlay-id') === id) child.remove(); }
-  private showStatus(id: string, metadata: OverlayMetadata, channel = 'data'): void {
+  private showStatus(id: string, metadata: OverlayMetadata, channel = 'data', retry?: () => void): void {
     const previous = this.metadata.get(id);
 
     let issues = this.issues.get(id);
@@ -382,7 +401,7 @@ export class ManagedOverlayController {
         this.issues.set(id, issues);
       }
 
-      issues.set(channel, metadata);
+      issues.set(channel, { ...metadata, retry });
     } else {
       issues?.delete(channel);
     }
@@ -395,8 +414,24 @@ export class ManagedOverlayController {
 
     node.dataset.overlayId = id;
 
-    for (const issue of issues?.values() ?? []) {
-      renderError(node, { title: issue.status === 'stale' ? 'Overlay is stale' : 'Overlay unavailable', message: issue.message });
+    const entry = this.entries.get(id);
+    for (const [key, issue] of issues ?? []) {
+      let retry: (() => void | Promise<void>) | undefined;
+
+      if (issue.retry) {
+        retry = () => {
+          if (this.disposed || this.issues.get(id)?.get(key) !== issue) return;
+          issue.retry?.();
+          if (this.issues.get(id)?.get(key) === issue) this.showStatus(id, { status: 'ready' }, key);
+        };
+      } else if (key === 'metadata' && entry?.session.metadata) {
+        retry = () => this.loadMetadata(entry, this.basePlan?.config.legend !== 'hidden', true);
+      } else if (key === 'data' && issue.status !== 'unavailable') {
+        if (entry?.session.load) retry = () => this.load(entry, 'refresh');
+        else if (!entry) retry = () => this.registryChanged();
+      }
+
+      renderError(node, { title: issue.status === 'stale' ? 'Overlay is stale' : 'Overlay unavailable', message: issue.message, retry });
     }
 
     for (const field of metadata.fields ?? []) node.createEl('p', { text: fieldText(field) });

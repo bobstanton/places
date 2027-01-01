@@ -10,8 +10,6 @@ export function isTrackFileFormat(format: string): format is TrackFileFormat {
   return format === 'gpx' || format === 'fit';
 }
 
-export const TRACK_FILE_EXTENSION_PATTERN = /\.(gpx|fit|geojson|json|csv)$/i;
-
 export interface OverlayFormatDispatchInput {
   path?: string;
   content?: string;

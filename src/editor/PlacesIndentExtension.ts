@@ -91,9 +91,12 @@ export const continuePlacesYamlList: Command = (view) => {
       };
     }
 
-    if (/^[A-Za-z][\w. -]*:/u.test(contentBeforeCursor)
-      && getListParentKey(state, fence, line.number) === 'places') {
-      const keyColumn = getYamlColumn(line.text, getPlacesYamlLine(state, fence, line.number).keyOffset);
+    const yaml = getPlacesYamlLine(state, fence, line.number);
+    const alignEntry = fence.language === 'places-image-align'
+      && (yaml.scope.path === 'overlays' || yaml.scope.path === 'overlays.alignment.points');
+
+    if (yaml.key && (alignEntry || getListParentKey(state, fence, line.number) === 'places')) {
+      const keyColumn = getYamlColumn(line.text, yaml.keyOffset);
       const insert = `\n${indent}${' '.repeat(keyColumn - getYamlColumn(indent, indent.length))}`;
 
       return { changes: { from: range.from, to: range.to, insert }, range: EditorSelection.cursor(range.from + insert.length) };

@@ -6,7 +6,9 @@ import type { DebugLogEntry } from 'obsidian-debug-logger';
 const FILE_NAME = 'debug-log.txt';
 const PREVIOUS_FILE_NAME = 'debug-log.previous.txt';
 const FLUSH_INTERVAL_MS = 1000;
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_BYTES = 250 * 1024 * 1024;
+const MAX_TAIL_READ_BYTES = 8 * 1024 * 1024;
+const encoder = new TextEncoder();
 const CLEAN_EXIT = '--- session ended ---';
 const HEAP_SAMPLE_TICKS = 5;
 const LONG_TASK_MS = 200;
@@ -28,8 +30,6 @@ export class DebugLogFile {
     const file = new DebugLogFile(app, directory);
 
     try {
-      await file.rotate();
-
       await file.writeHeader();
     } catch (error) {
       logger.scope('Places').debug('Debug log file unavailable', { error: getErrorMessage(error) });
@@ -56,6 +56,9 @@ export class DebugLogFile {
     this.pending.push(CLEAN_EXIT);
 
     await this.flush();
+    if (this.written > MAX_TAIL_READ_BYTES) {
+      await this.app.vault.adapter.write(this.cleanMarker, CLEAN_EXIT).catch(() => undefined);
+    }
   }
 
   private observeLongTasks(): void {
@@ -121,47 +124,45 @@ export class DebugLogFile {
     const text = `${this.pending.join('\n')}\n`;
 
     this.pending = [];
-    this.written += text.length;
-    this.writing = this.writing
-      .then(async () => {
-        if (this.written >= MAX_FILE_BYTES) {
-          this.written = text.length;
-
-          await this.rotate(true);
-        }
-
-        await this.app.vault.adapter.append(this.path, text);
-      })
-      .catch(() => undefined);
+    this.writing = this.writing.then(() => this.append(text)).catch(() => undefined);
 
     return this.writing;
   }
 
+  private get cleanMarker(): string {
+    return `${this.directory}/debug-log.clean`;
+  }
+
   private async writeHeader(): Promise<void> {
-    const previous = await this.readTail();
-    const ended = previous === undefined ? 'no previous session'
-      : previous.trimEnd().endsWith(CLEAN_EXIT) ? 'previous session ended normally'
-        : 'PREVIOUS SESSION DID NOT END NORMALLY';
+    const adapter = this.app.vault.adapter;
+    const stat = await adapter.stat(this.path);
+    const cleanMarker = await adapter.exists(this.cleanMarker);
 
-    await this.app.vault.adapter.append(this.path, `\n--- session started ${new Date().toISOString()} (${ended}) ---\n`);
+    if (cleanMarker) await adapter.remove(this.cleanMarker);
+    this.written = stat?.size ?? 0;
+    const clean = stat && (this.written > MAX_TAIL_READ_BYTES
+      ? cleanMarker
+      : (await adapter.read(this.path)).trimEnd().endsWith(CLEAN_EXIT));
+    const ended = !stat ? 'no previous session'
+      : clean ? 'previous session ended normally' : 'PREVIOUS SESSION DID NOT END NORMALLY';
+
+    await this.append(`\n--- session started ${new Date().toISOString()} (${ended}) ---\n`);
   }
 
-  private async readTail(): Promise<string | undefined> {
-    if (!(await this.app.vault.adapter.exists(this.path))) return undefined;
-    const contents = await this.app.vault.adapter.read(this.path);
+  private async append(text: string): Promise<void> {
+    const bytes = encoder.encode(text).byteLength;
+    const adapter = this.app.vault.adapter;
 
-    return contents.slice(-CLEAN_EXIT.length - 2);
-  }
+    if (this.written && this.written + bytes > MAX_FILE_BYTES) {
+      const previous = `${this.directory}/${PREVIOUS_FILE_NAME}`;
 
-  private async rotate(force = false): Promise<void> {
-    const stat = await this.app.vault.adapter.stat(this.path);
+      if (await adapter.exists(previous)) await adapter.remove(previous);
+      await adapter.rename(this.path, previous);
+      this.written = 0;
+    }
 
-    if (!stat || (!force && stat.size < MAX_FILE_BYTES)) return;
-    const previous = `${this.directory}/${PREVIOUS_FILE_NAME}`;
-
-    if (await this.app.vault.adapter.exists(previous)) await this.app.vault.adapter.remove(previous);
-
-    await this.app.vault.adapter.rename(this.path, previous);
+    await adapter.append(this.path, text);
+    this.written += bytes;
   }
 }
 

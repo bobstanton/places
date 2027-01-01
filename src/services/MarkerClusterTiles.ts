@@ -1,3 +1,4 @@
+import type * as GeoJSON from 'geojson';
 import { HEATMAP_POINT_SOURCE_OPTIONS } from 'places-shared/map';
 import { MapConstants } from 'places-shared/utils';
 import type { MapPlace } from 'places-shared/place';

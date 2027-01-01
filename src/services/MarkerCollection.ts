@@ -1,3 +1,4 @@
+import type * as GeoJSON from 'geojson';
 import { getGeoJsonFeatures } from 'places-shared/overlay';
 import type { MapRenderPlan } from 'places-shared/render';
 import { getFileNameWithoutExtension } from 'places-shared/utils';

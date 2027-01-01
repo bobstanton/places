@@ -21,7 +21,7 @@ Set `name` on a `places` or `places-heatmap` block to label it in Map view. The 
 
 Tap the map to toggle controls. Panning preserves their visibility.
 
-Override **Settings > Places > Maps and markers > Map controls** per button. Omitted buttons inherit template or vault settings.
+Override **Settings > Places > Maps > Map controls** per button. Omitted buttons inherit template or vault settings.
 
 ```places
 mapControls:
@@ -37,11 +37,11 @@ mapControls:
 
 ## Initial view
 
-Under **Settings > Places > Maps and markers**, set **Initial center** (latitude, longitude) and **Initial zoom** for empty maps. The defaults are New York City and zoom 10.
+Under **Settings > Places > Maps > Map defaults**, set **Initial center** (latitude, longitude) and **Initial zoom** for empty maps. The defaults are New York City and zoom 10.
 
 Saved views take precedence. A block can override `initialCenter` and `initialZoom` independently. With both omitted, maps fit the available data.
 
-**Places and notes > Default search area** limits place searches. Enter west, south, east, north in decimal degrees, such as `-75.68, 41.39, -75.64, 41.42`. Leave blank for unrestricted searches.
+**Places and notes > Place search > Default search area** limits place searches. Enter west, south, east, north in decimal degrees, such as `-75.68, 41.39, -75.64, 41.42`. Leave blank for unrestricted searches.
 
 ## ⚙️ Settings
 
@@ -115,7 +115,7 @@ Saved views take precedence. A block can override `initialCenter` and `initialZo
 | showHelpWithEmptyMap     | When a block resolves to no places, the empty map still shows; this controls the help text below it. Overrides the global setting                                                                                                                                            | **true**                                                                                                                                                                                                                                                |
 | debug                    | Diagnostics to display. Separate modes with commas                                                                                                                                                                                                                           | **false** - off<br>`context` - add **Inspect map here** to the map menu<br>`true` - show a live overlay<br>`settings` - show how settings resolved<br>`parameters` - trace values, substitutions and marker filters and inspect fields in marker popups |
 
-In plugin settings, set a device's clustering threshold to `0` to disable clustering or the tile cache duration to `0` to disable caching.
+Under **Markers and labels > Marker clustering**, set the device threshold to `0` to disable clustering. Under **Cache and storage**, set the device tile cache duration to `0` to disable tile caching.
 
 `debug: settings` lists ignored optional settings with their paths and values. Missing required inputs, conflicts and invalid values still produce errors.
 

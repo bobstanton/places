@@ -49,7 +49,7 @@ Use `{this.Rating}` for a frontmatter property. `{this.title}` returns the file 
 
 ## Views
 
-| View          | Columns                                                                                                                     | Use Case                                           |
+| View          | Columns                                                                                                                     | Use case                                           |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
 | places        | path, `title`, `note_tags`, `note_modified`, `note_size`, overlay_source, overlay_cache, and indexed frontmatter properties | Markers, tracks, and data for templates and styles |
 | places_simple | path, title, location, icon                                                                                                 | Fast queries for basic markers                     |

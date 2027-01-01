@@ -1,11 +1,10 @@
 import { markOverlayChanged } from '../services/OverlayRevision';
 import { App, Notice, TFile, normalizePath, type Menu, type TAbstractFile } from "obsidian";
-import { collectGeoJsonGeometryParts, isGeoJsonFeature, isGeoJsonFeatureCollection } from "places-shared/geo";
-import { PolylineCodec } from "places-shared/track";
+import { collectGeoJsonGeometryParts } from "places-shared/geo";
+import { PolylineCodec, TRACK_FILE_EXTENSION_PATTERN } from "places-shared/track";
 import { StringCompressor, getErrorMessage, logger as rootLogger, scalarToString } from "places-shared/utils";
 import { downloadOrCopy, ensureVaultFolder, getAvailableVaultPath, resolveNewNoteFolder } from "places-shared/obsidian/utils";
-import { parseCsvCoordinates } from 'places/core';
-import { GpxParser, FitParser, serializeTrackDocumentToGpx, trackDocumentPrimaryPoints, type TrackDocumentModel } from 'places/core';
+import { serializeTrackDocumentToGpx, type TrackDocumentModel } from 'places/core';
 import { OverlayImportResult } from 'places/core';
 import { OverlayImportService } from 'places/core';
 import { convertOverlaySourceToGeoJson, convertOverlaySourceToGpx, detectOverlayFormat } from 'places/core';
@@ -13,7 +12,6 @@ import { TrackDataService } from "../services/TrackDataService";
 import { createImportNote } from "../services/PlaceNoteTemplate";
 import type { IPlacesPluginSettings } from "places-shared/settings";
 import { readOverlayFields, replaceOverlayFields, updateTrackStatistics } from "places-shared/services";
-import { TRACK_FILE_EXTENSION_PATTERN } from 'places/core';
 
 export interface TrackImportOptions {
   filename: string;
@@ -147,32 +145,11 @@ export class TrackImportController {
         return;
       }
 
-      const coordinates: Array<{ lat: number; lon: number; ele?: number }> = [];
+      const { geojson } = convertOverlaySourceToGeoJson(decoded, format, { primaryPathsOnly: true, deferTrackData: true });
+      const lines = geojson.features.flatMap(feature => collectGeoJsonGeometryParts(feature.geometry).lines)
+        .filter(line => line.length > 0);
 
-      if (format === "gpx" || format === "fit") {
-        const model = format === "fit" ? FitParser.parseModel(decoded) : GpxParser.parseModel(decoded);
-
-        for (const point of trackDocumentPrimaryPoints(model)) {
-          coordinates.push({ lat: point.latitude, lon: point.longitude, ele: keepElevation ? point.elevationMeters : undefined });
-        }
-      } else if (format === "geojson") {
-        const geojson: unknown = JSON.parse(decoded);
-        const features = isGeoJsonFeatureCollection(geojson) ? geojson.features : isGeoJsonFeature(geojson) ? [geojson] : [];
-
-        if (features.length === 0) throw new Error("Overlay source does not contain GeoJSON features.");
-
-        for (const feature of features) {
-          for (const coordinate of collectGeoJsonGeometryParts(feature.geometry).lines.flat()) {
-            coordinates.push({ lat: coordinate[1], lon: coordinate[0], ele: keepElevation ? coordinate[2] : undefined });
-          }
-        }
-      } else if (format === "csv") {
-        for (const point of parseCsvCoordinates(decoded).rawPoints) {
-          coordinates.push({ lat: point.latitude, lon: point.longitude, ele: keepElevation ? point.elevationMeters : undefined });
-        }
-      }
-
-      if (coordinates.length === 0) {
+      if (!lines.length) {
         new Notice("No coordinates found in overlay data.");
 
         return;
@@ -181,24 +158,27 @@ export class TrackImportController {
       let replacement: string;
 
       if (keepElevation) {
-        if (!coordinates.some((point) => point.ele !== undefined)) {
+        if (!lines.some(line => line.some(point => typeof point[2] === "number"))) {
           new Notice("No elevation data found in overlay. Use 'strip overlay to polyline' instead.");
 
           return;
         }
 
-        const geometryCoordinates = coordinates.map((point) => point.ele === undefined
-          ? [point.lon, point.lat]
-          : [point.lon, point.lat, point.ele]);
+        const segments = lines.map(line => line.map(point => point.slice(0, 3)));
+        const geometry = segments.length === 1
+          ? { type: "LineString", coordinates: segments[0] }
+          : { type: "MultiLineString", coordinates: segments };
 
-        replacement = StringCompressor.compressAndEncode(JSON.stringify({
-          type: "Feature",
-          properties: {},
-          geometry: { type: "LineString", coordinates: geometryCoordinates },
-        }));
+        replacement = StringCompressor.compressAndEncode(JSON.stringify({ type: "Feature", properties: {}, geometry }));
       } else {
+        if (lines.length > 1) {
+          new Notice("A polyline cannot preserve separate track segments. The note was left unchanged.");
+
+          return;
+        }
+
         replacement = StringCompressor.compressAndEncode(PolylineCodec.encode(
-          coordinates.map((point) => ({ latitude: point.lat, longitude: point.lon })),
+          lines[0].map(([longitude, latitude]) => ({ latitude, longitude })),
         ));
       }
 

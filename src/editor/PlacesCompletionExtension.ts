@@ -180,7 +180,7 @@ function getContextualNestedKeyItems(state: EditorState, context: PlacesCompleti
   const scope = getPlacesYamlLine(state, context.fence, state.doc.lineAt(context.from).number).scope;
   const entry = Object.fromEntries(yamlScopeValues(scope));
 
-  if (!entry.path && !entry.type && !entry.bounds && !entry.corners) return items;
+  if (!entry.path) return items.filter(item => item.label === 'path');
   const imageKeys = new Set(['path', 'type', 'bounds', 'corners', 'opacity', 'alignment']);
 
   return isImageOverlayDefinition(entry)
@@ -901,13 +901,9 @@ function getValueItems(services: PlacesCompletionServices, state: EditorState, f
     return markDefaults(getKnownValueItems(fence.language, key, scope.path), [String(settings[control.setting])]);
   }
 
-  if (scope.path === 'overlays' && key === 'cache') {
-    const values = yamlScopeValues(scope);
-    const preset = services.getOverlayPreset?.(values.get('preset') ?? '');
-    const choices = preset && isManagedOverlayPreset(preset) && preset.cacheRetention === 'mutable' ? ['true', 'false', '30m'] : values.get('type') === 'raster-tile' ? ['true', 'false'] : undefined;
-
-    if (choices) return choices.map(value => ({ label: value, apply: value, type: 'enum',
-      detail: value === 'true' ? 'Reuse cached tiles' : value === 'false' ? 'Request fresh tiles' : 'Reuse tiles for 30 minutes' }));
+  if (scope.path === 'overlays' && key === 'cache' && yamlScopeValues(scope).get('type') === 'raster-tile') {
+    return ['true', 'false'].map(value => ({ label: value, apply: value, type: 'enum',
+      detail: value === 'true' ? 'Reuse cached tiles' : 'Request fresh tiles' }));
   }
 
   if (scope.path === 'overlays.parameters' || scope.path.endsWith('.overlays.parameters')) {

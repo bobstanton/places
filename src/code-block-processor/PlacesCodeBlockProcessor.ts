@@ -8,11 +8,11 @@ import { hasTrackData, hasTrackLine } from "places-shared/place";
 import { collectViewportTrackCandidates, selectViewportTracks } from "places-shared/track";
 import { Coordinate, parseNamedCoordinate } from "places-shared/geo";
 import { MapPlace, Overlay, type OverlayResult } from "places-shared/overlay";
-import { dispatchMapTrackSelection, isNonInteractivePlace, onMapTrackSelection, TRACK_PLAYBACK_POSITION_EVENT } from "places-shared/map";
+import { dispatchMapTrackSelection, onMapTrackSelection, TRACK_PLAYBACK_POSITION_EVENT } from "places-shared/map";
 import type { TrackPointEventDetail } from "places-shared/map";
-import { buildMapSurfacePlan, buildLoadingMapPlan, dataCamera } from "../services/MapSurfacePlan";
-import { type MapCameraIntent } from "places-shared/render";
-import { DEFAULT_MARKER_ICON, MapContextAction, MapBlockSettings, buildSettingsTrace, type MapSourceContext, type MapPrepareTimings, type MapTrackLoader, type ResolvedMapConfig, type TrackBuilderConfig } from "places-shared/settings";
+import { buildMapSurfacePlan, buildLoadingMapPlan } from "../services/MapSurfacePlan";
+import { EMPTY_BOUNDS_SIGNATURE, resolveCameraIntent, type MapCameraIntent, type MapRenderPlan } from "places-shared/render";
+import { DEFAULT_MAP_HEIGHT, DEFAULT_MARKER_ICON, MapContextAction, MapBlockSettings, buildSettingsTrace, type MapSourceContext, type MapPrepareTimings, type MapTrackLoader, type ResolvedMapConfig, type TrackBuilderConfig } from "places-shared/settings";
 import { IMapBlockProcessor } from "places-shared/services";
 import { type PlaceProviderExport } from "places-shared/obsidian/services";
 import { ServiceRegistry } from "../services/ServiceRegistry";
@@ -20,7 +20,7 @@ import { renderErrorWithHelp, getErrorMessage, roundTo, isRecord } from "places-
 import PlacesPlugin from "../main";
 import { PlaceDataService } from "../services/PlaceDataService";
 import { PlacesHelpCodeBlockProcessor } from "./PlacesHelpCodeBlockProcessor";
-import { OverlayService } from "../services/OverlayService";
+import { OverlayService, resolveOverlayPath } from "../services/OverlayService";
 import { MapRefreshService, mapIsHidden } from "../services/MapRefreshService";
 import { createMapRefreshInputResolver, watchBlockTemplates } from "./MapRefreshInputs";
 import { mapBlockSource } from "./MapBlockViewport";
@@ -46,10 +46,10 @@ import { placeSourcePaths } from "places-shared/settings";
 import { blockSyntaxErrorOptions } from "./BlockSyntaxErrorOptions";
 import { BlockSyntaxError } from "places-shared/settings";
 import { CodeBlockRegistry } from "../services/CodeBlockRegistry";
-import { writePointParameter, BlockParameterScopes, createBlockParameterTransform, parameterStripSettings, reserveMapControls, type BlockParameterTransform } from "../services/ParameterScopes";
+import { writePointParameter, BlockParameterScopes, createBlockParameterTransform, parameterStripSettings, reserveMapControls, type BlockParameterTransform, type MapParameterContext } from "../services/ParameterScopes";
 import type { ParameterChange, ParameterScope } from "vaultquery/api";
 import { readNoteProperties } from "../services/NoteProperties";
-import { createLiveCodeBlockContext, resolveCurrentSourcePath } from '../services/SourcePathRenames';
+import { createLiveCodeBlockContext, resolveVaultLink } from '../services/SourcePathRenames';
 import { TrackDataService } from "../services/TrackDataService";
 import { clearEmptyMapHelp, renderEmptyMapHelp, shouldShowEmptyMapHelp } from "./EmptyMapHelp";
 import { MapViewportBuffer, mapViewportBindings, queryUsesMapViewport, readMapViewport, resolveMapViewportQuery, subscribeMapViewportQuery, viewportParameterNames, viewportParameterValues, type MapViewportQueryContext } from "../services/MapViewportQuery";
@@ -235,6 +235,9 @@ export class PlacesCodeBlockProcessor {
 
     try {
       const parsed = parseCodeBlock(source);
+      const height = parsed.settings.height;
+
+      el.setCssProps({ '--places-map-height': typeof height === 'string' && height.trim() ? height : DEFAULT_MAP_HEIGHT });
       watchBlockTemplates(el, source, ctx, parsed.settings, stalenessGuard,
         (src, container, context) => this.rerenderMapBlock(src, container, context, trackBuilder));
       const reportPhase = (phase: PreparePhase): void => {
@@ -248,6 +251,7 @@ export class PlacesCodeBlockProcessor {
         mode: 'initial',
         transformBlock: this.createBlockTransform(el, ctx, mapSource),
         readInitialViewport: async () => {
+          if (!hasInitialView) return undefined;
           await previewRender;
           if (!loadingSurface) return undefined;
 
@@ -290,13 +294,15 @@ export class PlacesCodeBlockProcessor {
           query = settings.blockSettings.query;
           if (previewRender || stalenessGuard.superseded || !PlacesPlugin.getMapProvider(settings.providerName)) return;
           const planRuntime = this.createPlanRuntime(el, ctx, mapSource, () => stalenessGuard.superseded);
+          const camera = resolveCameraIntent(settings.resolvedSettings.config, mapSource);
           const previewPlan = buildLoadingMapPlan({
+            camera,
             perf: createPerformanceMonitor('places-preview-plan', { sourcePath: ctx.sourcePath }, { enabled: PlacesPlugin.settings.developerMode }),
             ...planRuntime,
             resolved: settings.resolvedSettings,
           });
 
-          hasInitialView = previewPlan.camera.kind === 'explicit';
+          hasInitialView = camera.kind === 'explicit';
           applyBlockWidth(el, settings.resolvedSettings.config.width);
           releaseControls = reserveMapControls(el, settings.rawBlockSettings, 'below', ctx);
           previewRender = renderMapSurface({
@@ -522,10 +528,12 @@ export class PlacesCodeBlockProcessor {
     };
   }
 
-  private createPlanRuntime(container: HTMLElement, ctx: MarkdownPostProcessorContext, mapSource: MapSourceContext, isStale?: () => boolean) {
+  private createPlanRuntime(container: HTMLElement, ctx: MapParameterContext, mapSource: MapSourceContext, isStale?: () => boolean) {
     const contextMenuActions = this.createLocationParameterActions(container);
 
-    if (mapSource.lineStart !== undefined && !container.closest('.places-note-map-view')) {
+    if (ctx.noteViewAction) {
+      contextMenuActions.push(ctx.noteViewAction);
+    } else if (mapSource.lineStart !== undefined) {
       contextMenuActions.push({
         text: MAP_VIEW_LABEL,
         icon: '🗺️',
@@ -583,7 +591,6 @@ export class PlacesCodeBlockProcessor {
     let overlayProgress: ReturnType<typeof createOverlayLoadProgress> | undefined;
     let lastDataFingerprint = initialDataFingerprint;
     let lastCollection = initialCollection;
-    let awaitingInitialData = places.every(isNonInteractivePlace) && overlays.length === 0;
     const providerName = PlacesPlugin.resolveMapProvider(blockSettings.mapProvider);
 
     applyBlockWidth(container, builtPreviewSettings.config.width);
@@ -648,7 +655,7 @@ export class PlacesCodeBlockProcessor {
       places: MapPlace[];
       overlays: Overlay[];
       resolvedSettings: ResolvedMapSettings;
-      camera: MapCameraIntent;
+      camera?: MapCameraIntent;
       liveVisibility?: { hiddenIds: string[] };
       popupDebug?: PreparedPlacesRender['popupDebug'];
       prepareTimings?: MapPrepareTimings;
@@ -671,10 +678,10 @@ export class PlacesCodeBlockProcessor {
     const planPerf = createPerformanceMonitor('places-block-plan', { sourcePath: ctx.sourcePath, places: places.length }, { enabled: PlacesPlugin.settings.developerMode });
     const built = planPerf.measure('build-plan', () => buildPlan({
       places, overlays, resolvedSettings: builtPreviewSettings,
-      camera: dataCamera(builtPreviewSettings.config, mapSource),
       liveVisibility, popupDebug, prepareTimings,
     }));
     const renderPlan = built.plan;
+    let awaitingInitialData = renderPlan.boundsSignature === EMPTY_BOUNDS_SIGNATURE;
 
     overlayErrors.push(...built.errors);
 
@@ -735,6 +742,16 @@ export class PlacesCodeBlockProcessor {
 
     if (!loadingSurface) ctx.addChild(new MapCleanupRenderChild(container));
 
+    const recordAppliedPlan = (plan: MapRenderPlan, state: ReturnType<typeof controller.getState>) => {
+      if (state.appliedPlanSignature !== plan.signature) return;
+      selectablePlaces = plan.places;
+      if (plan.boundsSignature !== EMPTY_BOUNDS_SIGNATURE
+        && (plan.camera.kind !== 'fit-data' || state.fittedBoundsSignature === plan.boundsSignature)) {
+        awaitingInitialData = false;
+      }
+    };
+
+    const retryContent = () => MapRefreshService.getInstance().refreshContainerNow(container);
     const finishOverlays = async (load: Promise<OverlayResult>, input: Parameters<typeof buildPlan>[0]) => {
       const progress = overlayProgress = createOverlayLoadProgress(container);
       const stale = () => overlayProgress !== progress || isStale?.() || controller.getState().disposed;
@@ -743,19 +760,19 @@ export class PlacesCodeBlockProcessor {
         const result = await load;
 
         if (stale()) return;
-        renderMapContentErrors(container, result.errors.map(error => ({ ...error, type: 'Overlay' })), 'places-map-overlay-error');
+        renderMapContentErrors(container, result.errors.map(error => ({ ...error, type: 'Overlay' })), 'places-map-overlay-error', retryContent);
         if (!result.overlays.length && !result.presetRequests?.length && (!loaded || result.errors.length)) return;
         loaded = result;
         const next = buildPlan({ ...input, liveVisibility });
 
-        renderMapContentErrors(container, next.errors, 'places-async-overlay-plan-error');
+        renderMapContentErrors(container, next.errors, 'places-async-overlay-plan-error', retryContent);
         controller.setPlan(next.plan, { source: 'async-overlays' });
         await controller.reconcile();
-        if (!stale() && controller.getState().fittedBoundsSignature === next.plan.boundsSignature) awaitingInitialData = false;
+        if (!stale()) recordAppliedPlan(next.plan, controller.getState());
       } catch (error) {
         if (!stale()) renderMapContentErrors(container, [{
           path: 'overlays', error: getErrorMessage(error), type: 'Overlay',
-        }], 'places-map-overlay-error');
+        }], 'places-map-overlay-error', retryContent);
       } finally {
         progress.remove();
         if (overlayProgress === progress) overlayProgress = undefined;
@@ -763,7 +780,7 @@ export class PlacesCodeBlockProcessor {
     };
 
     if (asyncOverlayLoad) void finishOverlays(asyncOverlayLoad, {
-      places, overlays, resolvedSettings: builtPreviewSettings, camera: renderPlan.camera, popupDebug,
+      places, overlays, resolvedSettings: builtPreviewSettings, popupDebug,
     });
 
     const usesVaultQuery = !!blockSettings.query;
@@ -843,7 +860,7 @@ export class PlacesCodeBlockProcessor {
           if (isProviderSnapshotError(error) && !isStale?.() && !controller.getState().disposed) {
             renderMapContentErrors(el, [{
               path: error.tableName ?? 'VaultQuery', type: 'Query', error: error.message,
-            }], 'places-provider-error');
+            }], 'places-provider-error', retryContent);
           }
           throw error;
         }).finally(() => refreshProgress?.remove());
@@ -930,9 +947,7 @@ export class PlacesCodeBlockProcessor {
         this.applyPlaceActions(newPlaces, newBlockSettings.selectionParameter, ctx.sourcePath);
         const input: Parameters<typeof buildPlan>[0] = {
           places: newPlaces, overlays: refreshOverlays, resolvedSettings: prepared.resolvedSettings,
-          camera: awaitingInitialData
-            ? dataCamera(prepared.resolvedSettings.config, mapSource)
-            : { kind: 'preserve' },
+          camera: awaitingInitialData ? undefined : { kind: 'preserve' },
           liveVisibility: prepared.liveVisibility, popupDebug: prepared.popupDebug,
         };
         const next = refreshPerf.measure('build-plan', () => buildPlan(input), { places: newPlaces.length });
@@ -941,7 +956,7 @@ export class PlacesCodeBlockProcessor {
           renderMapContentErrors(el, [], className);
         }
 
-        renderMapContentErrors(el, this.collectPreparedErrors(prepared, newPlaces, [...refreshToolErrors, ...next.errors]), 'places-async-overlay-error');
+        renderMapContentErrors(el, this.collectPreparedErrors(prepared, newPlaces, [...refreshToolErrors, ...next.errors]), 'places-async-overlay-error', retryContent);
 
         mapController.setPlan(next.plan, { source: 'refresh' });
         await refreshPerf.measureAsync(
@@ -952,12 +967,7 @@ export class PlacesCodeBlockProcessor {
         );
 
         if (prepared.asyncOverlayLoad && !superseded()) void finishOverlays(prepared.asyncOverlayLoad, input);
-        if (mapController.getState().appliedPlanSignature === next.plan.signature) selectablePlaces = next.plan.places;
-        if (mapController.getState().appliedPlanSignature === next.plan.signature
-          && (next.plan.camera.kind !== 'fit-data' || mapController.getState().fittedBoundsSignature === next.plan.boundsSignature)
-          && (newPlaces.some(place => !isNonInteractivePlace(place)) || refreshOverlays.length > 0)) {
-          awaitingInitialData = false;
-        }
+        recordAppliedPlan(next.plan, mapController.getState());
       },
     });
 
@@ -971,7 +981,7 @@ export class PlacesCodeBlockProcessor {
       anchor: mapContainer,
     });
 
-    renderMapContentErrors(container, overlayErrors, 'places-initial-overlay-error');
+    renderMapContentErrors(container, overlayErrors, 'places-initial-overlay-error', retryContent);
 
     if (!isStale?.() && isDataStale?.()) {
       logger.debug('map snapshot completed with newer data available; queuing refresh', { sourcePath: ctx.sourcePath });
@@ -1012,14 +1022,18 @@ export class PlacesCodeBlockProcessor {
     if (settings.basemap) add(settings.style);
     add(settings.terrainProvider);
     for (const item of Array.isArray(raw.overlays) ? raw.overlays : [raw.overlays]) {
-      if (isRecord(item)) {
-        add(item.path);
-        add(item.style);
-      } else add(item);
+      const path: unknown = isRecord(item) ? item.path : item;
+
+      if (typeof path === 'string' && !/^\w+:/.test(path)) {
+        const resolved = resolveOverlayPath(this.app, path, sourcePath);
+
+        files.set(resolved, revision(resolved));
+      }
+      if (isRecord(item)) add(item.style);
     }
     const paths = new Set(files.keys());
     for (const path of placeSourcePaths(settings.places)) {
-      const file = this.app.metadataCache.getFirstLinkpathDest(resolveCurrentSourcePath(path), resolveCurrentSourcePath(sourcePath));
+      const file = resolveVaultLink(this.app, path, sourcePath);
 
       if (file) paths.add(file.path);
     }

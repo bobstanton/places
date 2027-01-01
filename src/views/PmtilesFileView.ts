@@ -1,3 +1,4 @@
+import { TERRAIN_ENCODINGS } from 'places-shared/map';
 import { editActions } from 'obsidian-file-view/actions';
 import { BinaryFileView, type Draft } from 'obsidian-file-view/binary';
 import { FileLoad, FilePane, type AcceptsExtension } from 'obsidian-file-view/pane';
@@ -365,7 +366,7 @@ export class PmtilesFileView extends BinaryFileView<ArchiveSection> {
       return input;
     };
     const mode = select('Rendering', ['Raster', 'Hillshade']);
-    const encoding = select('Elevation encoding', ['Terrarium', 'Mapbox']);
+    const encoding = select('Elevation encoding', TERRAIN_ENCODINGS.map(value => value[0].toUpperCase() + value.slice(1)));
     const size = select('Tile size', ['256', '512']);
     const opacity = row.createEl('input', { attr: { type: 'range', min: '0', max: '1', step: '0.05', 'aria-label': 'Opacity', title: 'Opacity' } });
     const info = archive.metadata.ok ? archive.metadata.value : {};
@@ -377,7 +378,7 @@ export class PmtilesFileView extends BinaryFileView<ArchiveSection> {
       handle()?.setArchiveOpacity?.(value);
     });
     encoding.hidden = true;
-    if (info.encoding === 'mapbox') encoding.value = 'mapbox';
+    encoding.value = TERRAIN_ENCODINGS.find(value => value === info.encoding) ?? TERRAIN_ENCODINGS[0];
     const refresh = () => {
       options.layerType = mode.value === 'hillshade' ? 'hillshade' : 'raster';
       encoding.hidden = options.layerType === 'raster';

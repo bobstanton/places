@@ -1,3 +1,4 @@
+import { createRetryButton } from 'places-shared/utils';
 import { App, setTooltip } from 'obsidian';
 import type { PopupDomRenderer, PopupDomRendererRequest } from "places-shared/map";
 import { resolveLocalFile, type LocalFile } from "places-shared/obsidian/utils";
@@ -46,15 +47,20 @@ export function renderImagePopup(app: App, request: PopupDomRendererRequest): vo
     },
   });
 
-  element.addEventListener('error', () => {
+  const onError = () => {
     frame.empty();
     const unavailable = frame.createDiv({ cls: 'places-image-popup-unavailable', text: `No ${image.extension.toUpperCase()} preview` });
 
+    createRetryButton(frame, () => {
+      frame.replaceChildren(element);
+      element.src = image.url;
+    });
     unavailable.addEventListener('contextmenu', event => {
       event.preventDefault();
       showImageFileMenu(app, image, event);
     });
-  }, { once: true });
+  };
+  element.addEventListener('error', onError);
 
   const openFullScreen = () => { new ImageLightboxModal(app, image, description).open(); };
 

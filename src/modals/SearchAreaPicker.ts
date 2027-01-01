@@ -2,9 +2,9 @@ import type { MapCameraIntent } from 'places-shared/render';
 import type { PlaceSearchArea } from 'places-shared/settings';
 import type { MapControlHandle } from 'places-shared/services';
 import type { Place } from 'places-shared/place';
-import { getStoredSearchResultMarkers, type RemovableMapMarker } from 'places-shared/obsidian/map';
+import { getStoredSearchResultMarkers } from 'places-shared/obsidian/map';
 import { searchResultNoteRequest } from '../services/MapSurfaceChrome';
-import { getErrorMessage } from 'places-shared/utils';
+import { getErrorMessage, renderError } from 'places-shared/utils';
 import { ensureMapSurfaceLifecycle } from 'places-shared/map';
 import PlacesPlugin from '../main';
 import { renderMapSurface } from '../services/MapSurfaceRenderer';
@@ -27,9 +27,19 @@ export class SearchAreaPicker {
     const host = this.host = parent.createDiv({ cls: 'places-search-area-picker' });
 
     this.map = host.createDiv({ cls: 'places-map-container' });
-    void this.mount(host, defaultArea, previousCamera, results).catch(error => {
-      if (!this.disposed) host.createEl('p', { text: getErrorMessage(error) });
-    });
+    const mount = async (): Promise<void> => {
+      if (this.disposed) return;
+      try {
+        await this.mount(host, defaultArea, previousCamera, results);
+      } catch (error) {
+        if (this.disposed) return;
+        const panel = renderError(host, {
+          title: 'Search map unavailable', message: getErrorMessage(error),
+          retry: () => { panel.remove(); return mount(); },
+        });
+      }
+    };
+    void mount();
   }
 
   private async mount(host: HTMLElement, defaultArea: PlaceSearchArea | null, previousCamera: MapCameraIntent | undefined, results: Place[]): Promise<void> {
@@ -55,6 +65,7 @@ export class SearchAreaPicker {
       this.onViewportChange();
     };
 
+    this.unsubscribe?.();
     this.unsubscribe = ensureMapSurfaceLifecycle(this.map).subscribe((_state, event) => {
       if (event === 'created' || event === 'sized') queueMicrotask(captureView);
     });
@@ -92,7 +103,7 @@ export class SearchAreaPicker {
       id: `search-result:${i}`, name: place.name, latitude: place.latitude, longitude: place.longitude,
       icon: PlacesPlugin.placeNoteHost.resolveIcon(searchResultNoteRequest(place)),
     })));
-    const markers = getStoredSearchResultMarkers<RemovableMapMarker & { getElement?(): HTMLElement | undefined }>(this.map);
+    const markers = getStoredSearchResultMarkers(this.map);
 
     for (const [index, marker] of markers.entries()) {
       const element = marker.getElement?.();

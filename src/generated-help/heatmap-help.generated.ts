@@ -103,7 +103,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   td4.createEl('strong', { cls: 'places-help-bold', text: "100" });
   const row6 = tbody.createEl('tr');
   row6.createEl('td', { text: "colorScheme" });
-  row6.createEl('td', { text: "Preset name OR a custom comma-separated list of hex colors interpolated low-to-high." });
+  row6.createEl('td', { text: "Preset name or a custom comma-separated list of hex colors interpolated low-to-high." });
   const td5 = row6.createEl('td');
   td5.createEl('strong', { cls: 'places-help-bold', text: "yellow-to-red" });
   td5.appendText(" (routes), ");

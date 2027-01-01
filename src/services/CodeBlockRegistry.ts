@@ -1,5 +1,5 @@
 import { MAP_RULE_DESCRIPTIONS } from "../settings/MapRuleDescriptions";
-import { COLOR_RELIEF_PRESETS } from "places-shared/map";
+import { COLOR_RELIEF_PRESETS, TERRAIN_ENCODINGS, HILLSHADE_METHODS } from "places-shared/map";
 import type { OverlayParameterDefinition } from 'places-shared/overlay';
 import { TRACK_COLOR_BY_MODES, HEATMAP_COLOR_PRESETS, DEFAULT_DENSITY_COLOR_SCHEME } from "places-shared/track";
 import { CACHE_PARAMETER_DESCRIPTION, CACHE_PARAMETER_VALUES, COMMON_SIZE_PARAMS, COMMON_SIZE_KEYS, MAP_CONTROLS, MAP_PROJECTIONS, MARKER_RENDERERS } from "places-shared/settings";
@@ -28,9 +28,6 @@ export class CodeBlockRegistry {
   private knownValues: Map<string, Set<string>> = new Map();
   private providedValues: Map<string, Set<string>> = new Map();
   private providedValueDescriptions: Map<string, Map<string, string>> = new Map();
-  // validKeys unioned with every nested sub-key, derived once per registration.
-  // The highlighter validates keys lexically and calls this for every key-bearing
-  // line on every re-highlight, and must not rebuild a Set per call.
   private validKeysByBlockType: Map<string, Set<string>> = new Map();
 
   static get instance(): CodeBlockRegistry {
@@ -43,7 +40,13 @@ export class CodeBlockRegistry {
 
   setOverlayParameters(id: string, parameters: readonly OverlayParameterDefinition[]): void {
     this.overlayParameters.set(id, parameters);
-    for (const keys of this.validKeysByBlockType.values()) for (const parameter of parameters) keys.add(parameter.key);
+    this.validKeysByBlockType.clear();
+  }
+
+  acceptsOverlayParameter(id: string, key: string): boolean | undefined {
+    const normalized = normalizePropertyName(key);
+
+    return this.overlayParameters.get(id)?.some(parameter => normalizePropertyName(parameter.key) === normalized);
   }
 
   registerDefinitions(defs: CodeBlockDefinition[]): void {
@@ -93,18 +96,9 @@ export class CodeBlockRegistry {
 
   private storeHighlightConfig(stored: CodeBlockHighlightConfig): void {
     const config = stored.validKeys.includes('queryParameters') ? this.withQueryParameterKeys(stored) : stored;
-    const validKeys = new Set(config.validKeys);
-
-    for (const definitions of Object.values(config.nestedKeys ?? {})) {
-      for (const definition of definitions) {
-        validKeys.add(definition.name);
-      }
-    }
-
     this.highlightConfigs.set(config.blockType, config);
     this.highlightConfigs.set(`${config.blockType}-help`, config);
-    this.validKeysByBlockType.set(config.blockType, validKeys);
-    this.validKeysByBlockType.set(`${config.blockType}-help`, validKeys);
+    this.validKeysByBlockType.delete(config.blockType);
   }
 
   private withQueryParameterKeys(config: CodeBlockHighlightConfig): CodeBlockHighlightConfig {
@@ -139,12 +133,29 @@ export class CodeBlockRegistry {
     return undefined;
   }
 
-  // Every key the highlighter accepts anywhere in the block: declared validKeys
-  // plus all nested sub-keys, since key validation is lexical (no YAML-path
-  // awareness). Root-level narrowing goes through getRootKeys, which reads the
-  // raw lists, and sub-keys never leak into top-level validation or completion.
   getValidKeys(blockType: string): ReadonlySet<string> | undefined {
-    return this.validKeysByBlockType.get(blockType);
+    const config = this.highlightConfigs.get(blockType);
+
+    if (!config) return undefined;
+    const cached = this.validKeysByBlockType.get(config.blockType);
+
+    if (cached) return cached;
+    const validKeys = new Set(config.validKeys);
+
+    for (const definitions of Object.values(config.nestedKeys ?? {})) {
+      for (const definition of definitions) {
+        validKeys.add(definition.name);
+      }
+    }
+
+    if (config.nestedKeys?.['overlays.parameters']) {
+      for (const parameters of this.overlayParameters.values()) {
+        for (const parameter of parameters) validKeys.add(parameter.key);
+      }
+    }
+    this.validKeysByBlockType.set(config.blockType, validKeys);
+
+    return validKeys;
   }
 
   // Top-level keys for root completion; falls back to the full validKeys union when a block declares no rootKeys.
@@ -583,6 +594,7 @@ const PLACES_NESTED_KEYS: Record<string, NestedKeyDefinition[]> = {
     { name: "visible", description: "Include this route group", defaultValue: "true" },
     { name: "cache", description: NESTED_CACHE_DESCRIPTION },
     { name: "traffic", description: "Account for traffic" },
+    { name: "matrix", description: "Compare travel times and distances from the first waypoint to each destination" },
     { name: "optimize", description: "Reorder intermediate stops" },
     { name: "roundTrip", description: "Plan a loop of about this length from each route's single waypoint", apply: "roundTrip:\n  length: 10 mi" },
     { name: "colorBy", description: "What determines the route color" },
@@ -602,6 +614,7 @@ const PLACES_NESTED_KEYS: Record<string, NestedKeyDefinition[]> = {
     { name: "traffic", description: "Account for traffic" },
     { name: "ranges", description: "Time or distance contours with units" },
     { name: "centers", description: "Isochrone center points as notes, coordinates, or Name: lat, lng", apply: "centers:\n  - " },
+    { name: "tolerance", description: "Outline simplification in meters" },
     { name: "polygons", description: "Fill isochrone areas" },
     { name: "minZoom", description: "Minimum map zoom where this isochrone overlay is visible" },
     { name: "maxZoom", description: "Maximum map zoom where this isochrone overlay is visible" },
@@ -646,8 +659,8 @@ const controlValues = (controls: NestedKeyDefinition[]) => Object.fromEntries(co
 
 const PREVIEW_KNOWN_VALUES = {
   poiDiscovery: ['true', 'false'],
-  method: ['standard', 'basic', 'combined', 'igor', 'multidirectional'],
-  encoding: ['terrarium', 'mapbox'],
+  method: [...HILLSHADE_METHODS],
+  encoding: [...TERRAIN_ENCODINGS],
   tileSize: ['256', '512'],
   'colorRelief.colors': Object.keys(COLOR_RELIEF_PRESETS),
 };
@@ -721,6 +734,7 @@ const PLACES_BLOCK_DEFINITION: CodeBlockDefinition = {
       { name: "cache", description: `Set inside a directions/isochrones group. ${CACHE_PARAMETER_DESCRIPTION}`, values: CACHE_PARAMETER_VALUES },
       { name: "mode", description: "Travel mode for directions/isochrones when nested under those settings", values: { choices: ["drive", "walk", "bike"], default: "drive" } },
       { name: "routes", description: "Route definitions within a directions group", blockExample: true, values: "- waypoints:\n    - \"[[Poor Richards]]\"\n    - \"[[Dunder Mifflin Scranton]]\"\n    - \"[[Alfredos Pizza Cafe]]\"" },
+      { name: "matrix", description: "Compare travel times and distances from the first waypoint to each destination", values: { examples: ["false", "true"], default: "false" } },
       { name: "optimize", description: "Reorder intermediate stops", values: { examples: ["false", "true"], default: "false" } },
       { name: "roundTrip", description: "Plan a loop from each starting waypoint", blockExample: true, values: "length: 10 mi\npoints: 4\nseed: 1" },
       { name: "routeLabels", description: "Which route distances and durations to label", values: { choices: ["total", "legs", "both", "none"], default: "total" } },
@@ -730,6 +744,7 @@ const PLACES_BLOCK_DEFINITION: CodeBlockDefinition = {
       { name: "waypointLabelTemplate", description: "Text beside route and GPX waypoints", values: "'{this.role_label}: {this.name}'" },
       { name: "ranges", description: "Positive isochrone contours with a time or distance unit. Time and distance values may be mixed.", blockExample: true, values: "- 15 min\n- 30 min\n- 5 mi" },
       { name: "centers", description: "Starting points for travel ranges", blockExample: true, values: "- \"[[Schrute Farms]]\"\n- \"Downtown Scranton: 41.408, -75.662\"" },
+      { name: "tolerance", description: "Outline simplification in meters", values: { examples: ["50", "250"] } },
       { name: "polygons", description: "Fill isochrone areas", values: { choices: ["true", "false"], default: "true" } },
       { name: "traffic", description: "Account for traffic and bypass the overlay cache", values: { choices: ["false", "true"], default: "false" } },
       { name: "colors", description: "List of quoted colors for isochrone polygons. Colors repeat when there are more contours than colors.", blockExample: true, values: "- \"#4f46e5\"\n- \"#0891b2\"\n- \"#16a34a\"" },

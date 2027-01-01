@@ -1,4 +1,4 @@
-import { resolveMarkerRuleText } from 'places/core';
+import { resolveSettingsPlaceholders } from 'places/core';
 import { App, normalizePath } from 'obsidian';
 import { PlaceholderResolver, SimpleContextProvider } from 'placeholder-resolver/core';
 import { isRecord, serializeUnknown } from "places-shared/utils";
@@ -137,7 +137,6 @@ export async function resolveSettingsNoteProperties(settings: Record<string, unk
     formatArray: items => items.map(item => formatNoteValue(item)).join(', '),
   });
 
-  const errors: string[] = [];
   const used: Record<string, string> = {};
 
   const typedContext = Object.fromEntries(Object.entries(properties).map(([key, value]) =>
@@ -146,57 +145,20 @@ export async function resolveSettingsNoteProperties(settings: Record<string, unk
     prefix: NOTE_PREFIX, escapeValue: text => JSON.stringify(text), formatArray: items => JSON.stringify(items),
   });
 
-  const resolveValue = async (value: unknown, path: string): Promise<unknown> => {
-    if (typeof value === 'string') {
-      if (!containsNotePlaceholder(value)) return value;
-
-      const resolve = async (text: string, formatter: PlaceholderResolver): Promise<string> => {
-        const resolved = await formatter.resolveWithDetails(text);
-
-        for (const diagnostic of resolved.diagnostics) {
-          errors.push(diagnostic.kind === 'unresolved-placeholder'
-            ? `The ${path} setting references ${diagnostic.placeholder} but this note has no such property.`
-            : `Failed to resolve ${diagnostic.placeholder} in ${path}: ${diagnostic.message ?? 'unknown error'}`);
-        }
-
-        return resolved.result;
-      };
-
+  const result = await resolveSettingsPlaceholders(settings, {
+    prefix: NOTE_PREFIX, resolver, literalResolver,
+    contains: containsNotePlaceholder,
+    skip: key => QUERY_KEYS.has(key),
+    rootText: mapNoteText,
+    missing: 'this note has no such property',
+    track: value => {
       for (const name of Object.keys(context)) {
         if (referencesProperty(value, name)) used[name] = String(context[name]);
       }
+    },
+  });
 
-      return resolveMarkerRuleText(value, path, NOTE_PREFIX, text => resolve(text, resolver), text => resolve(text, literalResolver));
-    }
-
-    if (Array.isArray(value)) {
-      const items: unknown[] = [];
-
-      for (const item of value) items.push(await resolveValue(item, path));
-
-      return items;
-    }
-
-    if (isRecord(value)) {
-      const resolvedEntries: Record<string, unknown> = {};
-
-      for (const [key, child] of Object.entries(value)) {
-        resolvedEntries[key] = QUERY_KEYS.has(key) ? child : await resolveValue(child, key);
-      }
-
-      return resolvedEntries;
-    }
-
-    return value;
-  };
-
-  const resolved: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(settings)) {
-    resolved[key] = QUERY_KEYS.has(key) ? value : await resolveValue(typeof value === 'string' ? mapNoteText(key, value) : value, key);
-  }
-
-  return { settings: resolved, errors, used };
+  return { ...result, used };
 }
 
 // Signature of the note values a block consumed, for render fingerprinting.

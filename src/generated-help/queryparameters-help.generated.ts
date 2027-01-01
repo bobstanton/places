@@ -843,7 +843,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   const row31 = tbody2.createEl('tr');
   const td31 = row31.createEl('td');
   td31.createEl('code', { cls: 'places-help-code', text: "{note.*}" });
-  row31.createEl('td', { text: "the containing note's frontmatter, in settings" });
+  row31.createEl('td', { text: "The containing note's frontmatter, in settings" });
   const row32 = tbody2.createEl('tr');
   const td32 = row32.createEl('td');
   td32.createEl('code', { cls: 'places-help-code', text: "{this.*}" });
@@ -851,7 +851,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   td32.createEl('code', { cls: 'places-help-code', text: "query:" });
   td32.appendText(" / ");
   td32.createEl('code', { cls: 'places-help-code', text: "optionsQuery:" });
-  row32.createEl('td', { text: "the current note, by VaultQuery" });
+  row32.createEl('td', { text: "The current note, by VaultQuery" });
   const row33 = tbody2.createEl('tr');
   const td33 = row33.createEl('td');
   td33.createEl('code', { cls: 'places-help-code', text: "{this.*}" });
@@ -859,7 +859,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   td33.createEl('code', { cls: 'places-help-code', text: "labelTemplate" });
   td33.appendText(", the other label templates, and per-place templates such as ");
   td33.createEl('code', { cls: 'places-help-code', text: "iconRotation" });
-  row33.createEl('td', { text: "the place, feature, route, or waypoint" });
+  row33.createEl('td', { text: "The place, feature, route, or waypoint" });
   const para24 = container.createEl('p', { cls: 'places-help-paragraph' });
   para24.appendText("Use ");
   para24.createEl('code', { cls: 'places-help-code', text: "{this.*}" });

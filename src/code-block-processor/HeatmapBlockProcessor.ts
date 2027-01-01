@@ -26,7 +26,7 @@ import { buildLoadingMapPlan, buildMapSurfacePlan } from '../services/MapSurface
 import { renderMapSurface } from "../services/MapSurfaceRenderer";
 import { createMapRefreshButton, createFloatingButtonContainer } from "../services/MapFloatingControls";
 import { RenderStalenessGuard } from "places-shared/obsidian/ui";
-import { canLoadOptionsWithMap, reserveMapControls } from "../services/ParameterScopes";
+import { canLoadOptionsWithMap, reserveMapControls, type MapParameterContext } from "../services/ParameterScopes";
 import { BlockParameterSupport, type AppliedBlockParameters } from "../services/BlockParameters";
 import { ParsedCodeBlock, optionalStringSetting, parseCodeBlock } from 'places/core';
 import { resolveEffectiveHeatmapColorScheme, buildHeatmapExportGeoJson, type FrequencyStrategyName } from 'places/core/strategies';
@@ -92,6 +92,7 @@ export class HeatmapBlockProcessor {
     const process = this.processCodeBlock.bind(this);
     let waiting = false;
     let failed = false;
+    let applied = false;
     const loading = new MapLoadingProgress(el, this.readIndexProgress);
 
     ctx.addChild(loading);
@@ -181,6 +182,7 @@ export class HeatmapBlockProcessor {
       }
 
       await view.apply(result);
+      applied = true;
     } catch (error) {
       if (stalenessGuard.superseded) return;
       failed = true;
@@ -197,6 +199,7 @@ export class HeatmapBlockProcessor {
       if (!stalenessGuard.superseded && !waiting) {
         parameters?.renderStrip();
         registerRefreshableCodeBlock({
+          ariaLabel: applied ? undefined : "Refresh heatmap",
           autoRefresh,
           source,
           el,
@@ -236,7 +239,7 @@ export class HeatmapBlockProcessor {
     return settings;
   }
 
-  private async openHeatmap(el: HTMLElement, settings: HeatmapBlockSettings, ctx: MarkdownPostProcessorContext, source: string, isStale: () => boolean) {
+  private async openHeatmap(el: HTMLElement, settings: HeatmapBlockSettings, ctx: MapParameterContext, source: string, isStale: () => boolean) {
 
     const strategy = this.frequencyService.getStrategy(settings.strategy);
     const isHeatmapLayer = strategy.outputType === 'points';
@@ -257,6 +260,7 @@ export class HeatmapBlockProcessor {
     const topInfo = settings.infoLocation === 'top' ? container.createDiv() : undefined;
 
     const input = { surfaceKind: 'other' as const, resolved, isStale,
+      contextMenuActions: ctx.noteViewAction ? [ctx.noteViewAction] : [],
       source: mapBlockSource(ctx, el, source, this.app.vault.getFileByPath(ctx.sourcePath), 'places-heatmap') };
     const { mapContainer, controller, provider } = await renderMapSurface({
       host: container, providerName, ctx, renderPlan: buildLoadingMapPlan(input),
@@ -281,7 +285,7 @@ export class HeatmapBlockProcessor {
       await controller.reconcile();
       if (isStale()) return;
 
-      renderMapContentErrors(container, [...errors, ...configurationErrors(resolved)], 'places-heatmap-config-error');
+      renderMapContentErrors(container, [...errors, ...configurationErrors(resolved)], 'places-heatmap-config-error', () => MapRefreshService.getInstance().refreshBlockForElement(el));
       if (topInfo) this.addSettingsInfo(topInfo, settings, segments, effectiveColorScheme);
       const buttonContainer = createFloatingButtonContainer({
         host: container,
